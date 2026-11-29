@@ -1,0 +1,414 @@
+#pragma once
+// TiARE's oscillator without the module (src/TIARE.cpp is its panel and jacks; tools/tests/tiare_osc_test.cpp tests it).
+#include <cmath>
+#include <initializer_list>
+#include <simd/Vector.hpp>
+#include <simd/functions.hpp>
+#include <dsp/common.hpp>
+#include <dsp/approx.hpp>
+#include <dsp/filter.hpp>
+#include "dep/bidoo-dsp/bidoo/dsp/synth/KaiserBlep.h"
+#include "dep/bidoo-dsp/bidoo/dsp/oversampling/IirHalfBand.h"
+
+namespace tiare {
+
+using namespace rack;
+using simd::float_4;
+
+// Oscillator running at 2x the sample rate. The phase is distorted by a
+// two-segment line through (X, Y). Every jump of a wave (the saw, the square, all
+// of them on hard sync) and every corner (the analog saw's reset, the triangles'
+// tips, the knees the distortion puts in every wave, a soft sync turning back)
+// gets a band-limited step or ramp at its exact time (bidoo-dsp's KaiserBlep:
+// linear phase, so the waves keep their level and DC at every pitch), found on
+// the undistorted phase. In LFO mode (100 times slower) none of that is needed:
+// the waves are read at the sample rate as they are.
+
+// Accurate only on [0, 1]
+template <typename T>
+T sin2pi_pade_05_5_4(T x) {
+	x -= 0.5f;
+	return (T(-6.283185307) * x + T(33.19863968) * simd::pow(x, 3) - T(32.44191367) * simd::pow(x, 5))
+	       / (1 + T(1.296008659) * simd::pow(x, 2) + T(0.7028072946) * simd::pow(x, 4));
+}
+
+template <typename T>
+T expCurve(T x) {
+	return (3 + x * (-13 + 5 * x)) / (3 + 2 * x);
+}
+
+// expCurve's mean over [0, 1] (16.875 ln (5/3) - 9): the analog saw takes it off, so it is centred like the others
+static constexpr float kExpCurveMean = -0.379818f;
+
+enum TiareWave { TIARE_SIN, TIARE_TRI, TIARE_SAW, TIARE_SQR, TIARE_WAVES };
+
+// Waves of a distorted phase in [0, 1), for one lane (float) or four (float_4).
+template <typename T>
+T tiareWave(int wave, T phase, bool analog, T pulseWidth) {
+	switch (wave) {
+		case TIARE_SIN: {
+			if (analog) {
+				// Quadratic approximation of sine, slightly richer harmonics
+				auto halfPhase = (phase < 0.5f);
+				T x = phase - simd::ifelse(halfPhase, T(0.25f), T(0.75f));
+				return (1.f - 16.f * x * x) * simd::ifelse(halfPhase, T(1.f), T(-1.f));
+			}
+			return sin2pi_pade_05_5_4(phase);
+		}
+		case TIARE_TRI: {
+			if (analog) {
+				T x = phase + 0.25f;
+				x -= simd::trunc(x);
+				auto halfX = (x >= 0.5f);
+				x *= 2;
+				x -= simd::trunc(x);
+				return expCurve(x) * simd::ifelse(halfX, T(1.f), T(-1.f));
+			}
+			return 1 - 4 * simd::fmin(simd::fabs(phase - 0.25f), simd::fabs(phase - 1.25f));
+		}
+		case TIARE_SAW: {
+			T x = phase + 0.5f;
+			x -= simd::trunc(x);
+			return analog ? kExpCurveMean - expCurve(x) : 2 * x - 1;
+		}
+		default:
+			return simd::ifelse(phase < pulseWidth, T(1.f), T(-1.f));
+	}
+}
+
+// Distorted phase: a line from (0, 0) to (x, y), then to (1, 1).
+inline float tiareDistort(float p, float x, float y) {
+	return p <= x ? p * y / x : y + (p - x) * (1.f - y) / (1.f - x);
+}
+
+// Inverse of tiareDistort.
+inline float tiareUndistort(float d, float x, float y) {
+	return d <= y ? d * x / y : x + (d - y) * (1.f - x) / (1.f - y);
+}
+
+// Same, for four lanes at once.
+inline float_4 tiareDistort(float_4 p, float_4 x, float_4 y) {
+	return simd::ifelse(p <= x, p * y / x, y + (p - x) * (1.f - y) / (1.f - x));
+}
+
+inline float_4 tiareUndistort(float_4 d, float_4 x, float_4 y) {
+	return simd::ifelse(d <= y, d * x / y, x + (d - y) * (1.f - x) / (1.f - y));
+}
+
+template <typename T>
+struct TiareOscillator {
+	bool analog = false;
+	bool soft = false;
+	bool syncEnabled = false;
+	bool lfo = false;
+	int channels = 0;
+
+	T phase = 0.f;
+	T freq = 0.f;
+	T pulseWidth = 0.5f;
+	T distX = 0.5f;
+	T distY = 0.5f;
+	T syncDirection = 1.f;
+	T lastSync = 0.f;
+
+	// One corrector per wave, for the four lanes; each delays its wave by kKaiserBlepHalf
+	// oversampled samples.
+	bidoo::dsp::KaiserBlepCorrectorLanes<4> blep[TIARE_WAVES];
+	// 2x decimator: bidoo-dsp's polyphase IIR half-band (8 coefficients, flat to 0.46 of the output
+	// rate, -99 dB from 0.54). The 6-coefficient one before let through up to 0.58 of the output
+	// rate, which folded back under Nyquist.
+	bidoo::dsp::IirHalfBand<8, T> decimator[TIARE_WAVES];
+	T decimatorCoefs[8];
+	// After it, a double zero at Nyquist with its poles at -0.9 (-0.16 dB at 20 kHz at 48 kHz):
+	// a half-band is 3 dB down at Nyquist itself, so a harmonic just above it (C6's 23rd, 24.07
+	// kHz) came back just under it (23.93 kHz) almost whole; now 42 dB down.
+	T nyquist1[TIARE_WAVES] = {}, nyquist2[TIARE_WAVES] = {};
+	dsp::TRCFilter<T> sqrFilter;
+	T out[TIARE_WAVES];
+
+	TiareOscillator() {
+		for (int k = 0; k < 8; k++)
+			decimatorCoefs[k] = bidoo::dsp::IirHalfBandCoefs<8, 40>::c[k];
+	}
+
+	void setPitch(T pitch, int factor) {
+		lfo = factor != 1;
+		freq = dsp::FREQ_C4 * dsp::exp2_taylor5(pitch + 30) / 1073741824 / factor;
+	}
+
+	void setPulseWidth(T pw) {
+		pulseWidth = simd::clamp(pw, 0.01f, 0.99f);
+	}
+
+	float laneWave(int wave, int i, float p) {
+		p -= std::floor(p);
+		return tiareWave<float>(wave, tiareDistort(p, distX[i], distY[i]), analog, pulseWidth[i]);
+	}
+
+	// Wave w of lane i on one side of phase th (side +1 above, -1 below): its value there and its
+	// slope against the phase, from three points just beside th (second order).
+	void sideOf(int w, int i, float th, float side, float& value, float& slope) {
+		const float e = 1e-5f, h = 1e-3f;
+		const float a = laneWave(w, i, th + side * e);
+		const float b = laneWave(w, i, th + side * (e + h));
+		const float c = laneWave(w, i, th + side * (e + 2.f * h));
+		slope = side * (-3.f * a + 4.f * b - c) / (2.f * h);
+		value = a - side * slope * e;
+	}
+
+	// The phases where wave w jumps or turns a corner: its own (saw reset, square edges, triangle
+	// tips) and the distortion's knees (at X, and at 0) when X and Y differ.
+	int eventPhases(int w, int i, float* th) {
+		const float x = distX[i], y = distY[i];
+		float d[4];
+		int n = 0;
+		if (w == TIARE_SAW)
+			d[n++] = 0.5f;
+		else if (w == TIARE_SQR) {
+			d[n++] = pulseWidth[i];
+			d[n++] = 0.f;
+		}
+		else if (w == TIARE_TRI) {
+			d[n++] = 0.25f;
+			d[n++] = 0.75f;
+		}
+		if (w != TIARE_SQR && std::fabs(x - y) > 1e-6f) {
+			d[n++] = y;
+			d[n++] = 0.f;
+		}
+		int m = 0;
+		for (int k = 0; k < n; k++) {
+			float p = tiareUndistort(d[k], x, y);
+			bool seen = false;
+			for (int j = 0; j < m; j++)
+				seen = seen || std::fabs(th[j] - p) < 1e-6f;
+			if (!seen)
+				th[m++] = p;
+		}
+		return m;
+	}
+
+	// A band-limited step for the jump and a band-limited ramp for the change of slope of wave w,
+	// lane i, at phase th, met moving by dp per oversampled sample, `since` samples ago.
+	void correct(int w, int i, float th, float dp, float since) {
+		float vb, sb, va, sa;
+		sideOf(w, i, th, -1.f, vb, sb);
+		sideOf(w, i, th, 1.f, va, sa);
+		const float dir = dp > 0.f ? 1.f : -1.f;
+		blep[w].step(i, dir * (va - vb), since);
+		blep[w].ramp(i, (sa - sb) * std::fabs(dp), since);
+	}
+
+	// The events met while lane i moves from p over span (one direction, no wrap of more than one
+	// cycle). t0 and tLen place this segment inside the oversampled step; dp is the lane's phase
+	// increment per oversampled sample (signed).
+	void scanEvents(int i, float p, float span, float t0, float tLen, float dp, int waves) {
+		if (span == 0.f)
+			return;
+		for (int w = 0; w < TIARE_WAVES; w++) {
+			if (!(waves & (1 << w)))
+				continue;
+			float th[4];
+			const int n = eventPhases(w, i, th);
+			for (int k = 0; k < n; k++) {
+				float delta = span > 0.f ? th[k] - p : p - th[k];
+				delta -= std::floor(delta);
+				if (delta == 0.f || delta > std::fabs(span))
+					continue;
+				const float when = t0 + tLen * delta / std::fabs(span);
+				correct(w, i, th[k], dp, 1.f - when);
+			}
+		}
+	}
+
+	// Same as scanEvents for the lanes in laneMask, all moving by their whole deltaPhase: the
+	// crossings are found for the four lanes at once, and only the lanes that meet one are
+	// handled one by one (eventPhases' list, as vectors).
+	void scanEventsLanes(T p, T span, int laneMask, int waves) {
+		const T forward = span > 0.f;
+		const T dist = simd::fabs(span);
+		const T knee = simd::fabs(distX - distY) > 1e-6f;
+		const T all = T::mask();
+		for (int w = 0; w < TIARE_WAVES; w++) {
+			if (!(waves & (1 << w)))
+				continue;
+			T th[4], valid[4];
+			int n = 0;
+			if (w == TIARE_SAW) {
+				th[n] = tiareUndistort(T(0.5f), distX, distY);
+				valid[n++] = all;
+			}
+			else if (w == TIARE_SQR) {
+				th[n] = tiareUndistort(pulseWidth, distX, distY);
+				valid[n++] = all;
+				th[n] = 0.f;
+				valid[n++] = simd::fabs(th[0]) > 1e-6f;
+			}
+			else if (w == TIARE_TRI) {
+				th[n] = tiareUndistort(T(0.25f), distX, distY);
+				valid[n++] = all;
+				th[n] = tiareUndistort(T(0.75f), distX, distY);
+				valid[n++] = all;
+			}
+			if (w != TIARE_SQR) {
+				// the knees at X and at 0, unless the wave has its own event there already
+				const int own = n;
+				for (T k : {distX, T(0.f)}) {
+					T v = knee;
+					for (int j = 0; j < own; j++)
+						v = v & (simd::fabs(th[j] - k) > 1e-6f);
+					th[n] = k;
+					valid[n++] = v;
+				}
+			}
+			for (int k = 0; k < n; k++) {
+				T delta = simd::ifelse(forward, th[k] - p, p - th[k]);
+				delta -= simd::floor(delta);
+				int hits = simd::movemask(valid[k] & (delta > 0.f) & (delta <= dist)) & laneMask;
+				for (int i = 0; hits; i++, hits >>= 1) {
+					if (hits & 1)
+						correct(w, i, th[k][i], span[i], 1.f - delta[i] / dist[i]);
+				}
+			}
+		}
+	}
+
+	// LFO mode: one step at the sample rate, the waves as they are (no band limiting, no
+	// oversampling); a sync restarts (hard) or turns back (soft) the phase
+	void processLfo(float sampleTime, T syncValue, int waves) {
+		T deltaPhase = simd::clamp(freq * sampleTime, 1e-9f, 0.35f);
+		if (syncEnabled) {
+			T sync = (lastSync <= 0.f) & (syncValue > 0.f);
+			int syncMask = simd::movemask(sync) & ((1 << channels) - 1);
+			if (syncMask) {
+				if (soft)
+					syncDirection = simd::ifelse(sync, -syncDirection, syncDirection);
+				else
+					phase = simd::ifelse(sync, T(0.f), phase);
+			}
+		}
+		lastSync = syncValue;
+		if (soft)
+			deltaPhase *= syncDirection;
+		else
+			syncDirection = 1.f;
+		phase += deltaPhase;
+		phase -= simd::floor(phase);
+		T distorted = tiareDistort(phase, distX, distY);
+		for (int w = 0; w < TIARE_WAVES; w++) {
+			if (waves & (1 << w))
+				out[w] = tiareWave<T>(w, distorted, analog, pulseWidth);
+		}
+	}
+
+	// waves: bit mask of the outputs in use.
+	void process(float sampleTime, T syncValue, int waves) {
+		if (lfo) {
+			processLfo(sampleTime, syncValue, waves);
+			return;
+		}
+		float dt = sampleTime * 0.5f;
+		T sub[TIARE_WAVES][2];
+		T syncStart = lastSync;
+		lastSync = syncValue;
+		const int laneMask = (1 << channels) - 1;
+
+		for (int s = 0; s < 2; s++) {
+			T syncFrom = syncStart + (syncValue - syncStart) * (s * 0.5f);
+			T syncTo = syncStart + (syncValue - syncStart) * ((s + 1) * 0.5f);
+
+			T deltaPhase = simd::clamp(freq * dt, 1e-7f, 0.35f);
+			if (soft)
+				deltaPhase *= syncDirection;
+			else
+				syncDirection = 1.f;
+
+			int syncMask = 0;
+			T syncCrossing = 0.f;
+			if (syncEnabled) {
+				// Rising through 0 V, including from a gate resting at exactly 0 V.
+				T sync = (syncFrom <= 0.f) & (syncTo > 0.f);
+				syncMask = simd::movemask(sync) & laneMask;
+				syncCrossing = simd::clamp(-syncFrom / simd::fmax(syncTo - syncFrom, 1e-9f), 1e-6f, 1.f);
+			}
+
+			for (int w = 0; w < TIARE_WAVES; w++) {
+				if (waves & (1 << w))
+					blep[w].advance();
+			}
+
+			T newPhase = phase + deltaPhase;
+			scanEventsLanes(phase, deltaPhase, laneMask & ~syncMask, waves);
+			for (int i = 0; syncMask >> i; i++) {
+				if (!(syncMask & (1 << i)))
+					continue;
+				const float p = phase[i];
+				const float d = deltaPhase[i];
+				const float sc = syncCrossing[i];
+				const float at = p + d * sc;
+				scanEvents(i, p, d * sc, 0.f, sc, d, waves);
+				if (soft) {
+					// Soft sync: the phase turns back at the crossing, every slope flips there.
+					for (int w = 0; w < TIARE_WAVES; w++) {
+						if (!(waves & (1 << w)))
+							continue;
+						float v, sl;
+						sideOf(w, i, at, d > 0.f ? -1.f : 1.f, v, sl);
+						blep[w].ramp(i, -2.f * sl * d, 1.f - sc);
+					}
+					scanEvents(i, at, -d * (1.f - sc), sc, 1.f - sc, -d, waves);
+					syncDirection[i] = -syncDirection[i];
+					newPhase[i] = at - d * (1.f - sc);
+				}
+				else {
+					// Hard sync: back to the start of the cycle (d > 0 here).
+					for (int w = 0; w < TIARE_WAVES; w++) {
+						if (!(waves & (1 << w)))
+							continue;
+						float vb, sb, va, sa;
+						sideOf(w, i, at, -1.f, vb, sb);
+						sideOf(w, i, 0.f, 1.f, va, sa);
+						blep[w].step(i, va - vb, 1.f - sc);
+						blep[w].ramp(i, (sa - sb) * d, 1.f - sc);
+					}
+					const float restart = (1.f - sc) * d;
+					scanEvents(i, 0.f, restart, sc, 1.f - sc, d, waves);
+					newPhase[i] = restart;
+				}
+			}
+			phase = newPhase - simd::floor(newPhase);
+
+			T distorted = tiareDistort(phase, distX, distY);
+
+			for (int w = 0; w < TIARE_WAVES; w++) {
+				if (!(waves & (1 << w)))
+					continue;
+				float lanes[4];
+				tiareWave<T>(w, distorted, analog, pulseWidth).store(lanes);
+				blep[w].push(lanes);
+				blep[w].pull(lanes);
+				sub[w][s] = T::load(lanes);
+			}
+		}
+
+		for (int w = 0; w < TIARE_WAVES; w++) {
+			if (waves & (1 << w)) {
+				const T x = decimator[w].down(decimatorCoefs, sub[w][0], sub[w][1]);
+				// transposed direct form II of 0.9025 (1 + z^-1)^2 / (1 + 0.9 z^-1)^2 (unity at DC)
+				const T y = 0.9025f * x + nyquist1[w];
+				nyquist1[w] = 1.805f * x - 1.8f * y + nyquist2[w];
+				nyquist2[w] = 0.9025f * x - 0.81f * y;
+				out[w] = y;
+			}
+		}
+
+		// Analog square: AC-coupled like a real VCO, but not in LFO mode.
+		if (analog && !lfo && (waves & (1 << TIARE_SQR))) {
+			sqrFilter.setCutoffFreq(20.f * sampleTime);
+			sqrFilter.process(out[TIARE_SQR]);
+			out[TIARE_SQR] = sqrFilter.highpass() * 0.95f;
+		}
+	}
+};
+
+} // namespace tiare
