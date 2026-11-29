@@ -95,13 +95,21 @@ class AcidVoice
 public:
     using Cfg = AcidVoiceConfig;
 
-    // oversample 0: what the measurements asked for (2 x up to 50 kHz, none from there).
+    // The ladder's diodes turn whatever reaches them into harmonics of every order, which fold back as soon as they pass
+    // the rate the ladder runs at. So the oscillator is band limited to about the audio band (a half-band low pass at its
+    // own rate) and the ladder runs at about 4 x 48 kHz: 4 x up to 50 kHz, 2 x up to 100 kHz, 1 x above. The oscillator
+    // runs at half the ladder's rate (2 x, 1 x, 1 x), where it always ran. At 2 x with the oscillator's full band, the
+    // fold-back reached -6 dB re the harmonics at C7 with the filter at its defaults (bidoo-doctor, 2026-11-29).
+    // oversample 0: that choice; else the ladder's factor, 1, 2 or 4.
     void prepare (double sampleRate, int oversample = 0) noexcept
     {
         fs = sampleRate;
-        os = oversample > 0 ? oversample : (sampleRate <= 50000.0 ? 2 : 1);
-        fsOs = fs * os;
-        ladder.prepare (fsOs);
+        os = oversample > 0 ? (oversample >= 4 ? 4 : (oversample >= 2 ? 2 : 1))
+                            : (sampleRate <= 50000.0 ? 4 : (sampleRate <= 100000.0 ? 2 : 1));
+        oscOs = os == 4 ? 2 : 1;
+        fsOs = fs * oscOs;
+        fsLadder = fs * os;
+        ladder.prepare (fsLadder);
         ladder.setNonlinearity (Cfg::kBend, Cfg::kAsymmetry);
         ctrlSamples = std::max (1, (int) std::lround (fs / 6000.0));
         ctrlPeriod = ctrlSamples / fs;
@@ -130,8 +138,13 @@ public:
         blep.reset();
         down2 = {};
         down4 = {};
+        up4 = {};
+        band[0] = band[1] = {};
+        bandPrev = 0.f;
+        bandOdd = false;
         phase = 0.0;
         lp = 0.0;
+        rampPrev = -1.0;
         wave = waveTarget;
         gatePrev = effPrev = slidePrev = false;
         tieCount = 0;
@@ -235,27 +248,26 @@ public:
             tickControl (ctrlPeriod);
         }
 
-        // oscillator and filter, at the oversampled rate
-        float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+        // oscillator (band limited) and filter, at the oversampled rates
         double y;
         if (os == 1)
         {
-            y = osSample();
+            y = ladderSample (oscSample());
+        }
+        else if (os == 2)
+        {
+            float u0, u1;
+            up4.up (Coefs4::c, oscSample(), u0, u1);
+            y = (double) down2.down (Coefs8::c, (float) ladderSample (u0), (float) ladderSample (u1));
         }
         else
         {
-            o0 = (float) osSample();
-            o1 = (float) osSample();
-            if (os == 2)
-            {
-                y = (double) down2.down (Coefs8::c, o0, o1);
-            }
-            else
-            {
-                o2 = (float) osSample();
-                o3 = (float) osSample();
-                y = (double) down2.down (Coefs8::c, down4.down (Coefs4::c, o0, o1), down4.down (Coefs4::c, o2, o3));
-            }
+            float u0, u1, u2, u3;
+            up4.up (Coefs4::c, oscSample(), u0, u1);
+            up4.up (Coefs4::c, oscSample(), u2, u3);
+            const float d0 = down4.down (Coefs4::c, (float) ladderSample (u0), (float) ladderSample (u1));
+            const float d1 = down4.down (Coefs4::c, (float) ladderSample (u2), (float) ladderSample (u3));
+            y = (double) down2.down (Coefs8::c, d0, d1);
         }
 
         const double gain = veg * rel + Cfg::kAccentVcaGain * vcaAccent;
@@ -275,7 +287,9 @@ public:
 
 private:
     using Coefs8 = IirHalfBandCoefs<8, 40>;
-    using Coefs4 = IirHalfBandCoefs<4, 130>;
+    // Between the ladder's rate and half of it: the oscillator's band (under a quarter of the lower rate) passes, and 117 dB
+    // from three quarters (79 dB with <4, 130>, the same cost), against the upsampler's images and the ladder's products.
+    using Coefs4 = IirHalfBandCoefs<4, 250>;
     enum VegStage { VegOff, VegDelay, VegAttack, VegDecay };
 
     BIDOO_DSP_NOINLINE float resetToSilence() noexcept
@@ -418,9 +432,9 @@ private:
         stepSweep (period);
         const double depth = Cfg::kEnvModMin + (Cfg::kEnvModMax - Cfg::kEnvModMin) * envMod;
         const double octaves = Cfg::kEnvModRest * envMod + depth * meg + Cfg::kSweepOctaves * sweepOut;
-        const double hz = std::clamp (cutoffHz * std::exp2 (octaves), 10.0, std::min (Cfg::kMaxHz, 0.45 * fsOs));
+        const double hz = std::clamp (cutoffHz * std::exp2 (octaves), 10.0, std::min (Cfg::kMaxHz, 0.45 * fsLadder));
         lastHz = hz;
-        gTarget = DiodeLadder::gainForResonance (hz, fsOs);
+        gTarget = DiodeLadder::gainForResonance (hz, fsLadder);
         kTarget = Cfg::feedbackForResonance (res);
         const double outTarget = Cfg::kOutputGain * std::pow (1.0 + kTarget, Cfg::kLevelMakeup);
         outStep = period > 0.0 ? (outTarget - outGain) / (double) ctrlSamples : 0.0;
@@ -434,11 +448,28 @@ private:
         }
     }
 
-    // One oversampled sample of oscillator and ladder.
-    BIDOO_DSP_INLINE double osSample() noexcept
+    // One sample of the ladder, at its rate.
+    BIDOO_DSP_INLINE double ladderSample (float x) noexcept
     {
         g += gStep;
         K += kStep;
+        return ladder.process ((double) x, g, K);
+    }
+
+    // One sample of the oscillator at its rate, band limited: a half-band low pass run at the full rate (two of the
+    // decimator's filters taking turns, each sees every other pair), flat to 0.23 and -99 dB from 0.27 of that rate.
+    BIDOO_DSP_INLINE float oscSample() noexcept
+    {
+        const float o = oscNaive();
+        const float y = band[bandOdd ? 1 : 0].down (Coefs8::c, bandPrev, o);
+        bandPrev = o;
+        bandOdd = ! bandOdd;
+        return y;
+    }
+
+    // One sample of the oscillator, its jumps corrected by the BLEP (its band then reaches the rate's Nyquist).
+    BIDOO_DSP_INLINE float oscNaive() noexcept
+    {
         blep.advance();
 
         if (wave != waveTarget)
@@ -452,10 +483,12 @@ private:
         const float thr = (float) Cfg::kSquareThreshold + (float) lp;
 
         const double before = phase + dt;
+        double since = -1.0; // samples since the reset, when there was one in this sample
         if (before >= 1.0)
         {
             phase = before - 1.0;
-            const float d = (float) (phase / dt); // samples since the reset
+            since = std::min (phase / dt, 1.0);
+            const float d = (float) since;
             float h = -2.f * sawShare;
             if (squareShare > 0.f)
                 h += squareShare * (tanhPade (shapeGain * (-1.f - thr)) - tanhPade (shapeGain * (1.f - thr)));
@@ -472,24 +505,32 @@ private:
         float naive = sawShare * ramp;
         if (squareShare > 0.f)
             naive += squareShare * tanhPade (shapeGain * (ramp - thr));
-        lp += cLp * ((double) ramp - lp);
+        // The threshold follows the ramp's mean over each sample, its jump weighted by when it fell: the ramp's samples
+        // alone fold its jump back to low frequencies, which the threshold passed on to the square's edge as jitter
+        // (fold-back -66 dB at C2 to -39 dB at C8 in the oscillator alone).
+        const double rampMean = since < 0.0 ? 0.5 * (rampPrev + ramp) : 0.5 * ((1.0 - since) * (rampPrev + 1.0) + since * (ramp - 1.0));
+        rampPrev = ramp;
+        lp += cLp * (rampMean - lp);
         blep.push (naive);
         lastOsc = blep.pull();
-        return ladder.process ((double) lastOsc, g, K);
+        return lastOsc;
     }
 
     DiodeLadder ladder;
     KaiserBlepCorrector blep;
     IirHalfBand<8> down2;
-    IirHalfBand<4> down4;
+    IirHalfBand<4> down4, up4;
+    IirHalfBand<8> band[2];
+    float bandPrev = 0.f;
+    bool bandOdd = false;
 
-    double fs = 48000.0, fsOs = 96000.0;
-    int os = 2;
+    double fs = 48000.0, fsOs = 96000.0, fsLadder = 192000.0; // fsOs: the oscillator's rate
+    int os = 4, oscOs = 2;
     // settings
     double cutoffHz = 800.0, res = 0.0, envMod = 0.5, accentAmount = 0.5, tune = 0.0;
     double waveTarget = 0.0, wave = 0.0, waveStep = 0.001;
     // oscillator
-    double phase = 0.0, dt = 0.001, lp = 0.0, cLp = 0.0, cLpTop = 0.0;
+    double phase = 0.0, dt = 0.001, lp = 0.0, cLp = 0.0, cLpTop = 0.0, rampPrev = -1.0;
     float lastOsc = 0.f;
     double slewVolts = 0.0, lastVolts = 1.0e9, cSlide = 0.0;
     // notes

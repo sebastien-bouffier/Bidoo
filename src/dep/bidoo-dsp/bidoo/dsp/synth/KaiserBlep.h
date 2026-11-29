@@ -250,6 +250,89 @@ private:
     int pos = 0;
 };
 
+// KaiserBlepCorrector for kLanes independent waveforms that advance together (the voices of a
+// polyphonic oscillator in SIMD lanes): one write position, each ring holding the lanes side by
+// side, so push and pull are one vector operation; events go to their lane. Each lane computes
+// exactly what a KaiserBlepCorrector fed the same calls would (tests).
+template <int kLanes>
+class KaiserBlepCorrectorLanes
+{
+public:
+    static constexpr int kBuf = KaiserBlepCorrector::kBuf, kMask = kBuf - 1;
+    static constexpr int kHalf = kKaiserBlepHalf, kRes = kKaiserBlepRes;
+
+    KaiserBlepCorrectorLanes() : tables (&KaiserBlepTables::get()) {}
+
+    void reset() noexcept
+    {
+        for (int i = 0; i < kBuf; ++i)
+            for (int l = 0; l < kLanes; ++l)
+                corr[i][l] = delayed[i][l] = 0.0f;
+    }
+
+    void advance() noexcept { pos = (pos + 1) & kMask; }
+
+    // every lane's naive value for the current sample
+    BIDOO_DSP_INLINE void push (const float* naive) noexcept
+    {
+        for (int l = 0; l < kLanes; ++l)
+            delayed[pos][l] = naive[l];
+    }
+
+    // every lane's band-limited value, kKaiserBlepHalf samples behind the current one
+    BIDOO_DSP_INLINE void pull (float* out) noexcept
+    {
+        const int o = (pos - kHalf) & kMask;
+        for (int l = 0; l < kLanes; ++l)
+        {
+            out[l] = delayed[o][l] + corr[o][l];
+            corr[o][l] = 0.0f;
+        }
+    }
+
+    // As KaiserBlepCorrector::step and ramp, for one lane.
+    BIDOO_DSP_INLINE void step (int lane, float h, float d) noexcept
+    {
+        if (! (std::abs (h) > 0.0f))
+            return;
+        const float x = d * (float) kRes;
+        int i = (int) x;
+        const float f = x - (float) i;
+        const float* table = tables->step;
+        int at = (pos - kHalf) & kMask;
+        for (int j = 0; j < 2 * kHalf; ++j, i += kRes)
+        {
+            const float a = table[i], b = table[i + 1];
+            corr[at][lane] += h * (a + (b - a) * f - (j >= kHalf ? 1.0f : 0.0f));
+            at = (at + 1) & kMask;
+        }
+    }
+
+    BIDOO_DSP_INLINE void ramp (int lane, float r, float d) noexcept
+    {
+        if (! (std::abs (r) > 0.0f))
+            return;
+        const float x = d * (float) kRes;
+        int i = (int) x;
+        const float f = x - (float) i;
+        const float* table = tables->ramp;
+        int at = (pos - kHalf) & kMask;
+        for (int j = 0; j < 2 * kHalf; ++j, i += kRes)
+        {
+            const float a = table[i], b = table[i + 1];
+            const float t = (float) (j - kHalf) + d;
+            corr[at][lane] += r * (a + (b - a) * f - (t > 0.0f ? t : 0.0f));
+            at = (at + 1) & kMask;
+        }
+    }
+
+private:
+    const KaiserBlepTables* tables;
+    alignas (16) float corr[kBuf][kLanes] = {};
+    alignas (16) float delayed[kBuf][kLanes] = {};
+    int pos = 0;
+};
+
 // ---- stateless form ----------------------------------------------------------------------------
 
 namespace kaiser_detail

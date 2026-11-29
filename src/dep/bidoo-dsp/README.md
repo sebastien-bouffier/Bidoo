@@ -1,7 +1,7 @@
 # bidoo-dsp (excerpt)
 
 Headers copied unchanged from the author's bidoo-dsp library. Every header here is identical to the
-library's file at commit 9a5eff5 (2026-11-29): no local edits. Brought up to date by bidoo-dsp's
+library's file at commit fdcb147 (2026-11-29): no local edits. Brought up to date by bidoo-dsp's
 `tools/sync-vcv.py` (the headers the modules include, followed through their includes; `--check` lists
 any difference).
 
