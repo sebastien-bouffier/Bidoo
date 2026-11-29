@@ -67,7 +67,9 @@ struct Setup {
 	int wave = TIARE_SAW;
 	bool analog = true, soft = false;
 	float x = 0.5f, y = 0.5f;
+	float pw = 0.5f;
 	double syncHz = 0.0;   // a sine on SYNC
+	double syncToHz = 0.0; // if set, the sine sweeps (exponentially) from syncHz to it: an unlocked master
 	int voices = 1;
 };
 
@@ -80,7 +82,7 @@ static std::vector<float> play(const Setup &s, double sr, float volts, double se
 	o.syncEnabled = s.syncHz > 0.0;
 	o.distX = s.x;
 	o.distY = s.y;
-	o.setPulseWidth(0.5f);
+	o.setPulseWidth(s.pw);
 	const int n = (int)(seconds * sr);
 	std::vector<float> out((size_t)n);
 	double sph = 0.0;
@@ -89,7 +91,8 @@ static std::vector<float> play(const Setup &s, double sr, float volts, double se
 		o.setPitch(float_4(volts), 1);
 		float sync = 0.f;
 		if (s.syncHz > 0.0) {
-			sph += s.syncHz / sr;
+			const double hz = s.syncToHz > 0.0 ? s.syncHz * std::pow(s.syncToHz / s.syncHz, (double)i / n) : s.syncHz;
+			sph += hz / sr;
 			sph -= std::floor(sph);
 			sync = (float)std::sin(2.0 * M_PI * sph);
 		}
@@ -165,6 +168,133 @@ int main() {
 			}
 			std::printf("\n");
 		}
+	// pulse widths at their ends with X and Y at theirs: an edge 1e-4 of a cycle from the next one
+	for (bool analog : {false, true})
+		for (float pw : {0.01f, 0.99f}) {
+			std::printf("sqr %s, PW %.2f, X %.2f Y %.2f:", analog ? "analog" : "digital", pw, pw, 1.f - pw);
+			for (int key = 36; key <= 84; key += 24) {
+				Setup s;
+				s.wave = TIARE_SQR;
+				s.analog = analog;
+				s.pw = pw;
+				s.x = pw;
+				s.y = 1.f - pw;
+				const float volts = (key - 60) / 12.f;
+				const auto y = play(s, 48000.0, volts, 2.0);
+				float peak = 0.f;
+				for (float v : y)
+					peak = std::max(peak, std::fabs(v));
+				const double ih = inharmonicDb(y, 48000.0, 261.6255653 * std::pow(2.0, volts));
+				std::printf(" %d: %.1f dB, peak %.2f V", key, ih, peak);
+				// a 1 % pulse is nearly flat in harmonics: what folds back at C6 is the decimator's, not a burst
+				CHECK(ih < (key <= 60 ? -75.0 : -50.0) && peak < 6.5f, "sqr PW %.2f key %d: fold-back %.1f dB, peak %.2f V", pw, key, ih, peak);
+			}
+			std::printf("\n");
+		}
+	// a wave's value and slope just beside a phase are read from points that never reach past the next event, so a
+	// sync point (or an event) close to another one gets the right step and ramp: points 1e-4 to 1.5e-3 of a cycle
+	// from every event, both sides, against a one-sided difference over 1e-5
+	for (bool analog : {false, true})
+		for (int wave : {TIARE_SIN, TIARE_TRI, TIARE_SAW})
+			for (const auto &xy : {std::pair<float, float>(0.5f, 0.5f), std::pair<float, float>(0.3f, 0.7f)}) {
+				TiareOscillator<float_4> o;
+				o.channels = 1;
+				o.analog = analog;
+				o.distX = xy.first;
+				o.distY = xy.second;
+				float ev[4];
+				const int n = o.eventPhases(wave, 0, ev);
+				double worst = 0.0;
+				for (int k = 0; k < n; k++)
+					for (float off : {1e-4f, 5e-4f, 1.5e-3f})
+						for (float at : {ev[k] + off, ev[k] - off})
+							for (float side : {-1.f, 1.f}) {
+								float v, sl;
+								o.sideOf(wave, 0, at, side, v, sl);
+								const float e = 1e-5f;
+								const float a = o.laneWave(wave, 0, at + side * e), b = o.laneWave(wave, 0, at + side * 2.f * e);
+								const double ref = side * (b - a) / e;
+								worst = std::max(worst, std::fabs(sl - ref) / (std::fabs(ref) + 1.0));
+								worst = std::max(worst, (double)std::fabs(v - o.laneWave(wave, 0, at + side * 1e-6f)));
+							}
+				CHECK(worst < 0.05, "%s %s X %.1f Y %.1f: value or slope beside an event off by %.3f", names[wave], analog ? "analog" : "digital", xy.first, xy.second, worst);
+			}
+	// sync from an unlocked master sweeping 100 Hz to 3 kHz: the sync points fall anywhere, right beside events too
+	// (printed: the third difference's crest; with every step and ramp right it stays near the steady saw's)
+	for (bool soft : {false, true})
+		for (int wave : {TIARE_SIN, TIARE_TRI, TIARE_SAW, TIARE_SQR}) {
+			Setup s;
+			s.wave = wave;
+			s.analog = false;
+			s.soft = soft;
+			s.syncHz = 100.0;
+			s.syncToHz = 3000.0;
+			s.x = 0.3f;
+			s.y = 0.7f;
+			s.pw = 0.3f;
+			const auto y = play(s, 48000.0, 1.f, 4.0);
+			// clicks: the third difference's largest value against its RMS
+			double ms = 0.0, worst = 0.0;
+			for (size_t i = 3; i < y.size(); i++) {
+				const double d3 = (double)y[i] - 3.0 * y[i - 1] + 3.0 * y[i - 2] - y[i - 3];
+				ms += d3 * d3;
+				worst = std::max(worst, std::fabs(d3));
+			}
+			const double crest = 20.0 * std::log10(worst / std::sqrt(ms / (double)(y.size() - 3)));
+			std::printf("%s, %s sync from a sweeping master: third difference's crest %.1f dB\n", names[wave], soft ? "soft" : "hard", crest);
+			CHECK(std::isfinite(crest) && crest < 30.0, "%s %s sweeping sync: third difference's crest %.1f dB", names[wave], soft ? "soft" : "hard", crest);
+		}
+	// DC with phase distortion: every wave but the square (a pulse's DC is its width) centred at any X / Y
+	for (bool analog : {false, true})
+		for (int wave : {TIARE_SIN, TIARE_TRI, TIARE_SAW})
+			for (const auto &xy : {std::pair<float, float>(0.3f, 0.7f), std::pair<float, float>(0.8f, 0.2f), std::pair<float, float>(0.1f, 0.5f)}) {
+				Setup s;
+				s.wave = wave;
+				s.analog = analog;
+				s.x = xy.first;
+				s.y = xy.second;
+				const double dc = dcOf(play(s, 48000.0, 0.f, 1.5), 48000.0);
+				CHECK(std::fabs(dc) < 0.005, "%s %s X %.1f Y %.1f: DC %.4f V", names[wave], analog ? "analog" : "digital", xy.first, xy.second, dc);
+			}
+	// LFO mode keeps the waves as they always were (modulation): the analog saw spans -5 to +5 V
+	{
+		TiareOscillator<float_4> o;
+		o.channels = 1;
+		o.analog = true;
+		float lo = 0.f, hi = 0.f;
+		for (int i = 0; i < 48000; i++) {
+			o.setPitch(float_4(0.f), 100);   // 2.6 Hz
+			o.process(1.f / 48000.f, float_4(0.f), 1 << TIARE_SAW);
+			lo = std::min(lo, 5.f * o.out[TIARE_SAW][0]);
+			hi = std::max(hi, 5.f * o.out[TIARE_SAW][0]);
+		}
+		std::printf("LFO analog saw: %.3f to %.3f V\n", lo, hi);
+		CHECK(std::fabs(lo + 5.f) < 0.05f && std::fabs(hi - 5.f) < 0.05f, "LFO analog saw spans %.3f to %.3f V", lo, hi);
+	}
+	// an output plugged in again, or the oscillator back from LFO mode, starts clean: as one whose wave never ran
+	for (int from : {0, 1}) {   // 0: the saw unplugged for a while, 1: LFO mode for a while
+		TiareOscillator<float_4> a, c;
+		for (auto *o : {&a, &c}) {
+			o->channels = 1;
+			o->analog = true;
+		}
+		bool same = true;
+		const int n = 48000;
+		for (int i = 0; i < 3 * n; i++) {
+			const bool middle = i >= n && i < 2 * n;
+			const int factor = from == 1 && middle ? 100 : 1;
+			const int wa = from == 0 && middle ? 0 : 1 << TIARE_SAW;
+			const int wc = i < 2 * n ? 0 : 1 << TIARE_SAW;
+			// at 2 kHz the saw has jumps pending in its corrector at any moment
+			a.setPitch(float_4(3.f), factor);
+			c.setPitch(float_4(3.f), factor);
+			a.process(1.f / 48000.f, float_4(0.f), wa);
+			c.process(1.f / 48000.f, float_4(0.f), wc);
+			if (i >= 2 * n)
+				same = same && a.out[TIARE_SAW][0] == c.out[TIARE_SAW][0];
+		}
+		CHECK(same, "%s: the saw plays on stale state", from ? "back from LFO mode" : "plugged in again");
+	}
 	// CPU: four voices, the saw out, C4
 	{
 		Setup s;

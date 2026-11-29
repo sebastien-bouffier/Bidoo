@@ -37,8 +37,10 @@ T expCurve(T x) {
 	return (3 + x * (-13 + 5 * x)) / (3 + 2 * x);
 }
 
-// expCurve's mean over [0, 1] (16.875 ln (5/3) - 9): the analog saw takes it off, so it is centred like the others
-static constexpr float kExpCurveMean = -0.379818f;
+// expCurve's integral from 0 to t (t in [0, 1]): 1.25 t^2 - 10.25 t + 16.875 ln ((2 t + 3) / 3)
+inline double expCurveIntegral(double t) {
+	return 1.25 * t * t - 10.25 * t + 16.875 * std::log((2.0 * t + 3.0) / 3.0);
+}
 
 enum TiareWave { TIARE_SIN, TIARE_TRI, TIARE_SAW, TIARE_SQR, TIARE_WAVES };
 
@@ -69,11 +71,54 @@ T tiareWave(int wave, T phase, bool analog, T pulseWidth) {
 		case TIARE_SAW: {
 			T x = phase + 0.5f;
 			x -= simd::trunc(x);
-			return analog ? kExpCurveMean - expCurve(x) : 2 * x - 1;
+			return analog ? -expCurve(x) : 2 * x - 1;
 		}
 		default:
 			return simd::ifelse(phase < pulseWidth, T(1.f), T(-1.f));
 	}
+}
+
+// The integral of a wave (not the square) over its distorted phase, from 0 to d (d in [0, 1]): closed forms of
+// tiareWave's pieces (the digital sine's Pade taken as the sine it stands for).
+inline double tiareWaveIntegral(int wave, bool analog, double d) {
+	switch (wave) {
+		case TIARE_SIN:
+			if (analog) {
+				if (d < 0.5)
+					return d - 16.0 / 3.0 * (std::pow(d - 0.25, 3) + 0.015625);
+				return 1.0 / 3.0 - ((d - 0.5) - 16.0 / 3.0 * (std::pow(d - 0.75, 3) + 0.015625));
+			}
+			return (1.0 - std::cos(2.0 * M_PI * d)) / (2.0 * M_PI);
+		case TIARE_TRI:
+			if (analog) {
+				const double a = -(expCurveIntegral(1.0) - expCurveIntegral(0.5)) / 2.0;
+				const double b = a + expCurveIntegral(1.0) / 2.0;
+				if (d < 0.25)
+					return -(expCurveIntegral(2.0 * d + 0.5) - expCurveIntegral(0.5)) / 2.0;
+				if (d < 0.75)
+					return a + expCurveIntegral(2.0 * d - 0.5) / 2.0;
+				return b - expCurveIntegral(2.0 * d - 1.5) / 2.0;
+			}
+			if (d < 0.25)
+				return 2.0 * d * d;
+			if (d < 0.75)
+				return 2.0 * d - 2.0 * d * d - 0.25;
+			return 2.0 * (1.0 - d) * (1.0 - d);
+		default:   // saw
+			if (analog) {
+				if (d < 0.5)
+					return -(expCurveIntegral(d + 0.5) - expCurveIntegral(0.5));
+				return -(expCurveIntegral(1.0) - expCurveIntegral(0.5)) - expCurveIntegral(d - 0.5);
+			}
+			return d < 0.5 ? d * d : (1.0 - d) * (1.0 - d);
+	}
+}
+
+// A wave's mean over a cycle with the phase distorted through (x, y): the phase spends x of the cycle on [0, y]
+// and 1 - x on [y, 1], so (x / y) S (y) + ((1 - x) / (1 - y)) (S (1) - S (y)).
+inline double tiareWaveMean(int wave, bool analog, double x, double y) {
+	const double sy = tiareWaveIntegral(wave, analog, y), s1 = tiareWaveIntegral(wave, analog, 1.0);
+	return x / y * sy + (1.0 - x) / (1.0 - y) * (s1 - sy);
 }
 
 // Distorted phase: a line from (0, 0) to (x, y), then to (1, 1).
@@ -125,6 +170,13 @@ struct TiareOscillator {
 	T nyquist1[TIARE_WAVES] = {}, nyquist2[TIARE_WAVES] = {};
 	dsp::TRCFilter<T> sqrFilter;
 	T out[TIARE_WAVES];
+	// At the audio rate every wave but the square is centred: its mean over a cycle at this X, Y
+	// taken off (worked out again when X, Y or the mode change). LFO mode keeps the waves as they are.
+	T dcOffset[TIARE_WAVES] = {};
+	T dcX = -1.f, dcY = -1.f;
+	bool dcAnalog = false;
+	// the waves in use at the last audio-rate step: one that comes back starts from silence
+	int prevWaves = 0;
 
 	TiareOscillator() {
 		for (int k = 0; k < 8; k++)
@@ -145,10 +197,40 @@ struct TiareOscillator {
 		return tiareWave<float>(wave, tiareDistort(p, distX[i], distY[i]), analog, pulseWidth[i]);
 	}
 
+	void updateDc() {
+		bool same = analog == dcAnalog;
+		for (int i = 0; i < 4; i++)
+			same = same && distX[i] == dcX[i] && distY[i] == dcY[i];
+		if (same)
+			return;
+		dcAnalog = analog;
+		dcX = distX;
+		dcY = distY;
+		for (int w = 0; w < TIARE_WAVES; w++)
+			for (int i = 0; i < 4; i++)
+				dcOffset[w][i] = w == TIARE_SQR ? 0.f : (float)tiareWaveMean(w, analog, distX[i], distY[i]);
+	}
+
+	// How far from phase th, towards side (+1 above, -1 below), the next event of wave w of lane i
+	// lies (at most a cycle).
+	float room(int w, int i, float th, float side) {
+		float ev[4];
+		const int n = eventPhases(w, i, ev);
+		float best = 1.f;
+		for (int k = 0; k < n; k++) {
+			float d = side > 0.f ? ev[k] - th : th - ev[k];
+			d -= std::floor(d);
+			if (d > 1e-6f)
+				best = std::min(best, d);
+		}
+		return best;
+	}
+
 	// Wave w of lane i on one side of phase th (side +1 above, -1 below): its value there and its
-	// slope against the phase, from three points just beside th (second order).
+	// slope against the phase, from three points just beside th (second order), all closer to th
+	// than a third of the way to the next event that side, so none lies past one.
 	void sideOf(int w, int i, float th, float side, float& value, float& slope) {
-		const float e = 1e-5f, h = 1e-3f;
+		const float h = std::min(1e-3f, room(w, i, th, side) / 3.f), e = 0.01f * h;
 		const float a = laneWave(w, i, th + side * e);
 		const float b = laneWave(w, i, th + side * (e + h));
 		const float c = laneWave(w, i, th + side * (e + 2.f * h));
@@ -189,12 +271,18 @@ struct TiareOscillator {
 	}
 
 	// A band-limited step for the jump and a band-limited ramp for the change of slope of wave w,
-	// lane i, at phase th, met moving by dp per oversampled sample, `since` samples ago.
+	// lane i, at phase th, met moving by dp per oversampled sample, `since` samples ago. The square
+	// is flat: its edges are steps of exactly 2 (down at the pulse width, up at 0), no ramp.
 	void correct(int w, int i, float th, float dp, float since) {
+		const float dir = dp > 0.f ? 1.f : -1.f;
+		if (w == TIARE_SQR) {
+			const float pwEdge = tiareUndistort(pulseWidth[i], distX[i], distY[i]);
+			blep[w].step(i, dir * (std::fabs(th - pwEdge) < std::fabs(th) ? -2.f : 2.f), since);
+			return;
+		}
 		float vb, sb, va, sa;
 		sideOf(w, i, th, -1.f, vb, sb);
 		sideOf(w, i, th, 1.f, va, sa);
-		const float dir = dp > 0.f ? 1.f : -1.f;
 		blep[w].step(i, dir * (va - vb), since);
 		blep[w].ramp(i, (sa - sb) * std::fabs(dp), since);
 	}
@@ -276,6 +364,7 @@ struct TiareOscillator {
 	// LFO mode: one step at the sample rate, the waves as they are (no band limiting, no
 	// oversampling); a sync restarts (hard) or turns back (soft) the phase
 	void processLfo(float sampleTime, T syncValue, int waves) {
+		prevWaves = 0;   // back at the audio rate, every wave starts clean
 		T deltaPhase = simd::clamp(freq * sampleTime, 1e-9f, 0.35f);
 		if (syncEnabled) {
 			T sync = (lastSync <= 0.f) & (syncValue > 0.f);
@@ -307,6 +396,20 @@ struct TiareOscillator {
 			processLfo(sampleTime, syncValue, waves);
 			return;
 		}
+		// a wave plugged in again (or back from LFO mode) starts from silence, not from what its
+		// corrector, decimator and filters held when it stopped
+		const int fresh = waves & ~prevWaves;
+		prevWaves = waves;
+		for (int w = 0; w < TIARE_WAVES; w++) {
+			if (!(fresh & (1 << w)))
+				continue;
+			blep[w].reset();
+			decimator[w] = {};
+			nyquist1[w] = nyquist2[w] = 0.f;
+			if (w == TIARE_SQR)
+				sqrFilter.reset();
+		}
+		updateDc();
 		float dt = sampleTime * 0.5f;
 		T sub[TIARE_WAVES][2];
 		T syncStart = lastSync;
@@ -349,7 +452,7 @@ struct TiareOscillator {
 				scanEvents(i, p, d * sc, 0.f, sc, d, waves);
 				if (soft) {
 					// Soft sync: the phase turns back at the crossing, every slope flips there.
-					for (int w = 0; w < TIARE_WAVES; w++) {
+					for (int w = 0; w < TIARE_SQR; w++) {   // the square is flat: nothing to turn back
 						if (!(waves & (1 << w)))
 							continue;
 						float v, sl;
@@ -365,10 +468,13 @@ struct TiareOscillator {
 					for (int w = 0; w < TIARE_WAVES; w++) {
 						if (!(waves & (1 << w)))
 							continue;
+						// the values right at the sync point and at 0, wherever the events lie
+						blep[w].step(i, laneWave(w, i, 0.f) - laneWave(w, i, at), 1.f - sc);
+						if (w == TIARE_SQR)
+							continue;
 						float vb, sb, va, sa;
 						sideOf(w, i, at, -1.f, vb, sb);
 						sideOf(w, i, 0.f, 1.f, va, sa);
-						blep[w].step(i, va - vb, 1.f - sc);
 						blep[w].ramp(i, (sa - sb) * d, 1.f - sc);
 					}
 					const float restart = (1.f - sc) * d;
@@ -384,7 +490,7 @@ struct TiareOscillator {
 				if (!(waves & (1 << w)))
 					continue;
 				float lanes[4];
-				tiareWave<T>(w, distorted, analog, pulseWidth).store(lanes);
+				(tiareWave<T>(w, distorted, analog, pulseWidth) - dcOffset[w]).store(lanes);
 				blep[w].push(lanes);
 				blep[w].pull(lanes);
 				sub[w][s] = T::load(lanes);
