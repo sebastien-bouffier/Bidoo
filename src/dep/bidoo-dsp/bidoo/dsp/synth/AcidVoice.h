@@ -68,6 +68,8 @@ struct AcidVoiceConfig
         return r01 <= kFeedbackKnee ? kFeedbackLine * r01 : kFeedbackLine * r01 + (kFeedbackTop - kFeedbackLine) * x * x;
     }
     static constexpr double kMaxHz = 20000.0;       // Whittle limits his to about this
+    // Up to 50 kHz the ladder runs at 4 x for notes from here, 2 x under (fold-back measured at the panel's defaults)
+    static constexpr double kLadder4xFromHz = 300.0;
     // The diodes (by ear; nothing published on the ladder's level)
     static constexpr double kBend = 0.9;
     static constexpr double kAsymmetry = 0.15;
@@ -97,19 +99,22 @@ public:
 
     // The ladder's diodes turn whatever reaches them into harmonics of every order, which fold back as soon as they pass
     // the rate the ladder runs at. So the oscillator is band limited to about the audio band (a half-band low pass at its
-    // own rate) and the ladder runs at about 4 x 48 kHz: 4 x up to 50 kHz, 2 x up to 100 kHz, 1 x above. The oscillator
-    // runs at half the ladder's rate (2 x, 1 x, 1 x), where it always ran. At 2 x with the oscillator's full band, the
-    // fold-back reached -6 dB re the harmonics at C7 with the filter at its defaults (bidoo-doctor, 2026-11-29).
-    // oversample 0: that choice; else the ladder's factor, 1, 2 or 4.
+    // own rate) and the ladder runs at about 4 x 48 kHz for high notes: up to 50 kHz the oscillator runs at 2 x and the
+    // ladder at 2 x for notes under kLadder4xFromHz, 4 x from there (chosen when a note starts with the VCA shut: its
+    // 4 ms delay hides the change); 2 x (oscillator 1 x) up to 100 kHz; 1 x above. At 2 x with the oscillator's full
+    // band, the fold-back reached -6 dB re the harmonics at C7 with the filter at its defaults (bidoo-doctor, 2026-11-29).
+    // oversample 0: that choice; else the ladder's factor, 1, 2 or 4, all notes alike (up to 50 kHz at least 2: the
+    // oscillator always runs at 2 x there).
     void prepare (double sampleRate, int oversample = 0) noexcept
     {
         fs = sampleRate;
-        os = oversample > 0 ? (oversample >= 4 ? 4 : (oversample >= 2 ? 2 : 1))
-                            : (sampleRate <= 50000.0 ? 4 : (sampleRate <= 100000.0 ? 2 : 1));
-        oscOs = os == 4 ? 2 : 1;
+        const bool low = sampleRate <= 50000.0;
+        autoRate = oversample <= 0 && low;
+        osTop = oversample > 0 ? (oversample >= 4 ? 4 : (oversample >= 2 || low ? 2 : 1))
+                               : (low ? 4 : (sampleRate <= 100000.0 ? 2 : 1));
+        oscOs = low || osTop == 4 ? 2 : 1;
         fsOs = fs * oscOs;
-        fsLadder = fs * os;
-        ladder.prepare (fsLadder);
+        setLadderRate (autoRate ? 2 : osTop);
         ladder.setNonlinearity (Cfg::kBend, Cfg::kAsymmetry);
         ctrlSamples = std::max (1, (int) std::lround (fs / 6000.0));
         ctrlPeriod = ctrlSamples / fs;
@@ -139,7 +144,7 @@ public:
         down2 = {};
         down4 = {};
         up4 = {};
-        band[0] = band[1] = {};
+        band[0] = band[1] = bandDown = bandUp = {};
         bandPrev = 0.f;
         bandOdd = false;
         phase = 0.0;
@@ -197,7 +202,15 @@ public:
     // One sample: volts per octave (0 V = C4), gate, accent, slide. Returns about +-1 at full level.
     BIDOO_DSP_INLINE float process (float pitch, bool gate, bool accent, bool slide) noexcept
     {
+        const bool shut = veg * rel + Cfg::kAccentVcaGain * vcaAccent < 1.0e-4;
+        noteStarted = false;
         notes (gate, accent, slide);
+        if (autoRate && noteStarted && shut)
+        {
+            const int want = 261.6255653005986 * std::exp2 ((double) pitch + tune) >= Cfg::kLadder4xFromHz ? 4 : 2;
+            if (want != os)
+                setLadderRate (want);
+        }
 
         // pitch: straight while nothing is sounding on, through the RC while a note is held
         const bool held = effPrev;
@@ -253,6 +266,14 @@ public:
         if (os == 1)
         {
             y = ladderSample (oscSample());
+        }
+        else if (os == 2 && oscOs == 2)
+        {
+            // both at 2 x: the oscillator brought down to the base rate and up again
+            const float a0 = oscNaive(), a1 = oscNaive();
+            float u0, u1;
+            bandUp.up (Coefs8::c, bandDown.down (Coefs8::c, a0, a1), u0, u1);
+            y = (double) down2.down (Coefs8::c, (float) ladderSample (u0), (float) ladderSample (u1));
         }
         else if (os == 2)
         {
@@ -318,6 +339,7 @@ private:
             {
                 meg = std::min (meg, 1.0);
                 megAttack = true;
+                noteStarted = true;
                 vegStage = vegDelaySamples > 0 ? VegDelay : VegAttack;
                 vegCount = vegDelaySamples;
                 releasing = false;
@@ -448,6 +470,23 @@ private:
         }
     }
 
+    // The ladder at fs x factor, from silence (the VCA is shut when this changes it), with its filters and control.
+    void setLadderRate (int factor) noexcept
+    {
+        os = factor;
+        fsLadder = fs * os;
+        ladder.prepare (fsLadder);
+        down2 = {};
+        down4 = {};
+        up4 = {};
+        bandDown = {};
+        bandUp = {};
+        tickControl (0.0);
+        g = gTarget;
+        K = kTarget;
+        gStep = kStep = 0.0;
+    }
+
     // One sample of the ladder, at its rate.
     BIDOO_DSP_INLINE double ladderSample (float x) noexcept
     {
@@ -520,12 +559,13 @@ private:
     KaiserBlepCorrector blep;
     IirHalfBand<8> down2;
     IirHalfBand<4> down4, up4;
-    IirHalfBand<8> band[2];
+    IirHalfBand<8> band[2], bandDown, bandUp;
     float bandPrev = 0.f;
     bool bandOdd = false;
 
     double fs = 48000.0, fsOs = 96000.0, fsLadder = 192000.0; // fsOs: the oscillator's rate
-    int os = 4, oscOs = 2;
+    int os = 4, oscOs = 2, osTop = 4;
+    bool autoRate = true, noteStarted = false;
     // settings
     double cutoffHz = 800.0, res = 0.0, envMod = 0.5, accentAmount = 0.5, tune = 0.0;
     double waveTarget = 0.0, wave = 0.0, waveStep = 0.001;
