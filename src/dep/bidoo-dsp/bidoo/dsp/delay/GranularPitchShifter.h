@@ -30,6 +30,7 @@ public:
         coarseCandidate.assign ((size_t) ((search + corrLen + step - 1) / step), 0.0f);
         reference.assign ((size_t) corrLen, 0.0f);
         coarseScore.assign ((size_t) (search / step + 1), 0.0f);
+        hold = std::max (1, (int) (0.02 * sr));
         reset();
     }
 
@@ -38,6 +39,8 @@ public:
         buffer.reset();
         mix = 0.0f;
         running = false;
+        offFor = hold; // a shift of 0 from the start is off at once
+        stale[0] = stale[1] = false;
         grain[0] = { base + window * 0.5f, 0.5f };
         grain[1] = { base, 0.0f };
     }
@@ -47,13 +50,19 @@ public:
 
     void setSemitones (float semitones)
     {
-        on = std::abs (semitones) > 0.01f;
-        ratio = std::pow (2.0f, semitones / 12.0f);
+        shifting = std::abs (semitones) > 0.01f;
+        if (shifting)
+            offFor = 0;
+        const float r = std::pow (2.0f, semitones / 12.0f);
+        if (r != ratio)
+            stale[0] = stale[1] = true; // grains started at another ratio: watched (phaseStep)
+        ratio = r;
     }
 
     float process (float x)
     {
         buffer.write (x);
+        const bool on = holdOn();
         mix += ((on ? 1.0f : 0.0f) - mix) * 0.002f;
         if (! on && mix < 0.0005f)
         {
@@ -70,16 +79,10 @@ public:
             grain[1].phase = 0.0f;
             restart (1, speed);
         }
-        const float inc = std::abs (speed) / window; // grain phase per sample
         const float hi = base + window + (float) search;
+        const float inc = phaseStep (speed, hi); // grain phase per sample
         for (int g = 0; g < 2; ++g)
-        {
-            auto& gr = grain[g];
-            gr.phase += inc;
-            gr.delay += speed;
-            if (gr.phase >= 1.0f || gr.delay < base || gr.delay > hi)
-                restart (g, speed);
-        }
+            advance (g, speed, inc, hi);
         // both grains read at once (same samples as two read() calls)
         SincDelayLine::Spot sa, sb;
         buffer.locate (grain[0].delay, sa);
@@ -98,6 +101,7 @@ public:
     void idle()
     {
         buffer.write (0.0f);
+        const bool on = holdOn();
         mix += ((on ? 1.0f : 0.0f) - mix) * 0.002f;
         if (! on && mix < 0.0005f)
         {
@@ -113,16 +117,10 @@ public:
             grain[1].phase = 0.0f;
             restart (1, speed);
         }
-        const float inc = std::abs (speed) / window;
         const float hi = base + window + (float) search;
+        const float inc = phaseStep (speed, hi);
         for (int g = 0; g < 2; ++g)
-        {
-            auto& gr = grain[g];
-            gr.phase += inc;
-            gr.delay += speed;
-            if (gr.phase >= 1.0f || gr.delay < base || gr.delay > hi)
-                restart (g, speed);
-        }
+            advance (g, speed, inc, hi);
     }
     void clearAudio() { buffer.reset(); }
 
@@ -133,6 +131,56 @@ private:
     {
         float delay, phase;
     };
+
+    // Whether it runs: a shift of 0 switches it off (it fades to the dry signal) only once it has
+    // lasted `hold` samples (20 ms), so a shift gliding through 0 (an automated Pitch) does not dip
+    // for the blocks it spends within 0.01 semitone of it.
+    bool holdOn()
+    {
+        if (! shifting && offFor < hold)
+            ++offFor;
+        return shifting || offFor < hold;
+    }
+
+    // The grains' phase per sample: |speed| / window, so a grain sweeps window samples of delay over
+    // its window. At a steady ratio a grain never runs out of buffer before its window ends (it
+    // starts within the search range of the end it sweeps from). A ratio that moves, above all one
+    // crossing 0 (a grain started for one direction then sweeps the other way), can take a grain to
+    // the range's edge in the middle of its window, where its restart at full gain clicked
+    // (bidoo-doctor: automating Retour's Pitch, -43 dB). Then both grains' windows run faster, so
+    // that one ends at its edge: the pair stays complementary (no dip) and the restart is silent.
+    // A steady ratio never comes within 2 samples of that, nor does a grain in the last 2 % of its
+    // window (a restart there is under -48 dB, and the phase's rounding ends some grains a sample
+    // late), so a steady ratio plays bit for bit as before. Only a grain started before the last
+    // change of ratio is watched (stale): one started since sweeps as at a steady ratio.
+    float phaseStep (float speed, float hi) const
+    {
+        const float a = std::abs (speed);
+        float inc = a / window;
+        if (! (stale[0] || stale[1]))
+            return inc;
+        for (int g = 0; g < 2; ++g)
+        {
+            if (! stale[g])
+                continue;
+            const auto& gr = grain[g];
+            const float room = speed < 0.0f ? gr.delay - base : hi - gr.delay; // delay left before the edge
+            const float left = 1.0f - gr.phase;                                // window left
+            if (a > 0.0f && left > 0.02f && room < left * window - 2.0f)
+                inc = std::max (inc, room > 0.0f ? a * left / room : 1.0f);
+        }
+        return inc;
+    }
+
+    // One grain one sample on: a new grain when its window ends or it leaves the range.
+    void advance (int g, float speed, float inc, float hi)
+    {
+        auto& gr = grain[g];
+        gr.phase += inc;
+        gr.delay += speed;
+        if (gr.phase >= 1.0f || gr.delay < base || gr.delay > hi)
+            restart (g, speed);
+    }
 
     // A new grain: from the far end of the window it will sweep, offset by the lag whose
     // signal matches the other grain best. The lags are tried from the middle of the search range
@@ -150,6 +198,7 @@ private:
     {
         auto& gr = grain[g];
         const auto& other = grain[1 - g];
+        stale[g] = false;
         gr.phase -= std::floor (gr.phase);
         const float start = speed < 0.0f ? base + window : base; // pitch up: the delay shrinks
         const int od = (int) other.delay;
@@ -308,6 +357,8 @@ private:
     float window = 2400.0f, base = 10.0f, mix = 0.0f, ratio = 1.0f;
     int search = 576, corrLen = 384;
     int step = 2; // the coarse search's grid in samples: 2 up to 48 kHz, more above (restart())
-    bool on = false, running = false;
+    bool shifting = false, running = false;
+    int hold = 960, offFor = 960; // samples a shift of 0 lasts before it switches off (holdOn())
+    bool stale[2] {}; // the grain started before the last change of ratio (phaseStep)
 };
 } // namespace bidoo::dsp
