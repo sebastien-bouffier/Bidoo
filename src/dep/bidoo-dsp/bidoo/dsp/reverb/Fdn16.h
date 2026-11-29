@@ -73,6 +73,12 @@ public:
             a.reset();
         for (auto& st : absorb)
             st.reset();
+        if (rampLeft > 0)
+        {
+            // (a ramp under way lands at once: what the next sound starts from)
+            rampLeft = 1;
+            stepRamp();
+        }
         for (int p = 0; p < kLines / 2; ++p)
             rotPhase[(size_t) p] = 2.0 * kPi * (0.37 + 0.381966 * p);
         for (int j = 0; j < kLines; ++j)
@@ -153,8 +159,14 @@ public:
     // Designs the absorption stages for the decay curve logT (log of the RT60 in seconds at each
     // fit point, AttenuationFit::freqAt (k)); freeze 0..1 fades towards a 5000 s tail;
     // modDepthSamples is the length modulation depth (the loops' mean length includes it).
-    void designAbsorption (const double* logT, double freeze, float modDepthSamples)
+    // rampTicks > 0: the line gains and the stages' coefficients run from where they are to the new design
+    // linearly over the next rampTicks ticks, instead of jumping there (a design per sub-block then moves
+    // without a step every sub-block: zipper noise while the decay is automated); 0, the default, jumps
+    // (the first design, after a reset). The same design asked again changes nothing either way.
+    void designAbsorption (const double* logT, double freeze, float modDepthSamples, int rampTicks = 0)
     {
+        if (rampTicks > 0)
+            saveRampStart();
         // reference: the mean loop length (delay + in-loop all-pass)
         double ref = 0.0;
         for (int j = 0; j < kLines; ++j)
@@ -182,7 +194,14 @@ public:
             }
             lastFitLen[(size_t) j] = curLen[(size_t) j];
         }
+        if (rampTicks > 0)
+            startRamp (rampTicks);
+        else
+            rampLeft = 0;
     }
+
+    // True while the absorption runs towards its last design (designAbsorption's rampTicks).
+    bool absorptionRamping() const { return rampLeft > 0; }
 
     // One sample. li0, li1: what goes into the two blocks; cosT, sinT: the cross-feed rotation
     // between the blocks; modDepth: length modulation (samples); glide: length smoothing per
@@ -196,6 +215,8 @@ public:
 
         // (in three passes: the lengths and the read weights of all the lines are independent
         // lanes the compiler vectorises; only the reads themselves go line by line)
+        if (rampLeft > 0)
+            stepRamp();
         float y[kLines];
         double v[kLines];
         float frac[kLines], hw[6][kLines];
@@ -294,10 +315,91 @@ private:
         bf (0, 4); bf (1, 5); bf (2, 6); bf (3, 7);
     }
 
+    // designAbsorption's ramp: where the coefficients and gains started (saveRampStart), then the step per tick
+    // (startRamp: the new design kept as the target, the values put back at the start), the last tick landing
+    // exactly on the target
+    void saveRampStart()
+    {
+        rampFrom.gain = lineGain;
+        for (int st = 0; st < kStages; ++st)
+            absorb[(size_t) st].copyCoeffs (rampFrom.c[(size_t) st]);
+    }
+    void startRamp (int ticks)
+    {
+        rampTo.gain = lineGain;
+        const double k = 1.0 / ticks;
+        for (int j = 0; j < kLines; ++j)
+        {
+            rampStep.gain[(size_t) j] = (rampTo.gain[(size_t) j] - rampFrom.gain[(size_t) j]) * k;
+            lineGain[(size_t) j] = rampFrom.gain[(size_t) j];
+        }
+        for (int st = 0; st < kStages; ++st)
+        {
+            auto& to = rampTo.c[(size_t) st];
+            const auto& from = rampFrom.c[(size_t) st];
+            auto& step = rampStep.c[(size_t) st];
+            absorb[(size_t) st].copyCoeffs (to);
+            for (int c = 0; c < 5; ++c)
+                for (int j = 0; j < kLines; ++j)
+                    step[(size_t) c][(size_t) j] = (to[(size_t) c][(size_t) j] - from[(size_t) c][(size_t) j]) * k;
+            absorb[(size_t) st].setCoeffs (from);
+        }
+        rampLeft = ticks;
+    }
+    void stepRamp()
+    {
+        if (--rampLeft == 0)
+        {
+            lineGain = rampTo.gain;
+            for (int st = 0; st < kStages; ++st)
+                absorb[(size_t) st].setCoeffs (rampTo.c[(size_t) st]);
+            return;
+        }
+        for (int j = 0; j < kLines; ++j)
+            lineGain[(size_t) j] += rampStep.gain[(size_t) j];
+        for (int st = 0; st < kStages; ++st)
+            absorb[(size_t) st].addCoeffs (rampStep.c[(size_t) st]);
+    }
+
     // one absorption stage of all the lines, laid out lane by lane
     struct StageLanes
     {
         double b0[kLines], b1[kLines], b2[kLines], a1[kLines], a2[kLines], s1[kLines], s2[kLines];
+        using Coeffs = std::array<std::array<double, kLines>, 5>; // b0, b1, b2, a1, a2 of every lane
+
+        void copyCoeffs (Coeffs& c) const
+        {
+            for (int j = 0; j < kLines; ++j)
+            {
+                c[0][(size_t) j] = b0[j];
+                c[1][(size_t) j] = b1[j];
+                c[2][(size_t) j] = b2[j];
+                c[3][(size_t) j] = a1[j];
+                c[4][(size_t) j] = a2[j];
+            }
+        }
+        void setCoeffs (const Coeffs& c)
+        {
+            for (int j = 0; j < kLines; ++j)
+            {
+                b0[j] = c[0][(size_t) j];
+                b1[j] = c[1][(size_t) j];
+                b2[j] = c[2][(size_t) j];
+                a1[j] = c[3][(size_t) j];
+                a2[j] = c[4][(size_t) j];
+            }
+        }
+        void addCoeffs (const Coeffs& d)
+        {
+            for (int j = 0; j < kLines; ++j)
+            {
+                b0[j] += d[0][(size_t) j];
+                b1[j] += d[1][(size_t) j];
+                b2[j] += d[2][(size_t) j];
+                a1[j] += d[3][(size_t) j];
+                a2[j] += d[4][(size_t) j];
+            }
+        }
 
         StageLanes()
         {
@@ -357,5 +459,12 @@ private:
     std::array<double, kLines> lineGain {};
     std::array<float, kLines> lfoC {}, lfoS {}, lfoRc {}, lfoRs {};
     std::array<double, AttenuationFit::kFilters> interpGains {};
+    // designAbsorption's ramp (rampTicks > 0)
+    struct RampState
+    {
+        std::array<double, kLines> gain {};
+        std::array<StageLanes::Coeffs, kStages> c {};
+    } rampFrom, rampTo, rampStep;
+    int rampLeft = 0;
 };
 } // namespace bidoo::dsp::reverb

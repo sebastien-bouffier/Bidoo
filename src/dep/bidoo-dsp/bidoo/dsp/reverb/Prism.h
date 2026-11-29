@@ -149,6 +149,13 @@ public:
         // Nothing while frozen, nor on SPRING, NON-LIN or REVERSE (no decaying loop to stretch).
         bool stretch = false;
         std::array<float, kStretchPoints> stretchLog2 {};
+        // (for cabanon's Grotte, 2026-11-29; 0, the default, bit for bit) rampSamples > 0: what configure () works out
+        // from DECAY, DAMP, MOD, the shimmer, Build Up, density, depth and the stretch curve (line gains and damping,
+        // allpass and diffuser gains, reflections' level and high cut, modulation depth, the shimmer's gains and high
+        // cut, the spring's feedback, the stretch filters) runs from where it is to the new values linearly over that
+        // many samples instead of jumping: an owner that moves the settings every rampSamples samples (Grotte: 32)
+        // then glides without a step (zipper noise under automation). Not across a change of algorithm.
+        int rampSamples = 0;
     };
 
     // dense: the FDN algorithms' 16-line voicing (see the top of this file), fixed until the next prepare()
@@ -157,6 +164,8 @@ public:
     void reset();
     // wet output only; non-finite input samples are heard as silence, a non-finite output resets the reverb
     void process (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& s);
+    // the pre-delay read now (samples; gliding under Settings::rampSamples), for tests
+    double preDelayNow() const { return preCur; }
     // seconds for the decay knob of an algorithm, for the screen and tests
     static float decaySeconds (int algo, float decay01);
     static constexpr float kFreezeAt = 126.5f / 127.0f;
@@ -305,6 +314,10 @@ private:
     std::array<int, kTaps> tapTime {};
     std::array<float, kTaps> tapGain {};
     float lastBurstDecay = -1;
+    // Settings::rampSamples: the taps' read places (samples) gliding linearly to tapTime when DECAY moved them, the
+    // step per sample and the samples left (the last one lands on tapTime: the integer reads again)
+    std::array<float, kTaps> tapPos {}, tapStep {};
+    int tapGlideLeft = 0;
     std::array<Allpass, 2> outDiffL, outDiffR;
     float burstDampZL = 0, burstDampZR = 0;
     // shimmer: around the whole reverb, every algorithm (since 2026-11-26 two phase vocoders, and no more
@@ -322,6 +335,9 @@ private:
     float outGain = 1;
     int preSamples = 0, preTarget = 0, preOld = 0; // the pre-delay read now, the one wanted, the one fading out
     float preFade = 1, preFadeInc = 0;             // below 1: a moved pre-delay crossfading (10 ms)
+    double preCur = 0, preMid = 0, preGlideA = 0;  // Settings::rampSamples: the gliding pre-delay (samples), its first
+                                                   // stage and their pole
+    bool preGlide = false;
     bool snapPre = true;
     float dcA = 0.0008f; // the lines' DC guard: 0.0008 at 48 kHz (about 6 Hz), the same corner at any rate
     // per-block coefficients of run(), from the rate (prepare())
@@ -334,6 +350,29 @@ private:
                                                // now -3.6 / -10 / -31 dB for the first three octaves, dense -10 / -24 / -35)
     static constexpr float kShimLpHz = 6000.0f; // its high cut with DAMP at 0
     bool configured = false;
+    // Settings::rampSamples: the values configure () ramps (forRamped's order), where they started, their step per
+    // sample and their targets; the stretch filters too while they stay on (rampEq)
+    static constexpr int kRamped = 12 + 2 * kLines;
+    static constexpr int kRampShimGain = 7; // shimGain's place in forRamped's order
+    std::array<float, kRamped> rampFrom {}, rampTo {}, rampStep {};
+    std::array<double, kLines> eqGainFrom {}, eqGainTo {}, eqGainStep {};
+    std::array<std::array<std::array<double, 5>, AttenuationFit::kStages>, kLines> eqFrom {}, eqTo {}, eqStep {};
+    int rampLeft = 0;
+    bool rampEq = false, stretchWasOn = false;
+    template <class F>
+    void forRamped (F&& f)
+    {
+        for (float* v : { &apGain, &inDiffGain, &erLevel, &erApG, &modDepth, &erLpA, &shimLpA, &shimGain, &shimDirect, &springFb,
+                          &springLpA, &dampA })
+            f (*v);
+        for (auto& g : gain)
+            f (g);
+        for (auto& b : dampB)
+            f (b);
+    }
+    void saveRampStart();
+    void startRamp (int samples);
+    void stepRamp();
     // a change of algorithm: the output fades out (the old algorithm playing on), the buffers are cleared
     // while silent, the new algorithm fades in; snapAlgo: just reset, nothing to fade
     float switchGain = 1;
@@ -593,6 +632,7 @@ inline void PrismReverb::prepare (float sampleRate, bool denseMode)
     nEr = dense ? kEr : 8;
     dcA = 0.0008f * (48000.0f / sr);
     preFadeInc = 1.0f / (0.01f * sr);
+    preGlideA = 1.0 - std::exp (-1.0 / (0.03 * (double) sr));
     shimHpA = 1.0f - std::exp (-prism_detail::kTwoPiF * 160.0f / sr);
     gateA = 1.0f - std::exp (-1.0f / (0.02f * sr));
     envAtk = 1.0f - std::exp (-1.0f / (0.005f * sr));
@@ -697,6 +737,13 @@ inline void PrismReverb::clear()
     snapLen = true;
     snapPre = true;
     preFade = 1;
+    if (tapGlideLeft > 0)
+    {
+        // (a tap glide under way lands at once)
+        for (int k = 0; k < kTaps; ++k)
+            tapPos[(size_t) k] = (float) tapTime[(size_t) k];
+        tapGlideLeft = 0;
+    }
     shimL = shimR = shimEnv = inEnv = shimHpL = shimHpR = shimLpL = shimLpR = 0;
     counter = 0;
     // the modulation starts where prepare() started it, so a reset (or a change of algorithm) plays
@@ -713,9 +760,14 @@ inline void PrismReverb::configure (const Settings& s)
     // the same settings give the same coefficients (everything below depends on them and the rate only)
     if (configured && sameSettings (s, lastSettings))
         return;
+    const int a = std::clamp (s.algo, 0, (int) NumAlgos - 1);
+    // Settings::rampSamples: from where the values are now (a ramp under way included) to the new ones; never the
+    // first time nor across a change of algorithm
+    const bool ramp = s.rampSamples > 0 && configured && a == algo;
+    if (ramp)
+        saveRampStart();
     configured = true;
     lastSettings = s;
-    const int a = std::clamp (s.algo, 0, (int) NumAlgos - 1);
     if (a != algo)
     {
         algo = a;
@@ -827,8 +879,14 @@ inline void PrismReverb::configure (const Settings& s)
     if (snapPre) // after a reset the lines are empty: nothing to fade
     {
         preSamples = preTarget;
+        preCur = preMid = preTarget;
         snapPre = false;
     }
+    // Settings::rampSamples: a moved pre-delay glides (a fractional read through two 30 ms one-poles, the reflections
+    // with it) instead of crossfading 10 ms to each new place: a pre-delay moved once per block changes its speed
+    // smoothly, not at every block (one pole made the pitch of a tone jump at each step, -38 dB of clicks on SPRING at
+    // 96 kHz); it lands exactly on the whole number, where the read is the integer one
+    preGlide = s.rampSamples > 0;
     // DEC at its top: FREEZE (the FDN algorithms): the tail stops decaying and new input is shut out
     freeze = prism_detail::isFdn (a) && (s.decay >= kFreezeAt || s.freeze);
     const float t60 = decaySeconds (a, s.decay);
@@ -901,6 +959,19 @@ inline void PrismReverb::configure (const Settings& s)
         const float norm = 1.0f / std::sqrt (std::max (1.0e-6f, sum));
         for (auto& g : tapGain)
             g *= norm;
+        // (rampSamples: the taps glide to their new places over 20 ms, from where they are, instead of jumping)
+        if (ramp)
+        {
+            tapGlideLeft = std::max (s.rampSamples, (int) (0.02f * sr));
+            for (int k = 0; k < kTaps; ++k)
+                tapStep[(size_t) k] = ((float) tapTime[(size_t) k] - tapPos[(size_t) k]) / (float) tapGlideLeft;
+        }
+        else
+        {
+            for (int k = 0; k < kTaps; ++k)
+                tapPos[(size_t) k] = (float) tapTime[(size_t) k];
+            tapGlideLeft = 0;
+        }
     }
 
     // shimmer
@@ -933,6 +1004,105 @@ inline void PrismReverb::configure (const Settings& s)
     const float shim = freeze ? 0.0f : prism_detail::clampf (s.shimmer, 0.0f, 1.0f);
     shimGain = shim * kShimGain;
     shimDirect = shim * (prism_detail::isFdn (a) ? 0.5f : 0.7f);
+    if (ramp)
+        startRamp (s.rampSamples);
+    else
+        rampLeft = 0;
+}
+
+inline void PrismReverb::saveRampStart()
+{
+    int k = 0;
+    forRamped ([this, &k] (float& v) { rampFrom[(size_t) k++] = v; });
+    stretchWasOn = stretchOn;
+    if (stretchOn)
+        for (int i = 0; i < nLines; ++i)
+        {
+            eqGainFrom[(size_t) i] = lineEqGain[(size_t) i];
+            for (int st = 0; st < AttenuationFit::kStages; ++st)
+            {
+                const auto& q = lineEq[(size_t) i][(size_t) st];
+                eqFrom[(size_t) i][(size_t) st] = { q.b0, q.b1, q.b2, q.a1, q.a2 };
+            }
+        }
+}
+
+inline void PrismReverb::startRamp (int samples)
+{
+    const float k = 1.0f / (float) samples;
+    int idx = 0;
+    forRamped ([&] (float& v)
+               {
+                   const size_t i = (size_t) idx++;
+                   rampTo[i] = v;
+                   rampStep[i] = (v - rampFrom[i]) * k;
+                   v = rampFrom[i];
+               });
+    // the stretch filters ramp only while they stay on (switched on, they start at their design, from rest)
+    rampEq = stretchWasOn && stretchOn;
+    if (rampEq)
+    {
+        const double kd = 1.0 / samples;
+        for (int i = 0; i < nLines; ++i)
+        {
+            eqGainTo[(size_t) i] = lineEqGain[(size_t) i];
+            eqGainStep[(size_t) i] = (eqGainTo[(size_t) i] - eqGainFrom[(size_t) i]) * kd;
+            lineEqGain[(size_t) i] = eqGainFrom[(size_t) i];
+            for (int st = 0; st < AttenuationFit::kStages; ++st)
+            {
+                auto& q = lineEq[(size_t) i][(size_t) st];
+                auto& to = eqTo[(size_t) i][(size_t) st];
+                const auto& from = eqFrom[(size_t) i][(size_t) st];
+                to = { q.b0, q.b1, q.b2, q.a1, q.a2 };
+                for (int c = 0; c < 5; ++c)
+                    eqStep[(size_t) i][(size_t) st][(size_t) c] = (to[(size_t) c] - from[(size_t) c]) * kd;
+                q.b0 = from[0];
+                q.b1 = from[1];
+                q.b2 = from[2];
+                q.a1 = from[3];
+                q.a2 = from[4];
+            }
+        }
+    }
+    rampLeft = samples;
+}
+
+inline void PrismReverb::stepRamp()
+{
+    const bool last = --rampLeft == 0;
+    int idx = 0;
+    forRamped ([&] (float& v)
+               {
+                   const size_t i = (size_t) idx++;
+                   v = last ? rampTo[i] : v + rampStep[i];
+               });
+    if (rampEq)
+        for (int i = 0; i < nLines; ++i)
+        {
+            lineEqGain[(size_t) i] = last ? eqGainTo[(size_t) i] : lineEqGain[(size_t) i] + eqGainStep[(size_t) i];
+            for (int st = 0; st < AttenuationFit::kStages; ++st)
+            {
+                auto& q = lineEq[(size_t) i][(size_t) st];
+                const auto& to = eqTo[(size_t) i][(size_t) st];
+                const auto& d = eqStep[(size_t) i][(size_t) st];
+                if (last)
+                {
+                    q.b0 = to[0];
+                    q.b1 = to[1];
+                    q.b2 = to[2];
+                    q.a1 = to[3];
+                    q.a2 = to[4];
+                }
+                else
+                {
+                    q.b0 += d[0];
+                    q.b1 += d[1];
+                    q.b2 += d[2];
+                    q.a1 += d[3];
+                    q.a2 += d[4];
+                }
+            }
+        }
 }
 
 // --- the algorithms, one stereo sample each
@@ -1106,12 +1276,25 @@ inline void PrismReverb::burst (float inL, float inR, float& outL, float& outR)
     burstL.push (inL);
     burstR.push (inR);
     float l = 0, r = 0;
-    for (int k = 0; k < kTaps; ++k)
+    if (tapGlideLeft > 0)
     {
-        const int t = tapTime[(size_t) k];
-        l += tapGain[(size_t) k] * burstL.readInt (t);
-        r += tapGain[(size_t) (kTaps - 1 - k)] * (k % 2 == 0 ? 1.0f : -1.0f) * burstR.readInt (t + (k % 2 == 0 ? 37 : 71));
+        // the taps on their way to the places DECAY moved them to (Settings::rampSamples), read between samples
+        const bool last = --tapGlideLeft == 0;
+        for (int k = 0; k < kTaps; ++k)
+        {
+            float& p = tapPos[(size_t) k];
+            p = last ? (float) tapTime[(size_t) k] : p + tapStep[(size_t) k];
+            l += tapGain[(size_t) k] * burstL.read (p);
+            r += tapGain[(size_t) (kTaps - 1 - k)] * (k % 2 == 0 ? 1.0f : -1.0f) * burstR.read (p + (k % 2 == 0 ? 37.0f : 71.0f));
+        }
     }
+    else
+        for (int k = 0; k < kTaps; ++k)
+        {
+            const int t = tapTime[(size_t) k];
+            l += tapGain[(size_t) k] * burstL.readInt (t);
+            r += tapGain[(size_t) (kTaps - 1 - k)] * (k % 2 == 0 ? 1.0f : -1.0f) * burstR.readInt (t + (k % 2 == 0 ? 37 : 71));
+        }
     l = outDiffL[1].process (outDiffL[0].process (l, 0.6f), 0.55f);
     r = outDiffR[1].process (outDiffR[0].process (r, 0.6f), 0.55f);
     burstDampZL += dampA * (l - burstDampZL);
@@ -1175,7 +1358,8 @@ inline void PrismReverb::processFinite (const float* inL, const float* inR, floa
             configure (s);
         snapAlgo = false;
         // the crossfades only while something moves: still, the loop is what it always was
-        if (! fadingOut && switchGain >= 1.0f && preFade >= 1.0f && preTarget == preSamples)
+        if (! fadingOut && switchGain >= 1.0f && preFade >= 1.0f && preTarget == preSamples && preCur == (double) preTarget
+            && preMid == (double) preTarget)
             done += run<false> (inL + done, inR + done, outL + done, outR + done, n - done, false);
         else
             done += run<true> (inL + done, inR + done, outL + done, outR + done, n - done, fadingOut);
@@ -1185,29 +1369,57 @@ inline void PrismReverb::processFinite (const float* inL, const float* inR, floa
 template <bool transient>
 inline int PrismReverb::run (const float* inL, const float* inR, float* outL, float* outR, int n, bool fadingOut)
 {
-    const bool shimmerOn = shimGain > 0.0f;
+    // (a shimmer ramping up from 0 is on from this call's first sample: Settings::rampSamples)
+    const bool shimmerOn = shimGain > 0.0f || (rampLeft > 0 && rampTo[kRampShimGain] > 0.0f);
     if (! shimmerOn)
         shimL = shimR = 0;
-    const float hpA = shimHpA, lpA = shimLpA;
+    const float hpA = shimHpA;
     const float gateTarget = freeze ? 0.0f : 1.0f;
     for (int i = 0; i < n; ++i)
     {
+        if (rampLeft > 0)
+            stepRamp(); // Settings::rampSamples
+        const float lpA = shimLpA;
         preL.push (inL[i]);
         preR.push (inR[i]);
         inGate += gateA * (gateTarget - inGate);
         // A moved pre-delay would jump to another place in the input (a click): 10 ms of crossfade
         // instead, to where it is wanted when the fade starts, so a knob on the move is chased.
         float preG = 1, preInL = 0, preInR = 0;
+        bool preFrac = false; // a gliding pre-delay between two samples (Settings::rampSamples)
         if constexpr (transient)
         {
-            if (preFade >= 1.0f && preTarget != preSamples)
+            if (preGlide)
+            {
+                // (no crossfade: one under way lands, the read glides, in double so it reaches the target)
+                preFade = 1.0f;
+                preSamples = preTarget;
+                if (preCur != (double) preTarget || preMid != (double) preTarget)
+                {
+                    preMid += preGlideA * ((double) preTarget - preMid);
+                    preCur += preGlideA * (preMid - preCur);
+                    // (in double the steps stay far above the rounding down to here: it always lands)
+                    if (std::abs ((double) preTarget - preCur) < 1.0e-4 && std::abs ((double) preTarget - preMid) < 1.0e-4)
+                        preCur = preMid = (double) preTarget;
+                }
+                preFrac = preCur != (double) preTarget;
+            }
+            if (preFrac)
+            {
+                preInL = preL.read ((float) preCur);
+                preInR = preR.read ((float) preCur);
+            }
+            else if (preFade >= 1.0f && preTarget != preSamples)
             {
                 preOld = preSamples;
                 preSamples = preTarget;
                 preFade = 0;
             }
-            preInL = preL.readInt (preSamples);
-            preInR = preR.readInt (preSamples);
+            if (! preFrac)
+            {
+                preInL = preL.readInt (preSamples);
+                preInR = preR.readInt (preSamples);
+            }
             if (preFade < 1.0f)
             {
                 preFade = std::min (1.0f, preFade + preFadeInc);
@@ -1215,6 +1427,8 @@ inline int PrismReverb::run (const float* inL, const float* inR, float* outL, fl
                 preInL = preG * preInL + (1.0f - preG) * preL.readInt (preOld);
                 preInR = preG * preInR + (1.0f - preG) * preR.readInt (preOld);
             }
+            if (! preGlide)
+                preCur = preMid = preSamples; // (the crossfade's place: where a glide would start)
         }
         else
         {
@@ -1242,11 +1456,18 @@ inline int PrismReverb::run (const float* inL, const float* inR, float* outL, fl
         if (erLevel > 0.0f)
         {
             float eL = 0, eR = 0;
-            for (int k = 0; k < nEr; ++k)
-            {
-                eL += erGain[(size_t) k] * preL.readInt (preSamples + erTimeL[(size_t) k]);
-                eR += erGain[(size_t) k] * preR.readInt (preSamples + erTimeR[(size_t) k]);
-            }
+            if (preFrac) // the reflections glide with the pre-delay
+                for (int k = 0; k < nEr; ++k)
+                {
+                    eL += erGain[(size_t) k] * preL.read ((float) (preCur + erTimeL[(size_t) k]));
+                    eR += erGain[(size_t) k] * preR.read ((float) (preCur + erTimeR[(size_t) k]));
+                }
+            else
+                for (int k = 0; k < nEr; ++k)
+                {
+                    eL += erGain[(size_t) k] * preL.readInt (preSamples + erTimeL[(size_t) k]);
+                    eR += erGain[(size_t) k] * preR.readInt (preSamples + erTimeR[(size_t) k]);
+                }
             if (transient && preG < 1.0f) // the pre-delay on the move: the old reflections fade out with it
             {
                 float oldL = 0, oldR = 0;
