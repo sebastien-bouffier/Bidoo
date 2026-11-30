@@ -344,7 +344,7 @@ private:
         float drop = 1.0f, dropTarget = 1.0f; // Tape's dropouts
         int dropLeft = 0;
         float leak = 1.0f;                    // Bbd's clock leak, a square at the clock
-        AdaaCentred sat;   // the saturations of Tape and Bbd: centred ADAA, no half-sample average dulling the top
+        AdaaCentred sat;   // the saturations of Tape and Bbd, the limiter of the others: centred ADAA, no half-sample average dulling the top
     };
 
     struct Grain
@@ -402,14 +402,50 @@ private:
         return 1.0f - std::exp (-6.2831853f * std::min (hz, 0.49f * (float) sr) / (float) sr);
     }
 
-    // Transparent below 1 (5 V in VCV), then bends to a ceiling of 1.5.
-    static BIDOO_DSP_INLINE float limit (float x) noexcept
+    // The record side's limiter of Digital, Diffuse and Reverse: transparent below kKnee (8 V in VCV), then bends to
+    // a ceiling of 1.5 kKnee (12 V). Its knee sat at 1 (5 V) until 2026-11-30: a 5 V input and its repeats at the
+    // default FEEDBACK drove it all the time, and it folded back (VCV rICOcHEt, -33 dB of aliases near 14 kHz).
+    // A curve for the centred ADAA: f the curve, F1 its antiderivative.
+    static constexpr double kKnee = 1.6;
+    struct LimitCurve
     {
-        const float a = std::fabs (x);
-        if (a <= 1.0f)
+        static double unit (double a) noexcept // |x| / kKnee past 1
+        {
+            return 1.0 + 0.5 * std::tanh (std::min ((a - 1.0) * 2.0, 4.0));
+        }
+        static double f (double x) noexcept
+        {
+            const double a = std::fabs (x) / kKnee;
+            if (a <= 1.0)
+                return x;
+            const double y = kKnee * unit (a);
+            return x < 0.0 ? -y : y;
+        }
+        static double F1 (double u) noexcept
+        {
+            const double a = std::fabs (u) / kKnee;
+            double g; // the unit curve's antiderivative at a
+            if (a <= 1.0)
+                g = 0.5 * a * a;
+            else if (a <= 3.0)
+                g = 0.5 + (a - 1.0) + 0.25 * std::log (std::cosh (2.0 * (a - 1.0)));
+            else
+                g = 2.5 + 0.25 * std::log (std::cosh (4.0)) + unit (3.0) * (a - 3.0);
+            return kKnee * kKnee * g;
+        }
+    };
+    // The limiter without what it folds back once a loop drives it: the curve's mean over the sample's own window
+    // (AdaaCentred: no delay, no dulling). A sample under the knee comes out as it is, so Digital stays exact: the
+    // window, extrapolated, would pass the knee near the peaks of a loud treble tone that never reaches it.
+    // Runs every sample of the type, so the window's history is right when the signal reaches the knee.
+    static BIDOO_DSP_INLINE float limitAdaa (Voice& v, float x) noexcept
+    {
+        double a, b;
+        v.sat.window ((double) x, a, b);
+        if (std::fabs (x) <= kKnee)
             return x;
-        const float y = 1.0f + 0.5f * tanhPade (std::min ((a - 1.0f) * 2.0f, 4.0f));
-        return x < 0.0f ? -y : y;
+        return AdaaCentred::mean (a, b, 1.0e-5, [] (double u) { return LimitCurve::F1 (u); },
+                                  [&] { return LimitCurve::f ((double) x); });
     }
     // Bits from the top, towards zero: quiet tails end in silence, a limit cycle cannot form.
     static BIDOO_DSP_INLINE float truncate (float x, float q) noexcept { return std::trunc (x * q) / q; }
@@ -673,7 +709,7 @@ private:
             if (t == Reverse)
             {
                 // the slices go straight out, the line only repeats them
-                const float w = limit (applyTone (v, reverseSlices (c) + loop, true));
+                const float w = limitAdaa (v, applyTone (v, reverseSlices (c) + loop, true));
                 f.wet[(size_t) ch] = freezeMix > 0.0f ? w + freezeMix * (own - w) : w;
                 f.rec[(size_t) ch] = w;
             }
@@ -805,22 +841,25 @@ private:
                 }
                 return v.hold;
             case Digital:
+            {
+                const float limited = limitAdaa (v, x);
                 if (digitalOn)
                 {
                     v.holdPhase += digitalInc;
                     if (v.holdPhase >= 1.0f)
                     {
                         v.holdPhase -= 1.0f;
-                        v.hold = truncate (limit (x), digitalQ);
+                        v.hold = truncate (limited, digitalQ);
                     }
                     return v.hold;
                 }
-                v.hold = limit (x);
+                v.hold = limited;
                 v.holdPhase = 1.0f; // CHARACTER coming up from 0 takes a new sample at once
                 return v.hold;
+            }
             case Diffuse:
             default:
-                return limit (x);
+                return limitAdaa (v, x);
         }
     }
 
