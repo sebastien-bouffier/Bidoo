@@ -1,6 +1,7 @@
 #include "plugin.hpp"
 #include "dsp/digital.hpp"
 #include "BidooComponents.hpp"
+#include "Svf.hpp"   // bidooSoftLimit
 #include "osdialog.h"
 #include <vector>
 #include <atomic>
@@ -166,7 +167,8 @@ struct EMILE : BidooModule {
 	PFFFT_Setup *tableSetup;
 	float *tableIn;
 	float *tableOut;
-	float table[2][HT + 1] = {};   // +1: the first sample again, for the interpolation
+	// the cycle at [1, HT], its last sample before it and its first two after it, for the 4-point read
+	float table[2][HT + 3] = {};
 	int tableCur = 0;
 	int hIdx = HOP;
 	double hPhase = 0.0;
@@ -300,16 +302,22 @@ struct EMILE : BidooModule {
 		const float scale = peak > 0.f ? level / peak : 0.f;
 		const int next = 1 - tableCur;
 		for (int i = 0; i < HT; i++)
-			table[next][i] = tableOut[i] * scale;
-		table[next][HT] = table[next][0];
+			table[next][i + 1] = tableOut[i] * scale;
+		table[next][0] = table[next][HT];
+		table[next][HT + 1] = table[next][1];
+		table[next][HT + 2] = table[next][2];
 		tableCur = next;
 	}
 
+	// 4-point Lagrange: a linear read's images of the top harmonics (8 samples a period at 256 harmonics) folded back
+	// at about -34 dB under them on a bright row
 	static float readCycle(const float *t, double phase) {
 		const double x = phase * HT;
 		const int i = std::min((int)x, HT - 1);
-		const float frac = (float)(x - i);
-		return t[i] + (t[i + 1] - t[i]) * frac;
+		const float u = (float)(x - i);
+		const float *p = t + 1 + i;
+		const float up = u + 1.f, um = u - 1.f, u2 = u - 2.f;
+		return -u * um * u2 * (1.f / 6.f) * p[-1] + up * um * u2 * 0.5f * p[0] - up * u * u2 * 0.5f * p[1] + up * u * um * (1.f / 6.f) * p[2];
 	}
 
 	// A path as saved: "plugin:res/emile/x.png" is an image shipped with the plugin (the factory presets use it, so a
@@ -774,7 +782,10 @@ void EMILE::process(const ProcessArgs &args) {
 		hPhase += f0 * args.sampleTime;
 		hPhase -= std::floor(hPhase);
 		hIdx++;
-		outputs[OUT].setVoltage(emileSoftClip(params[GAIN_PARAM].getValue() * v) * 5.0f);
+		// linear to 8 V, then bent under 10 V: emileSoftClip already bent a full-scale cycle at GAIN 1 (0.76 of it),
+		// with no oversampling: harmonics folded back at -30 dB from C4 up. GAIN past about 1.6 still drives the bend
+		// (unoversampled too): a drive, as before, only no longer at rest
+		outputs[OUT].setVoltage(bidooSoftLimit(params[GAIN_PARAM].getValue() * v * 5.0f));
 		return;
 	}
 
