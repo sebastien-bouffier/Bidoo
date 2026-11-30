@@ -55,6 +55,7 @@ struct PERCO : BidooModule {
 
 	Svf filter[PORT_MAX_CHANNELS];
 	SvfGainCache gain[PORT_MAX_CHANNELS];
+	KnobGlide cutoffGlide, qGlide;   // the knobs glide: they move in steps, one per frame of the UI
 
 	PERCO() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -76,8 +77,9 @@ struct PERCO : BidooModule {
 		// as many channels as the busiest input
 		int channels = std::max(1, std::max(inputs[IN].getChannels(), std::max(inputs[CUTOFF_INPUT].getChannels(), inputs[Q_INPUT].getChannels())));
 		float freqCvParam = dsp::quadraticBipolar(params[CMOD_PARAM].getValue());
-		float freqParam = percoKnobPitch(params[CUTOFF_PARAM].getValue());
-		float qParam = params[Q_PARAM].getValue();
+		const float k = knobGlideCoef(args.sampleRate);
+		float freqParam = cutoffGlide.step(percoKnobPitch(params[CUTOFF_PARAM].getValue()), k);
+		float qParam = qGlide.step(params[Q_PARAM].getValue(), k);
 
 		for (int c = 0; c < channels; c++) {
 			float pitch = freqParam + inputs[CUTOFF_INPUT].getPolyVoltage(c) * freqCvParam;
@@ -85,7 +87,9 @@ struct PERCO : BidooModule {
 			float cutoff = std::max(dsp::FREQ_C4 * dsp::exp2_taylor5(clamp(pitch, -10.f, 10.f)), 1.f);
 			float q = 10.0f * clamp(qParam + inputs[Q_INPUT].getPolyVoltage(c) * 0.2f, 0.1f, 1.0f);
 			filter[c].set(gain[c].get(cutoff, args.sampleRate), q);
-			filter[c].process(inputs[IN].getPolyVoltage(c));
+			filter[c].process(finiteOr0(inputs[IN].getPolyVoltage(c)));
+			if (!std::isfinite(filter[c].lp + filter[c].bp + filter[c].hp))
+				filter[c] = Svf();   // a safety net: a non-finite output restarts this channel from silence
 			outputs[OUT_LP].setVoltage(bidooSoftLimit(filter[c].lp), c);
 			outputs[OUT_BP].setVoltage(bidooSoftLimit(filter[c].bp), c);
 			outputs[OUT_HP].setVoltage(bidooSoftLimit(filter[c].hp), c);
