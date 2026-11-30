@@ -171,8 +171,14 @@ struct TiareOscillator {
 	dsp::TRCFilter<T> sqrFilter;
 	T out[TIARE_WAVES];
 	// At the audio rate every wave but the square is centred: its mean over a cycle at this X, Y
-	// taken off (worked out again when X, Y or the mode change). LFO mode keeps the waves as they are.
+	// taken off (worked out again when X, Y or the mode change), then scaled to stay within +-5 V
+	// before band limiting, as VCV's voltage standards ask of audio: every wave spans [-1, 1] at any
+	// X, Y (the distortion only moves where), so centred on a mean m it spans [-1 - m, 1 - m] and
+	// 1 / (1 + |m|) brings its farther peak back to 1. The analog square, centred by its AC coupling,
+	// gets the same from its own mean (worked out each step: the pulse width moves). LFO mode keeps
+	// the waves as they are.
 	T dcOffset[TIARE_WAVES] = {};
+	T dcScale[TIARE_WAVES] = {1.f, 1.f, 1.f, 1.f};
 	T dcX = -1.f, dcY = -1.f;
 	bool dcAnalog = false;
 	// the waves in use at the last audio-rate step: one that comes back starts from silence
@@ -197,6 +203,17 @@ struct TiareOscillator {
 		return tiareWave<float>(wave, tiareDistort(p, distX[i], distY[i]), analog, pulseWidth[i]);
 	}
 
+	// The same in double, for the corrections' values and slopes: they are read a hundredth of
+	// the room to the next event beside an event, which in float can round onto (or past) the
+	// event itself when two events lie close (the saw's reset next to the knee at X): the slope
+	// came out in the hundreds of thousands and the ramp put hundreds of volts out (F-084).
+	double laneWaveD(int wave, int i, double p) {
+		p -= std::floor(p);
+		const double x = distX[i], y = distY[i];
+		const double d = p <= x ? p * y / x : y + (p - x) * (1.0 - y) / (1.0 - x);
+		return tiareWave<double>(wave, d, analog, (double)pulseWidth[i]);
+	}
+
 	void updateDc() {
 		bool same = analog == dcAnalog;
 		for (int i = 0; i < 4; i++)
@@ -207,20 +224,28 @@ struct TiareOscillator {
 		dcX = distX;
 		dcY = distY;
 		for (int w = 0; w < TIARE_WAVES; w++)
-			for (int i = 0; i < 4; i++)
-				dcOffset[w][i] = w == TIARE_SQR ? 0.f : (float)tiareWaveMean(w, analog, distX[i], distY[i]);
+			for (int i = 0; i < 4; i++) {
+				const double m = w == TIARE_SQR ? 0.0 : tiareWaveMean(w, analog, distX[i], distY[i]);
+				dcOffset[w][i] = (float)m;
+				dcScale[w][i] = (float)(1.0 / (1.0 + std::fabs(m)));
+			}
 	}
 
 	// How far from phase th, towards side (+1 above, -1 below), the next event of wave w of lane i
-	// lies (at most a cycle).
-	float room(int w, int i, float th, float side) {
-		float ev[4];
+	// lies (at most a cycle). th is one of eventPhases' own values (or a sync point).
+	double room(int w, int i, double th, double side) {
+		double ev[4];
 		const int n = eventPhases(w, i, ev);
-		float best = 1.f;
+		return room(ev, n, th, side);
+	}
+
+	// The same from a list eventPhases gave.
+	static double room(const double* ev, int n, double th, double side) {
+		double best = 1.0;
 		for (int k = 0; k < n; k++) {
-			float d = side > 0.f ? ev[k] - th : th - ev[k];
+			double d = side > 0.0 ? ev[k] - th : th - ev[k];
 			d -= std::floor(d);
-			if (d > 1e-6f)
+			if (d > kSame)
 				best = std::min(best, d);
 		}
 		return best;
@@ -228,42 +253,54 @@ struct TiareOscillator {
 
 	// Wave w of lane i on one side of phase th (side +1 above, -1 below): its value there and its
 	// slope against the phase, from three points just beside th (second order), all closer to th
-	// than a third of the way to the next event that side, so none lies past one.
-	void sideOf(int w, int i, float th, float side, float& value, float& slope) {
-		const float h = std::min(1e-3f, room(w, i, th, side) / 3.f), e = 0.01f * h;
-		const float a = laneWave(w, i, th + side * e);
-		const float b = laneWave(w, i, th + side * (e + h));
-		const float c = laneWave(w, i, th + side * (e + 2.f * h));
-		slope = side * (-3.f * a + 4.f * b - c) / (2.f * h);
-		value = a - side * slope * e;
+	// than a third of the way to the next event that side, so none lies past one. In double, at an
+	// event as eventPhases finds it in double: in float the nearest point, a hundredth of the room
+	// away, rounded onto the event or across it when two events lay close (the saw's reset beside
+	// the knee at X), and the slope came out in the hundreds of thousands: hundreds of volts (F-084).
+	void sideOf(int w, int i, double th, double side, float& value, float& slope) {
+		sideOf(w, i, th, side, room(w, i, th, side), value, slope);
 	}
 
-	// The phases where wave w jumps or turns a corner: its own (saw reset, square edges, triangle
-	// tips) and the distortion's knees (at X, and at 0) when X and Y differ.
-	int eventPhases(int w, int i, float* th) {
-		const float x = distX[i], y = distY[i];
-		float d[4];
+	// The same with the room that side already known.
+	void sideOf(int w, int i, double th, double side, double roomSide, float& value, float& slope) {
+		const double h = std::min(1e-3, roomSide / 3.0), e = 0.01 * h;
+		const double a = laneWaveD(w, i, th + side * e);
+		const double b = laneWaveD(w, i, th + side * (e + h));
+		const double c = laneWaveD(w, i, th + side * (e + 2.0 * h));
+		const double s = side * (-3.0 * a + 4.0 * b - c) / (2.0 * h);
+		slope = (float)s;
+		value = (float)(a - side * s * e);
+	}
+
+	// Events of one lane closer than this (in cycles) are one event.
+	static constexpr double kSame = 1e-9;
+
+	// The phases where wave w jumps or turns a corner, in double: its own (saw reset, square edges,
+	// triangle tips) and the distortion's knees (at X, and at 0) when X and Y differ.
+	int eventPhases(int w, int i, double* th) {
+		const double x = distX[i], y = distY[i];
+		double d[4];
 		int n = 0;
 		if (w == TIARE_SAW)
-			d[n++] = 0.5f;
+			d[n++] = 0.5;
 		else if (w == TIARE_SQR) {
 			d[n++] = pulseWidth[i];
-			d[n++] = 0.f;
+			d[n++] = 0.0;
 		}
 		else if (w == TIARE_TRI) {
-			d[n++] = 0.25f;
-			d[n++] = 0.75f;
+			d[n++] = 0.25;
+			d[n++] = 0.75;
 		}
-		if (w != TIARE_SQR && std::fabs(x - y) > 1e-6f) {
+		if (w != TIARE_SQR && std::fabs(distX[i] - distY[i]) > 1e-6f) {   // as scanEventsLanes
 			d[n++] = y;
-			d[n++] = 0.f;
+			d[n++] = 0.0;
 		}
 		int m = 0;
 		for (int k = 0; k < n; k++) {
-			float p = tiareUndistort(d[k], x, y);
+			const double p = d[k] <= y ? d[k] * x / y : x + (d[k] - y) * (1.0 - x) / (1.0 - y);
 			bool seen = false;
 			for (int j = 0; j < m; j++)
-				seen = seen || std::fabs(th[j] - p) < 1e-6f;
+				seen = seen || std::fabs(th[j] - p) <= kSame;
 			if (!seen)
 				th[m++] = p;
 		}
@@ -271,20 +308,56 @@ struct TiareOscillator {
 	}
 
 	// A band-limited step for the jump and a band-limited ramp for the change of slope of wave w,
-	// lane i, at phase th, met moving by dp per oversampled sample, `since` samples ago. The square
-	// is flat: its edges are steps of exactly 2 (down at the pulse width, up at 0), no ramp.
-	void correct(int w, int i, float th, float dp, float since) {
+	// lane i, at the event at phase th (one of eventPhases'), met moving by dp per oversampled
+	// sample, `since` samples ago. The square is flat: its edges are steps of exactly 2 (down at the
+	// pulse width, up at 0), no ramp.
+	void correct(int w, int i, double th, float dp, float since) {
 		const float dir = dp > 0.f ? 1.f : -1.f;
 		if (w == TIARE_SQR) {
-			const float pwEdge = tiareUndistort(pulseWidth[i], distX[i], distY[i]);
+			const double pwEdge = tiareUndistort(pulseWidth[i], distX[i], distY[i]);
 			blep[w].step(i, dir * (std::fabs(th - pwEdge) < std::fabs(th) ? -2.f : 2.f), since);
 			return;
 		}
+		double ev[4];
+		const int n = eventPhases(w, i, ev);
+		const double below = room(ev, n, th, -1.0), above = room(ev, n, th, 1.0);
 		float vb, sb, va, sa;
-		sideOf(w, i, th, -1.f, vb, sb);
-		sideOf(w, i, th, 1.f, va, sa);
+		sideOf(w, i, th, -1.0, below, vb, sb);
+		sideOf(w, i, th, 1.0, above, va, sa);
 		blep[w].step(i, dir * (va - vb), since);
-		blep[w].ramp(i, (sa - sb) * std::fabs(dp), since);
+		// The ramp only where the wave runs on without an event for an oversampled step each side: a
+		// piece shorter than that (X or Y near an end at a high note) is a burst no ramp describes,
+		// and its corners' ramps (up to a hundred a sample, the piece bending back within it) left up
+		// to 35 V of residue on a steady note (F-084); without them, as in 2.7.12, it is aliased.
+		if (below >= std::fabs(dp) && above >= std::fabs(dp))
+			limitedRamp(w, i, (sa - sb) * std::fabs(dp), since);
+	}
+
+	// A ramp of at most the wave's whole span (2) a sample. A sync ramp takes the slopes at the
+	// sync point and where the phase goes on (0 for a hard sync), which can lie on a piece as steep
+	// as a hundred a sample: unlimited, a noisy or fast sync at a high note put out up to 75 V
+	// (F-084). The corners' ramps get the same limit (X, Y and the pitch moving can make a short
+	// piece's two corners decide differently).
+	void limitedRamp(int w, int i, float amount, float since) {
+		blep[w].ramp(i, math::clamp(amount, -2.f, 2.f), since);
+	}
+
+	// A crossing scanEventsLanes found in float at th, corrected at its phase in double: a knee (own
+	// < 0) is at X or 0, exact in float; the wave's own event (own: its place on the distorted phase)
+	// is worked out again in double, and takes with it the knees scanEventsLanes left out for lying
+	// within 1e-6 of it (the same test, in float, so each event is corrected once and only once).
+	void correctNear(int w, int i, float th, float own, float dp, float since) {
+		if (w == TIARE_SQR || own < 0.f) {
+			correct(w, i, th, dp, since);
+			return;
+		}
+		const double x = distX[i], y = distY[i], o = own;
+		const double te = o <= y ? o * x / y : x + (o - y) * (1.0 - x) / (1.0 - y);
+		correct(w, i, te, dp, since);
+		if (std::fabs(distX[i] - distY[i]) > 1e-6f)
+			for (float k : {distX[i], 0.f})
+				if (std::fabs(th - k) <= 1e-6f && std::fabs(te - k) > kSame)
+					correct(w, i, k, dp, since);
 	}
 
 	// The events met while lane i moves from p over span (one direction, no wrap of more than one
@@ -296,15 +369,16 @@ struct TiareOscillator {
 		for (int w = 0; w < TIARE_WAVES; w++) {
 			if (!(waves & (1 << w)))
 				continue;
-			float th[4];
-			const int n = eventPhases(w, i, th);
+			double ev[4];
+			const int n = eventPhases(w, i, ev);
 			for (int k = 0; k < n; k++) {
-				float delta = span > 0.f ? th[k] - p : p - th[k];
+				const float th = (float)ev[k];
+				float delta = span > 0.f ? th - p : p - th;
 				delta -= std::floor(delta);
 				if (delta == 0.f || delta > std::fabs(span))
 					continue;
 				const float when = t0 + tLen * delta / std::fabs(span);
-				correct(w, i, th[k], dp, 1.f - when);
+				correct(w, i, ev[k], dp, 1.f - when);
 			}
 		}
 	}
@@ -321,8 +395,10 @@ struct TiareOscillator {
 			if (!(waves & (1 << w)))
 				continue;
 			T th[4], valid[4];
+			float own[4] = {-1.f, -1.f, -1.f, -1.f};   // an own event's place on the distorted phase
 			int n = 0;
 			if (w == TIARE_SAW) {
+				own[n] = 0.5f;
 				th[n] = tiareUndistort(T(0.5f), distX, distY);
 				valid[n++] = all;
 			}
@@ -333,17 +409,19 @@ struct TiareOscillator {
 				valid[n++] = simd::fabs(th[0]) > 1e-6f;
 			}
 			else if (w == TIARE_TRI) {
+				own[n] = 0.25f;
 				th[n] = tiareUndistort(T(0.25f), distX, distY);
 				valid[n++] = all;
+				own[n] = 0.75f;
 				th[n] = tiareUndistort(T(0.75f), distX, distY);
 				valid[n++] = all;
 			}
 			if (w != TIARE_SQR) {
 				// the knees at X and at 0, unless the wave has its own event there already
-				const int own = n;
+				const int owns = n;
 				for (T k : {distX, T(0.f)}) {
 					T v = knee;
-					for (int j = 0; j < own; j++)
+					for (int j = 0; j < owns; j++)
 						v = v & (simd::fabs(th[j] - k) > 1e-6f);
 					th[n] = k;
 					valid[n++] = v;
@@ -355,7 +433,7 @@ struct TiareOscillator {
 				int hits = simd::movemask(valid[k] & (delta > 0.f) & (delta <= dist)) & laneMask;
 				for (int i = 0; hits; i++, hits >>= 1) {
 					if (hits & 1)
-						correct(w, i, th[k][i], span[i], 1.f - delta[i] / dist[i]);
+						correctNear(w, i, th[k][i], own[k], span[i], 1.f - delta[i] / dist[i]);
 				}
 			}
 		}
@@ -456,8 +534,8 @@ struct TiareOscillator {
 						if (!(waves & (1 << w)))
 							continue;
 						float v, sl;
-						sideOf(w, i, at, d > 0.f ? -1.f : 1.f, v, sl);
-						blep[w].ramp(i, -2.f * sl * d, 1.f - sc);
+						sideOf(w, i, at, d > 0.f ? -1.0 : 1.0, v, sl);
+						limitedRamp(w, i, -2.f * sl * d, 1.f - sc);
 					}
 					scanEvents(i, at, -d * (1.f - sc), sc, 1.f - sc, -d, waves);
 					syncDirection[i] = -syncDirection[i];
@@ -473,9 +551,9 @@ struct TiareOscillator {
 						if (w == TIARE_SQR)
 							continue;
 						float vb, sb, va, sa;
-						sideOf(w, i, at, -1.f, vb, sb);
-						sideOf(w, i, 0.f, 1.f, va, sa);
-						blep[w].ramp(i, (sa - sb) * d, 1.f - sc);
+						sideOf(w, i, at, -1.0, vb, sb);
+						sideOf(w, i, 0.0, 1.0, va, sa);
+						limitedRamp(w, i, (sa - sb) * d, 1.f - sc);
 					}
 					const float restart = (1.f - sc) * d;
 					scanEvents(i, 0.f, restart, sc, 1.f - sc, d, waves);
@@ -504,15 +582,17 @@ struct TiareOscillator {
 				const T y = 0.9025f * x + nyquist1[w];
 				nyquist1[w] = 1.805f * x - 1.8f * y + nyquist2[w];
 				nyquist2[w] = 0.9025f * x - 0.81f * y;
-				out[w] = y;
+				out[w] = y * dcScale[w];
 			}
 		}
 
-		// Analog square: AC-coupled like a real VCO, but not in LFO mode.
+		// Analog square: AC-coupled like a real VCO, but not in LFO mode; high for u of the cycle (the
+		// pulse width's place on the undistorted phase), so centred on 2 u - 1 and scaled as the others.
 		if (analog && !lfo && (waves & (1 << TIARE_SQR))) {
 			sqrFilter.setCutoffFreq(20.f * sampleTime);
 			sqrFilter.process(out[TIARE_SQR]);
-			out[TIARE_SQR] = sqrFilter.highpass() * 0.95f;
+			const T u = tiareUndistort(pulseWidth, distX, distY);
+			out[TIARE_SQR] = sqrFilter.highpass() * 0.95f / (1.f + simd::fabs(2.f * u - 1.f));
 		}
 	}
 };

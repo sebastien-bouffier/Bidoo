@@ -202,12 +202,12 @@ int main() {
 				o.analog = analog;
 				o.distX = xy.first;
 				o.distY = xy.second;
-				float ev[4];
+				double ev[4];
 				const int n = o.eventPhases(wave, 0, ev);
 				double worst = 0.0;
 				for (int k = 0; k < n; k++)
 					for (float off : {1e-4f, 5e-4f, 1.5e-3f})
-						for (float at : {ev[k] + off, ev[k] - off})
+						for (float at : {(float)ev[k] + off, (float)ev[k] - off})
 							for (float side : {-1.f, 1.f}) {
 								float v, sl;
 								o.sideOf(wave, 0, at, side, v, sl);
@@ -294,6 +294,114 @@ int main() {
 				same = same && a.out[TIARE_SAW][0] == c.out[TIARE_SAW][0];
 		}
 		CHECK(same, "%s: the saw plays on stale state", from ? "back from LFO mode" : "plugged in again");
+	}
+	// F-084: no spike, whatever moves. The saw's reset right beside the knee at X (1.6e-5 of a cycle apart) read its
+	// slope across the reset in float (-557174, a ramp of 24054: 180 V out), and short pieces (X or Y near an end at a
+	// high note) and sync ramps put out up to 75 V. Here: the reset beside the knee, then 400 trials of four voices
+	// with every wave out, both modes, no / hard / soft sync, pitch (up to 9.5 V), X, Y, PW and sync each constant, a
+	// slow LFO, an audio-rate sine or noise per sample. 2.7.12 peaked at 31 V on these, now 13 V (the ringing of steps
+	// and ramps crowded by noise on sync, PW, X or Y): the bound is 15 V. Elsewhere VCV's +-12 V rails hold.
+	{
+		TiareOscillator<float_4> o;
+		o.channels = 1;
+		o.distX = 0.579046309f;
+		o.distY = 0.499980778f;
+		float peak = 0.f;
+		for (int i = 0; i < 48000; i++) {
+			o.setPitch(float_4(3.99f), 1);
+			o.process(1.f / 48000.f, float_4(0.f), 15);
+			for (int w = 0; w < TIARE_WAVES; w++)
+				peak = std::max(peak, std::fabs(5.f * o.out[w][0]));
+		}
+		CHECK(peak < 8.f, "saw reset beside the knee at X: peak %.1f V", peak);
+		unsigned seed = 1;
+		auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.f / 16777216.f); };
+		auto uni = [&](float a, float b) { return a + (b - a) * rnd(); };
+		auto pick = [&](int n) { return std::min(n - 1, (int)(rnd() * n)); };
+		float worst = 0.f;
+		const float sr = 48000.f;
+		for (int trial = 0; trial < 400; trial++) {
+			TiareOscillator<float_4> v;
+			v.channels = 4;
+			v.analog = pick(2);
+			v.soft = pick(2);
+			v.syncEnabled = pick(3) > 0;
+			const int pk = pick(4), xk = pick(4), yk = pick(4), pwk = pick(3), sk = pick(3);
+			const float af = uni(100.f, 3000.f), p0 = uni(-4.5f, 4.5f), x0 = uni(0.01f, 0.99f), y0 = uni(0.01f, 0.99f), pw0 = uni(0.01f, 0.99f);
+			float tw = 0.f;
+			for (int i = 0; i < 12000; i++) {
+				float_4 p, x, y, pw, s;
+				for (int c = 0; c < 4; c++) {
+					const float t = i / sr + 0.1f * c;
+					p[c] = p0 + (pk == 1 ? uni(-5.f, 5.f) : pk == 2 ? 5.f * std::sin(2.f * (float)M_PI * 0.7f * t) : pk == 3 ? std::sin(2.f * (float)M_PI * af * t) : 0.f);
+					x[c] = xk == 1 ? uni(0.01f, 0.99f) : xk == 2 ? 0.5f + 0.49f * std::sin(2.f * (float)M_PI * 1.3f * t) : xk == 3 ? 0.5f + 0.49f * std::sin(2.f * (float)M_PI * af * t) : x0;
+					y[c] = yk == 1 ? uni(0.01f, 0.99f) : yk == 2 ? 0.5f + 0.49f * std::sin(2.f * (float)M_PI * 0.9f * t) : yk == 3 ? 0.5f + 0.49f * std::sin(2.f * (float)M_PI * af * 1.01f * t) : y0;
+					pw[c] = pwk == 1 ? uni(0.01f, 0.99f) : pw0;
+					s[c] = sk == 1 ? uni(-5.f, 5.f) : sk == 2 ? 5.f * std::sin(2.f * (float)M_PI * 200.f * t) : 0.f;
+				}
+				v.setPitch(p, 1);
+				v.distX = x;
+				v.distY = y;
+				v.setPulseWidth(pw);
+				v.process(1.f / sr, s, 15);
+				for (int w = 0; w < TIARE_WAVES; w++)
+					for (int c = 0; c < 4; c++) {
+						const float a = std::fabs(5.f * v.out[w][c]);
+						tw = std::max(tw, std::isfinite(a) ? a : 1e30f);
+					}
+			}
+			worst = std::max(worst, tw);
+			CHECK(tw < 15.f, "stress trial %d (analog %d soft %d sync %d, pitch %d X %d Y %d PW %d sync signal %d): peak %.1f V", trial, (int)v.analog, (int)v.soft, (int)v.syncEnabled, pk, xk, yk, pwk, sk, tw);
+		}
+		std::printf("stress, 400 trials: peak %.1f V\n", worst);
+	}
+	// VCV's voltage standards: audio +-5 V before band limiting. Played at C2 (65 Hz: the band-limited corners ring
+	// only near them) at X, Y and PW across their ranges, both modes, the last 0.5 s of 1.5 s: the sine and triangle
+	// (no jump) stay within 5.3 V, the saw and square within their edges' overshoot (the analog square also tilts
+	// with its 20 Hz AC coupling at this low note: 8.9 V at PW 0.5, as in 2.7.12), and every wave is centred but the
+	// digital square (its DC is its pulse width's). Unscaled, the waves reached 8.3 to 11.5 V on these.
+	{
+		const float sr = 48000.f;
+		const float bound[TIARE_WAVES] = {5.3f, 5.3f, 7.5f, 9.f};
+		const char *wn[TIARE_WAVES] = {"sin", "tri", "saw", "sqr"};
+		float peakAll[TIARE_WAVES] = {}, meanAll[TIARE_WAVES] = {};
+		const float xs[] = {0.05f, 0.3f, 0.5f, 0.7f, 0.95f};
+		for (bool analog : {false, true})
+			for (float x : xs)
+				for (float y : xs)
+					for (float pw : {0.1f, 0.5f, 0.9f}) {
+						TiareOscillator<float_4> o;
+						o.channels = 1;
+						o.analog = analog;
+						o.distX = x;
+						o.distY = y;
+						o.setPulseWidth(pw);
+						float peak[TIARE_WAVES] = {};
+						double sum[TIARE_WAVES] = {};
+						const int n = (int)(1.5f * sr), from = (int)sr;
+						for (int k = 0; k < n; k++) {
+							o.setPitch(float_4(-2.f), 1);
+							o.process(1.f / sr, float_4(0.f), 15);
+							if (k < from)
+								continue;
+							for (int w = 0; w < TIARE_WAVES; w++) {
+								const float v = 5.f * o.out[w][0];
+								peak[w] = std::max(peak[w], std::fabs(v));
+								sum[w] += v;
+							}
+						}
+						for (int w = 0; w < TIARE_WAVES; w++) {
+							const float mean = (float)std::fabs(sum[w] / (n - from));
+							const bool centred = !(w == TIARE_SQR && !analog);
+							CHECK(peak[w] <= bound[w], "%s %s X %.2f Y %.2f PW %.1f: peak %.2f V", wn[w], analog ? "analog" : "digital", x, y, pw, peak[w]);
+							CHECK(!centred || mean < 0.1f, "%s %s X %.2f Y %.2f PW %.1f: mean %.3f V", wn[w], analog ? "analog" : "digital", x, y, pw, mean);
+							peakAll[w] = std::max(peakAll[w], peak[w]);
+							if (centred)
+								meanAll[w] = std::max(meanAll[w], mean);
+						}
+					}
+		std::printf("levels at C2, X / Y / PW across: peaks sin %.2f tri %.2f saw %.2f sqr %.2f V; |mean| up to %.3f %.3f %.3f %.3f V\n",
+		            peakAll[0], peakAll[1], peakAll[2], peakAll[3], meanAll[0], meanAll[1], meanAll[2], meanAll[3]);
 	}
 	// CPU: four voices, the saw out, C4
 	{
