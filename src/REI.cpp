@@ -153,6 +153,7 @@ struct REI : BidooModule {
 	float loopMix = 0.f, loopStep = 0.f;
 	// smoothed gains (20 ms): dry, wet, input and output levels with their pans
 	float gDry = 1.f, gWet = 0.f, gInL = 1.f, gInR = 1.f, gOutL = 1.f, gOutR = 1.f, smoothA = 0.f;
+	KnobGlide widthGlide;   // WIDTH glides: a knob moves in steps, one per frame of the UI
 	// the level knobs in dB and their gains, worked out again only when a knob moves
 	float inDb = 0.f, inGain = 1.f, outDb = 0.f, outGain = 1.f;
 	// an older patch's menu values, read by dataFromJson for fromJson (-1: none)
@@ -463,12 +464,14 @@ struct REI : BidooModule {
 				settings.shimmerTone = clamp(knob(TONE_PARAM, TONE_INPUT), 0.f, 1.f);
 				settings.interval = clamp((int)std::round(knob(INTERVAL_PARAM, INTERVAL_INPUT, 1.f)), 0, NUM_INTERVALS - 1);
 				settings.freeze = freeze;
+				// what Prism works out from the settings glides over the block instead of stepping at each one
+				settings.rampSamples = BLOCK;
 				prism.process(inL, inR, wetL, wetR, BLOCK, settings);
 			}
 		}
 
 		// width on the wet only: 0 mono, 100 % as Prism makes it, 200 % twice the side; then the ducking and the gate
-		float width = clamp(knob(WIDTH_PARAM, WIDTH_INPUT), 0.f, 1.f) * 2.f;
+		float width = widthGlide.step(clamp(knob(WIDTH_PARAM, WIDTH_INPUT), 0.f, 1.f), knobGlideCoef(args.sampleRate)) * 2.f;
 		float mid = 0.5f * (oL + oR) * dg, side = 0.5f * (oL - oR) * width * dg;
 		// Grotte's mix: the dry at full up to 50 %, the wet at full from 50 %
 		const float mix = clamp(knob(MIX_PARAM, MIX_INPUT), 0.f, 1.f);

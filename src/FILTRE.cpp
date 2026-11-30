@@ -50,6 +50,8 @@ struct FILTRE : BidooModule {
 
 	filtre::Voice voices[kMaxVoices];
 	float mixes[kMaxVoices] = {};
+	// CUTOFF glides (at each set-up of the filters), MIX every sample: a knob moves in steps, one per frame of the UI
+	KnobGlide cutGlide, mixGlide[kMaxVoices];
 	int channels = 1, run = 1, lastRun = 0;
 	int tick = 0;
 	int rate = 0;  // saved: 0, 1, 2 = every 16, 4, 1 samples
@@ -130,7 +132,7 @@ struct FILTRE : BidooModule {
 	}
 
 	// As Potion: filters set up every 16 samples unless asked otherwise
-	void control() {
+	void control(int ticks) {
 		const bool anyOut = outputs[OUTL_OUTPUT].isConnected() || outputs[OUTR_OUTPUT].isConnected();
 		anyIn = inputs[INL_INPUT].isConnected() || inputs[INR_INPUT].isConnected();
 		channels = clamp(std::max(inputs[INL_INPUT].getChannels(), inputs[INR_INPUT].getChannels()), 1, kMaxVoices);
@@ -142,7 +144,9 @@ struct FILTRE : BidooModule {
 		outputs[OUTR_OUTPUT].setChannels(channels);
 
 		const float typeKnob = params[TYPE_PARAM].getValue(), typeAmount = params[TYPE_CV_PARAM].getValue() * 7.f;
-		const float cutKnob = 20.f * std::pow(1000.f, params[CUTOFF_PARAM].getValue()), cutAmount = params[CUTOFF_CV_PARAM].getValue();
+		const float cutStep = std::min(1.f, knobGlideCoef(sampleRate.load(std::memory_order_relaxed)) * (float)ticks);
+		const float cutKnob = 20.f * std::pow(1000.f, cutGlide.step(params[CUTOFF_PARAM].getValue(), cutStep));
+		const float cutAmount = params[CUTOFF_CV_PARAM].getValue();
 		const float resKnob = params[RES_PARAM].getValue(), resAmount = params[RES_CV_PARAM].getValue() * 0.1f;
 		const float driveKnob = params[DRIVE_PARAM].getValue(), driveAmount = params[DRIVE_CV_PARAM].getValue() * 0.1f;
 		const float morphKnob = params[MORPH_PARAM].getValue(), morphAmount = params[MORPH_CV_PARAM].getValue() * 0.1f;
@@ -177,7 +181,7 @@ struct FILTRE : BidooModule {
 		static const int kTicks[3] = {16, 4, 1};
 		if (--tick <= 0) {
 			tick = kTicks[rate];
-			control();
+			control(tick);
 		}
 		// nothing patched in and the tail is over: nothing to do
 		if (!anyIn && idle > (int)args.sampleRate) {
@@ -204,7 +208,7 @@ struct FILTRE : BidooModule {
 				l = xl;
 				r = xr;
 			}
-			const float mix = mixes[c];
+			const float mix = mixGlide[c].step(mixes[c], knobGlideCoef(args.sampleRate));
 			l = xl + mix * (l - xl);
 			r = xr + mix * (r - xr);
 			outputs[OUTL_OUTPUT].setVoltage(bidooSoftLimit(l * kVolts), c);

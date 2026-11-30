@@ -219,6 +219,7 @@ struct BAFIS : BidooModule {
 	Channel ch[PORT_MAX_CHANNELS];
 	dsp::ClockDivider control;
 	int lastChannels = 0;
+	KnobGlide xoverGlide[3];
 
 	static float knobToPitch(float v) { return 4.5f + 9.5f * v; }
 	static float freqToKnob(float f) { return (std::log2(f) - 4.5f) / 9.5f; }
@@ -251,13 +252,18 @@ struct BAFIS : BidooModule {
 
 	// knobs and CVs, every CONTROL samples (and at once when the channel count changes)
 	void readControls(int channels, float sampleRate) {
+		// the crossover knobs glide (in pitch): a knob moves in steps, one per frame of the UI
+		float xoverPitch[3];
+		const float xoverStep = std::min(1.f, knobGlideCoef(sampleRate) * (float)CONTROL);
+		for (int i = 0; i < 3; i++)
+			xoverPitch[i] = xoverGlide[i].step(knobToPitch(params[FREQ_PARAM + i].getValue()), xoverStep);
 		for (int c = 0; c < channels; c++) {
 			Channel &k = ch[c];
 			// crossovers kept in order
 			float g[3];
 			float pitch = 0.f;
 			for (int i = 0; i < 3; i++) {
-				float p = clamp(knobToPitch(params[FREQ_PARAM + i].getValue()) + inputs[FREQ_INPUT + i].getPolyVoltage(c), 4.5f, 14.f);
+				float p = clamp(xoverPitch[i] + inputs[FREQ_INPUT + i].getPolyVoltage(c), 4.5f, 14.f);
 				pitch = i == 0 ? p : std::max(pitch, p);
 				g[i] = k.gain[i].get(dsp::exp2_taylor5(pitch), sampleRate);
 				k.bw[i].set(g[i], BUTTERWORTH);
