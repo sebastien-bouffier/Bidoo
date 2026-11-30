@@ -53,9 +53,9 @@ struct wtFFT {
   void forward() { pffft_transform_ordered(setup, in, out, NULL, PFFFT_FORWARD); }
   void backward() { pffft_transform_ordered(setup, in, out, NULL, PFFFT_BACKWARD); }
 
-  // n must be a power of two between 64 and FS.
+  // n must be a power of two between 64 and 2 FS (the play table's levels 0 and 1).
   static wtFFT &get(int n) {
-    thread_local std::unique_ptr<wtFFT> cache[12];
+    thread_local std::unique_ptr<wtFFT> cache[14];
     int k = 0;
     while ((1 << k) < n) k++;
     if (!cache[k])
@@ -365,13 +365,19 @@ struct wtPlayTable {
   std::vector<float> data;
 
   wtPlayTable() {
-    // Level 0 is the frame itself (up to 1024 harmonics). Level k >= 1 keeps
-    // 1024 >> k harmonics in a table twice that size, at least 64 samples.
+    // Level 0 keeps the frame's 1023 harmonics in twice its size (4 samples a
+    // period of the highest, enough at the pitches it serves, under about
+    // 23 Hz at 48 kHz). Level k >= 1 keeps 1024 >> k harmonics in a table 8
+    // times that size (8 samples a period of its highest: with the 4-point
+    // read its images fold back under -90 dB on a saw; 2 times, read linearly,
+    // folded at -46 dB), at least 64 samples.
+    // Each level has one guard sample before it (its last) and two after (its
+    // first two), for the 4-point read.
     size_t o = 0;
     for (int k = 0; k < WT_LEVELS; k++) {
-      len[k] = k == 0 ? FS : std::max(FS >> (k - 1), 64);
-      off[k] = o;
-      o += len[k] + 1; // +1 guard sample = first sample, for interpolation
+      len[k] = k == 0 ? 2 * FS : std::max((FS2 >> k) * 8, 64);
+      off[k] = o + 1;
+      o += len[k] + 3;
     }
     frameStride = o;
   }
@@ -384,21 +390,18 @@ struct wtPlayTable {
   void build(const float *samples, size_t n) {
     nFrames = n;
     data.assign(n * frameStride, 0.f);
-    // Level 1 uses an FFT of the same size, so keep the spectrum apart.
+    // Level 2 uses an FFT of the frame's size, so keep the spectrum apart.
     std::vector<float> spectrum(FS);
     for (size_t f = 0; f < n; f++) {
       const float *src = samples + f * FS;
       float *dst = data.data() + f * frameStride;
-      std::copy(src, src + FS, dst + off[0]);
-      dst[off[0] + FS] = src[0];
-
       wtFFT &full = wtFFT::get(FS);
       std::copy(src, src + FS, full.in);
       full.forward();
       std::copy(full.out, full.out + FS, spectrum.begin());
-      for (int k = 1; k < WT_LEVELS; k++) {
+      for (int k = 0; k < WT_LEVELS; k++) {
         int m = len[k];
-        int harmonics = FS2 >> k;
+        int harmonics = k == 0 ? FS2 - 1 : FS2 >> k;
         wtFFT &fft = wtFFT::get(m);
         std::fill(fft.in, fft.in + m, 0.f);
         fft.in[0] = spectrum[0];
@@ -409,7 +412,9 @@ struct wtPlayTable {
         fft.backward();
         float *lv = dst + off[k];
         for (int i = 0; i < m; i++) lv[i] = fft.out[i] * IFS;
+        lv[-1] = lv[m - 1];
         lv[m] = lv[0];
+        lv[m + 1] = lv[1];
       }
     }
   }
@@ -434,19 +439,30 @@ struct wtOscillator {
     for (int i = 0; i < 4; i++) x[i] = phase[i] * t->len[(int)level[i]];
     T x0 = simd::floor(x);
     T xt = x - x0;
-    T a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+    // 4-point Lagrange read (the images of the levels' top harmonics, see
+    // wtPlayTable, about 30 dB under a linear read's)
+    T am = 0.f, a0 = 0.f, a1 = 0.f, a2 = 0.f, bm = 0.f, b0 = 0.f, b1 = 0.f, b2 = 0.f;
     int lastFrame = (int)t->nFrames - 1;
     for (int i = 0; i < lanes; i++) {
       int f = (int)f0[i];
-      const float *a = t->level(f, (int)level[i]) + (int)x0[i];
+      // a phase rounded up to 1 (a tiny negative one, soft sync) reads the end, not past it
+      const int lvl = (int)level[i];
+      const float *a = t->level(f, lvl) + std::min((int)x0[i], t->len[lvl] - 1);
       const float *b = f < lastFrame ? a + t->frameStride : a;
+      am[i] = a[-1];
       a0[i] = a[0];
       a1[i] = a[1];
+      a2[i] = a[2];
+      bm[i] = b[-1];
       b0[i] = b[0];
       b1[i] = b[1];
+      b2[i] = b[2];
     }
-    T va = a0 + xt * (a1 - a0);
-    T vb = b0 + xt * (b1 - b0);
+    const T tp = xt + 1.f, tm = xt - 1.f, t2 = xt - 2.f;
+    const T cm = -xt * tm * t2 * (1.f / 6.f), c0 = tp * tm * t2 * 0.5f;
+    const T c1 = -tp * xt * t2 * 0.5f, c2 = tp * xt * tm * (1.f / 6.f);
+    T va = cm * am + c0 * a0 + c1 * a1 + c2 * a2;
+    T vb = cm * bm + c0 * b0 + c1 * b1 + c2 * b2;
     return va + ft * (vb - va);
   }
 
