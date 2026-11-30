@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <atomic>
 #include "dep/quantizer.hpp"
+#include "PatternSync.hpp"
 
 using namespace std;
 
@@ -152,6 +153,8 @@ struct PILOT : BidooModule {
 	dsp::SchmittTrigger curveTrigger;
 	dsp::SchmittTrigger recordingTrigger;
 	dsp::SchmittTrigger resetTrigger;
+	// move, reset and the go triggers, kPatternLead samples late while a scene or bank input is patched (PatternSync.hpp)
+	PatternLateInput lateMove, lateReset, lateGoTop, lateGoBottom;
 	dsp::PulseGenerator gatePulses[16];
 
 	quantizer::Quantizer quant;
@@ -507,6 +510,15 @@ void PILOT::process(const ProcessArgs &args) {
 
 	bank = clamp((int)params[BANK_PARAM].getValue() + (int)std::floor(inputs[BANK_INPUT].getVoltage() * 1.6f), 0, 15);
 
+	// A scene or bank CV sent on a clock (HUITRE, SAISON) reaches its input a sample after that clock: with one patched
+	// the move, reset and go triggers are heard kPatternLead samples late, so a move or go on that clock goes to the
+	// new scene (PatternSync.hpp).
+	const bool late = inputs[BANK_INPUT].isConnected() || inputs[TOPSCENE_INPUT].isConnected() || inputs[BOTTOMSCENE_INPUT].isConnected();
+	const float moveIn = lateMove.process(inputs[MOVENEXT_INPUT].getVoltage(), late);
+	const float resetIn = lateReset.process(inputs[RESET_INPUT].getVoltage(), late);
+	const float goTopIn = lateGoTop.process(inputs[GOTOP_INPUT].getVoltage(), late);
+	const float goBottomIn = lateGoBottom.process(inputs[GOBOTTOM_INPUT].getVoltage(), late);
+
 	if (copyBankArmed) {
 		if (copyBankId >= 0) {
 			for (int i=0; i<16;i++) {
@@ -534,7 +546,7 @@ void PILOT::process(const ProcessArgs &args) {
 		moveType = (moveType+1)%6;
 	}
 
-	if ((resetTrigger.process(inputs[RESET_INPUT].getVoltage())) && (moveType==0)) {
+	if ((resetTrigger.process(resetIn)) && (moveType==0)) {
 		reset = true;
 	}
 
@@ -579,7 +591,7 @@ void PILOT::process(const ProcessArgs &args) {
 			reset=false;
 			moving = true;
 	}
-	else if ((moveNextTrigger.process(params[MOVENEXT_PARAM].getValue()+inputs[MOVENEXT_INPUT].getVoltage())) && ((waitEOM==waitExt && !moving) || (waitEOM!=waitExt))) {
+	else if ((moveNextTrigger.process(params[MOVENEXT_PARAM].getValue()+moveIn)) && ((waitEOM==waitExt && !moving) || (waitEOM!=waitExt))) {
 		moving = true;
 		forward = !forward;
 		changeDir = true;
@@ -804,20 +816,20 @@ void PILOT::process(const ProcessArgs &args) {
 	if (inputs[MORPH_INPUT].isConnected()) {
 		morph = clamp(inputs[MORPH_INPUT].getVoltage()/10.0f + params[MORPH_PARAM].getValue(), 0.0f, 1.0f);
 
-		if (topSceneGoTrigger.process(params[GOTOP_PARAM].getValue()+inputs[GOTOP_INPUT].getVoltage())) {
+		if (topSceneGoTrigger.process(params[GOTOP_PARAM].getValue()+goTopIn)) {
 			params[MORPH_PARAM].setValue(1.0f);
 		}
 
-		if (bottomSceneGoTrigger.process(params[GOBOTTOM_PARAM].getValue()+inputs[GOBOTTOM_INPUT].getVoltage())) {
+		if (bottomSceneGoTrigger.process(params[GOBOTTOM_PARAM].getValue()+goBottomIn)) {
 			params[MORPH_PARAM].setValue(0.0f);
 		}
 	}
 	else {
-		if (topSceneGoTrigger.process(params[GOTOP_PARAM].getValue()+inputs[GOTOP_INPUT].getVoltage())) {
+		if (topSceneGoTrigger.process(params[GOTOP_PARAM].getValue()+goTopIn)) {
 			params[MORPH_PARAM].setValue(1.0f);
 		}
 
-		if (bottomSceneGoTrigger.process(params[GOBOTTOM_PARAM].getValue()+inputs[GOBOTTOM_INPUT].getVoltage())) {
+		if (bottomSceneGoTrigger.process(params[GOBOTTOM_PARAM].getValue()+goBottomIn)) {
 			params[MORPH_PARAM].setValue(0.0f);
 		}
 

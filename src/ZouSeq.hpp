@@ -10,6 +10,7 @@
 #include <sstream>
 #include <mutex>
 #include "dep/quantizer.hpp"
+#include "PatternSync.hpp"
 #include "dep/bidoo-dsp/bidoo/dsp/time/Euclid.h"
 
 using namespace std;
@@ -586,6 +587,8 @@ struct ZouSeq : BidooModule {
 
 	dsp::SchmittTrigger clockTrigger;
 	dsp::SchmittTrigger resetTrigger;
+	// clock, reset, run, the track resets and G1 / G2 (passed through with the clock's timing), kPatternLead samples late while PATTERN is patched (PatternSync.hpp)
+	PatternLateInput lateClock, lateReset, lateRun, lateTrackReset[NUM_TRACKS], lateG1, lateG2;
 	dsp::SchmittTrigger runTrigger;
 	dsp::SchmittTrigger trackResetTriggers[NUM_TRACKS];
 	dsp::SchmittTrigger trackActiveTriggers[NUM_TRACKS];
@@ -2821,7 +2824,18 @@ void ZouSeq<TRAITS>::process(const ProcessArgs &args) {
 		}
 	}
 
-	clockTrigged = clockTrigger.process(inputs[EXTCLOCK_INPUT].getVoltage(), 0.1f, 1.f);
+	// A pattern change sent on a clock reaches PATTERN a sample after that clock: with PATTERN patched the timing
+	// inputs are heard kPatternLead samples late, so the change is in place when the clock is taken (PatternSync.hpp).
+	const bool late = inputs[PATTERN_INPUT].isConnected();
+	const float clockIn = lateClock.process(inputs[EXTCLOCK_INPUT].getVoltage(), late);
+	const float resetIn = lateReset.process(inputs[RESET_INPUT].getVoltage(), late);
+	const float runIn = lateRun.process(inputs[RUN_INPUT].getVoltage(), late);
+	const float g1In = lateG1.process(inputs[G1_INPUT].getVoltage(), late);
+	const float g2In = lateG2.process(inputs[G2_INPUT].getVoltage(), late);
+	float trackResetIn[NUM_TRACKS];
+	for (int i = 0; i < NUM_TRACKS; i++)
+		trackResetIn[i] = lateTrackReset[i].process(inputs[TRACKRESET_INPUTS+i].getVoltage(), late);
+	clockTrigged = clockTrigger.process(clockIn, 0.1f, 1.f);
 	long ms = 0;
 	if constexpr (INTERPOLATE) {
 		// The clock interval is measured between two clocks, also while stopped.
@@ -2836,7 +2850,7 @@ void ZouSeq<TRAITS>::process(const ProcessArgs &args) {
 	}
 
 	bool runStarted = false;
-	if (runTrigger.process(inputs[RUN_INPUT].getVoltage() + params[RUN_PARAM].getValue())) {
+	if (runTrigger.process(runIn + params[RUN_PARAM].getValue())) {
 		run = !run;
 		runStarted = run;
 	}
@@ -2844,7 +2858,7 @@ void ZouSeq<TRAITS>::process(const ProcessArgs &args) {
 	if (run) {
 		// Starting plays from the top, like the reset input; it also restarts
 		// the tracks with their own RST input, which the reset input leaves alone.
-		globalReset = resetTrigger.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f) || runStarted;
+		globalReset = resetTrigger.process(resetIn, 0.1f, 1.f) || runStarted;
 		bool step = clockTrigged;
 		if (interpolating()) {
 			// A clock up to 1 ms after a reset belongs to it: it does not move on, but
@@ -2878,7 +2892,7 @@ void ZouSeq<TRAITS>::process(const ProcessArgs &args) {
 		}
 
 		for (int i=0; i<NUM_TRACKS;i++) {
-			if (trackResetTriggers[i].process(inputs[TRACKRESET_INPUTS+i].getVoltage(), 0.1f, 1.f)) {
+			if (trackResetTriggers[i].process(trackResetIn[i], 0.1f, 1.f)) {
 				trackRestart(i);
 				trackReset(i, fill || fills[i], i == 0 ? false : nTracksAttibutes[currentPattern][i-1].getTrackPre(), forceTrigs[i], killTrigs[i], dice[i]);
 			}
@@ -2905,9 +2919,9 @@ void ZouSeq<TRAITS>::process(const ProcessArgs &args) {
 					if (nTrigsAttibutes[currentPattern][i][tPT].getTrigType() == 0)
 						outputs[GATE_OUTPUTS + i].setVoltage(gate);
 					else if (nTrigsAttibutes[currentPattern][i][tPT].getTrigType() == 1)
-						outputs[GATE_OUTPUTS + i].setVoltage(inputs[G1_INPUT].getVoltage());
+						outputs[GATE_OUTPUTS + i].setVoltage(g1In);
 					else if (nTrigsAttibutes[currentPattern][i][tPT].getTrigType() == 2)
-						outputs[GATE_OUTPUTS + i].setVoltage(inputs[G2_INPUT].getVoltage());
+						outputs[GATE_OUTPUTS + i].setVoltage(g2In);
 					else
 						outputs[GATE_OUTPUTS + i].setVoltage(0.0f);
 				}

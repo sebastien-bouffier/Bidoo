@@ -2,6 +2,7 @@
 #include <rack.hpp>
 #include "dep/quantizer.hpp"
 #include "BidooComponents.hpp"
+#include "PatternSync.hpp"
 
 using namespace rack;
 
@@ -312,6 +313,8 @@ struct MetroEngine {
 	dsp::SchmittTrigger clockTrigger;
 	dsp::SchmittTrigger runningTrigger;
 	dsp::SchmittTrigger resetTrigger;
+	// the external clock, reset and gates, kPatternLead samples late while PATTERN is patched (PatternSync.hpp)
+	PatternLateInput lateClock, lateReset, lateExtGate1, lateExtGate2;
 	dsp::SchmittTrigger slideTriggers[8];
 	dsp::SchmittTrigger skipTriggers[8];
 	dsp::SchmittTrigger playModeTrigger;
@@ -674,7 +677,15 @@ struct MetroEngine {
 			clockPulses = 0;
 		}
 		bool ext = m.inputs[M::EXT_CLOCK_INPUT].isConnected();
-		bool extEdge = clockTrigger.process(ext ? m.inputs[M::EXT_CLOCK_INPUT].getVoltage() : 0.f, 0.1f, 1.f);
+		// A pattern CV sent on a clock reaches PATTERN a sample after that clock: with PATTERN patched the clock and
+		// reset are heard kPatternLead samples late, so the step taken on that clock is the new pattern's (PatternSync.hpp).
+		const bool late = m.inputs[M::PATTERN_INPUT].isConnected();
+		const float clockIn = lateClock.process(ext ? m.inputs[M::EXT_CLOCK_INPUT].getVoltage() : 0.f, late);
+		const float resetIn = lateReset.process(m.inputs[M::RESET_INPUT].getVoltage(), late);
+		// the external gates pass through with the clock's timing: late with it
+		const float extGate1In = lateExtGate1.process(m.inputs[M::EXTGATE1_INPUT].getVoltage(), late);
+		const float extGate2In = lateExtGate2.process(m.inputs[M::EXTGATE2_INPUT].getVoltage(), late);
+		bool extEdge = clockTrigger.process(clockIn, 0.1f, 1.f);
 		if (ext) {
 			if (sinceClock >= 0)
 				sinceClock++;
@@ -689,7 +700,7 @@ struct MetroEngine {
 			clockInterval = 0;
 		}
 		const long ms = (std::lround(args.sampleRate) + 500) / 1000;
-		if (resetTrigger.process(m.params[M::RESET_PARAM].getValue() + m.inputs[M::RESET_INPUT].getVoltage(), 0.1f, 1.f)) {
+		if (resetTrigger.process(m.params[M::RESET_PARAM].getValue() + resetIn, 0.1f, 1.f)) {
 			resetArmed = true;
 			m.lights[M::RESET_LIGHT].setBrightness(1.f);
 			// The internal clock restarts on the reset: its first clock is now. A
@@ -762,8 +773,8 @@ struct MetroEngine {
 				case MetroPattern::SINGLE: gate = pulse == 0 && timed; break;
 				case MetroPattern::MULTIPLE: gate = timed; break;
 				case MetroPattern::HOLD: gate = pulse < s.pulses - 1 || timed; break;
-				case MetroPattern::EXT1: gate = true; gateValue = m.inputs[M::EXTGATE1_INPUT].getVoltage(); break;
-				case MetroPattern::EXT2: gate = true; gateValue = m.inputs[M::EXTGATE2_INPUT].getVoltage(); break;
+				case MetroPattern::EXT1: gate = true; gateValue = extGate1In; break;
+				case MetroPattern::EXT2: gate = true; gateValue = extGate2In; break;
 				default: break;
 			}
 			// A new gate always gets a low sample before it, so it is a new edge.

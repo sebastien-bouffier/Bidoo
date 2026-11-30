@@ -1,4 +1,5 @@
 #include "plugin.hpp"
+#include "PatternSync.hpp"
 #include "BidooComponents.hpp"
 #include "dsp/digital.hpp"
 #include <cstdio>
@@ -147,6 +148,8 @@ struct RATEAU : BidooModule {
 	dsp::SchmittTrigger pageTriggers[7];
 	dsp::SchmittTrigger clockTrigger;
 	dsp::SchmittTrigger resetTrigger;
+	// clock, reset and start/stop, kPatternLead samples late while the pattern input is patched (PatternSync.hpp)
+	PatternLateInput lateClock, lateReset, lateStartStop;
 	dsp::SchmittTrigger indepEditATrigger;
 	dsp::SchmittTrigger indepEditBTrigger;
 	dsp::SchmittTrigger matrixTrigger;
@@ -501,6 +504,13 @@ void RATEAU::advance(const long long from, const long long to) {
 }
 
 void RATEAU::process(const ProcessArgs &args) {
+	// A pattern CV sent on a clock reaches the pattern input a sample after that clock: with it patched the clock,
+	// reset and start/stop are heard kPatternLead samples late, so a change for the cycle start is in place when the
+	// clock ending the cycle is taken (PatternSync.hpp).
+	const bool late = inputs[BANK_INPUT].isConnected();
+	const float clockIn = lateClock.process(inputs[CLOCK_INPUT].getVoltage(), late);
+	const float resetIn = lateReset.process(inputs[RESET_INPUT].getVoltage(), late);
+	const float startStopIn = lateStartStop.process(inputs[STARTSTOP_INPUT].getVoltage(), late);
 	int nBank = clamp((int)std::round(params[BANK_PARAM].getValue() + inputs[BANK_INPUT].getVoltage() * 1.6f), 0, RIOT_BANKS - 1);
 	if (nBank != bank && nBank != pendingBank) {
 		if (beatSync)
@@ -528,7 +538,7 @@ void RATEAU::process(const ProcessArgs &args) {
 		else
 			setMode(previousMode != matrix ? previousMode : indepEditA);
 	}
-	if (startStopTrigger.process(params[STARTSTOP_PARAM].getValue() + inputs[STARTSTOP_INPUT].getVoltage()))
+	if (startStopTrigger.process(params[STARTSTOP_PARAM].getValue() + startStopIn))
 		running = !running;
 
 	if (controlDivider.process()) {
@@ -571,8 +581,8 @@ void RATEAU::process(const ProcessArgs &args) {
 	// rate but never past the next edge, so it stops with the clock.
 	bool external = inputs[CLOCK_INPUT].isConnected();
 	const long long unitsPerEdge = (clock24ppq ? 4 : TICKS_PER_CLOCK) * UNITS_PER_TICK;
-	bool edge = clockTrigger.process(inputs[CLOCK_INPUT].getVoltage(), 0.1f, 1.f);
-	bool reset = resetTrigger.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f);
+	bool edge = clockTrigger.process(clockIn, 0.1f, 1.f);
+	bool reset = resetTrigger.process(resetIn, 0.1f, 1.f);
 	if (edgeCount >= 0 && edgeCount < (1L << 30))   // capped: Windows' long is 32-bit
 		edgeCount++;
 	const long sampleRate = std::lround(args.sampleRate);

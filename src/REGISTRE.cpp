@@ -5,6 +5,7 @@
 #include "plugin.hpp"
 #include "BidooComponents.hpp"
 #include "RegistreEngine.hpp"
+#include "PatternSync.hpp"
 #include <osdialog.h>
 #include <mutex>
 
@@ -52,6 +53,8 @@ struct REGISTRE : BidooModule {
 
 	registre::Engine engine;
 	dsp::SchmittTrigger clockTrigger, resetTrigger, runTrigger, goTrigger, insertTrigger, deleteTrigger;
+	// clock, reset and run, kPatternLead samples late while PART or GO is patched (PatternSync.hpp)
+	PatternLateInput lateClock, lateReset, lateRun;
 	dsp::SchmittTrigger modGate[kChannels], punchGate;
 
 	// The document: what the screen shows and edits, on the UI thread. The audio plays copies of it (Engine::handoff).
@@ -145,9 +148,13 @@ struct REGISTRE : BidooModule {
 
 	void process(const ProcessArgs &args) override {
 		registre::Engine::Io io;
-		io.clock = clockTrigger.process(inputs[CLOCK_INPUT].getVoltage(), 0.1f, 1.f);
-		io.reset = resetTrigger.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f);
-		if (runTrigger.process(inputs[RUN_INPUT].getVoltage(), 0.1f, 1.f))
+		// A part cue sent on a clock reaches PART and GO a sample after that clock: with either patched the clock, reset
+		// and run are heard kPatternLead samples late, so a cue sent on the clock ending a loop is taken at that loop's
+		// end, not the next one's (PatternSync.hpp).
+		const bool late = inputs[PART_INPUT].isConnected() || inputs[GO_INPUT].isConnected();
+		io.clock = clockTrigger.process(lateClock.process(inputs[CLOCK_INPUT].getVoltage(), late), 0.1f, 1.f);
+		io.reset = resetTrigger.process(lateReset.process(inputs[RESET_INPUT].getVoltage(), late), 0.1f, 1.f);
+		if (runTrigger.process(lateRun.process(inputs[RUN_INPUT].getVoltage(), late), 0.1f, 1.f))
 			params[RUN_PARAM].setValue(params[RUN_PARAM].getValue() > 0.5f ? 0.f : 1.f);
 		engine.running = params[RUN_PARAM].getValue() > 0.5f;
 		io.partGo = goTrigger.process(inputs[GO_INPUT].getVoltage(), 0.1f, 1.f);

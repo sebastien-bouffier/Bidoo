@@ -166,14 +166,15 @@ HUITREWidget::HUITREWidget(HUITRE *module) {
 	const int n = 4;   // the bottom row's columns, the same in huitre.py
 
 	// The buttons are the house round button, momentary as before. The pattern buttons over STEP's column (they were
-	// 3.6 px left); each lit (orange) while its pattern plays and blinking while it waits for the next measure, from
-	// the module's lights (green and red on the old bezels).
+	// 3.6 px left); from the module's lights, as SAISON's: red while a pattern waits for the next measure, green once
+	// it is taken (sent on PATTERN, CV1, CV2 and its gate out) and while it plays.
 	auto lit = [=](int lightId) { return module && module->lights[lightId].getBrightness() > 0.5f; };
 	auto button = [&](theme::Pos p, int paramId, std::function<bool()> litBy) {
 		BidooRoundButton *b = theme::param<BidooRoundButton>(p, module, paramId);
 		b->momentary = true;
 		b->litBy = litBy;
 		addParam(b);
+		return b;
 	};
 	const theme::Pos stepCol = theme::jackAt(0, n, 0, w);
 	// the mode button, lit while the pattern outs give gates (green on the old light, blue for triggers): 7 px lower
@@ -192,8 +193,8 @@ HUITREWidget::HUITREWidget(HUITRE *module) {
 	for (int i = 0; i < 8; i++) {
 		const theme::Pos row = ptn.down(kRowBelow * i);
 		const int playing = HUITRE::PATTERN_LIGHT + i * 3 + 1, waiting = HUITRE::PATTERN_LIGHT + i * 3;
-		button(theme::colRow(stepCol, row), HUITRE::TRIG_PARAM + i,
-			[=]() { return lit(playing) || (lit(waiting) && std::fmod(system::getTime(), 0.5) < 0.25); });
+		button(theme::colRow(stepCol, row), HUITRE::TRIG_PARAM + i, [=]() { return lit(playing) || lit(waiting); })
+			->litColorBy = [=]() { return lit(playing) ? componentlibrary::SCHEME_GREEN : componentlibrary::SCHEME_RED; };
 		addParam(theme::param<BidooBlueTrimpot>(row, module, HUITRE::PATTERN_PARAM+i));
 		addParam(theme::param<BidooBlueTrimpot>(row.right(kTrimpotRight), module, HUITRE::CV1_PARAM+i));
 		addParam(theme::param<BidooBlueTrimpot>(row.right(2.f * kTrimpotRight), module, HUITRE::CV2_PARAM+i));
