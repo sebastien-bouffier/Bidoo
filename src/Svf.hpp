@@ -1,5 +1,37 @@
 #pragma once
 #include <cmath>
+#include <cfloat>
+#include <rack.hpp>
+
+// NaN and infinity to 0, finite values as they are: one NaN at an input would stay in a filter's state for good.
+inline float finiteOr0(float x) {
+	return std::isfinite(x) ? x : 0.f;
+}
+inline rack::simd::float_4 finiteOr0(rack::simd::float_4 x) {
+	return rack::simd::ifelse(rack::simd::fabs(x) <= FLT_MAX, x, 0.f);
+}
+
+// A knob's glide, about 3 ms: Rack moves a knob in steps, one per frame of the UI, and a step in a gain or a cutoff
+// is zipper noise. It starts on the knob and lands on it.
+struct KnobGlide {
+	float now = 0.f;
+	bool started = false;
+
+	float step(float target, float k) {
+		if (!started || std::fabs(target - now) < 1e-5f) {
+			now = target;
+			started = true;
+		}
+		else
+			now += k * (target - now);
+		return now;
+	}
+};
+
+// KnobGlide's coefficient at a rate (0.007 a sample at 48 kHz)
+inline float knobGlideCoef(float sampleRate) {
+	return std::min(1.f, 336.f / sampleRate);
+}
 
 // Linear up to 8 V, then bends to stay under 10 V (9.95 V at most).
 inline float bidooSoftLimit(float x) {

@@ -1,0 +1,232 @@
+// The effects' knobs moved as Rack's UI moves them (a new value at each 60 Hz frame), a 1 kHz sine at 5 V on the
+// audio inputs: does a knob move step the output (zipper)? The third difference of the output while the knob moves
+// is compared with the still signal's, before and after the move (a smooth change of level or tone moves it little;
+// a step jumps it). Also one NaN sample at the inputs: the outputs stay finite and come back to the signal.
+// Rack's engine runs its threads with flush-to-zero, so this does too.
+//
+// Build and run as module_harness.cpp (tools/tests/module_harness.py shows the commands):
+//   g++ -std=c++17 -O1 -D_USE_MATH_DEFINES -I G:/Rack-SDK/include -I G:/Rack-SDK/dep/include tools/tests/knob_zipper.cpp
+//       -L G:/Rack-SDK -lRack -o <dir>/knob_zipper.exe
+//   knob_zipper.exe <user folder holding plugins-win-x64/Bidoo (or its .vcvplugin)> [model slug ...]
+// with C:/Program Files/VCV/Rack2Pro on PATH. Prints one line per knob whose move reads over the threshold
+// (ZIPPER_DB, 10 dB: knobs that glide read about 0 dB, the steps found on 2026-11-30 +14 to +39 dB). ZIPPER_ALL=1
+// prints every knob, NAN_ONLY=1 only the NaN check, CPU=1 only each module's cost (ns a sample at its defaults:
+// alternate runs of two builds, each in its own user folder, and keep the minimum).
+#include <common.hpp>
+#include <context.hpp>
+#include <asset.hpp>
+#include <logger.hpp>
+#include <settings.hpp>
+#include <random.hpp>
+#include <system.hpp>
+#include <plugin.hpp>
+#include <plugin/Plugin.hpp>
+#include <plugin/Model.hpp>
+#include <engine/Engine.hpp>
+#include <engine/Module.hpp>
+#include <engine/ParamQuantity.hpp>
+#include <patch.hpp>
+#include <history.hpp>
+#include <xmmintrin.h>
+#include <pmmintrin.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <map>
+#include <set>
+#include <vector>
+#include <algorithm>
+#include <chrono>
+
+using namespace rack;
+
+static const float kRate = 48000.f;
+static int64_t frame = 0;
+
+// slug -> audio inputs fed with the sine, the output read (as tools/vcv-rack-states.py in bidoo-doctor)
+static const std::map<std::string, std::pair<std::vector<int>, int>> kEffects = {
+	{"REI", {{0, 1}, 0}}, {"RICOCHET", {{8, 9}, 0}}, {"lIMbO", {{0, 1}, 0}}, {"pErCO", {{0}, 0}},
+	{"BAFIS", {{0}, 0}}, {"FILTRE", {{0, 1}, 0}}, {"baR", {{0, 1}, 0}}, {"mINIBar", {{0}, 0}},
+	{"ziNC", {{0, 1}, 0}}, {"HCTIP", {{0}, 0}}, {"SPORE", {{0}, 0}}, {"FREIN", {{0}, 0}},
+	{"rabBIT", {{0, 1}, 0}}, {"BISTROT", {{0}, 0}}, {"MS", {{0, 1}, 2}}, {"COPIA", {{0, 1}, 0}},
+	{"DOSE", {{0}, 0}},
+};
+
+struct Runner {
+	engine::Module *m;
+	std::vector<int> ins;
+	int out;
+	double phase = 0.0;
+	bool nan = false;
+
+	float step() {
+		const float x = nan ? NAN : (float)(5.0 * std::sin(phase));
+		nan = false;
+		phase += 2.0 * M_PI * 1000.0 / kRate;
+		if (phase > 2.0 * M_PI)
+			phase -= 2.0 * M_PI;
+		for (int i : ins) {
+			m->inputs[i].channels = 1;
+			m->inputs[i].setVoltage(x);
+		}
+		engine::Module::ProcessArgs args;
+		args.sampleRate = kRate;
+		args.sampleTime = 1.f / kRate;
+		args.frame = frame++;
+		m->process(args);
+		return m->outputs[out].getVoltage(0);
+	}
+	std::vector<float> run(int n) {
+		std::vector<float> y(n);
+		for (int i = 0; i < n; i++)
+			y[i] = step();
+		return y;
+	}
+};
+
+static double maxD3(const std::vector<float> &y, size_t from, size_t to) {
+	double m = 0.0;
+	for (size_t i = std::max<size_t>(from, 3); i < to && i < y.size(); i++)
+		m = std::max(m, std::fabs((double)y[i] - 3.0 * y[i - 1] + 3.0 * y[i - 2] - y[i - 3]));
+	return m;
+}
+
+static engine::Module *fresh(plugin::Model *model) {
+	engine::Module *m = model->createModule();
+	APP->engine->addModule(m);
+	for (engine::Output &o : m->outputs)
+		o.channels = 1;
+	return m;
+}
+
+static void drop(engine::Module *m) {
+	APP->engine->removeModule(m);
+	delete m;
+}
+
+int main(int argc, char **argv) {
+	if (argc < 2) {
+		std::printf("usage: knob_zipper <user folder> [model slug ...]\n");
+		return 2;
+	}
+	_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+	_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+	settings::headless = true;
+	system::init();
+	asset::systemDir = "C:/Program Files/VCV/Rack2Pro";
+	asset::userDir = argv[1];
+	logger::logPath = asset::user("log.txt");
+	logger::init();
+	random::init();
+	settings::init();
+	plugin::init();
+	contextSet(new Context);
+	APP->engine = new engine::Engine;
+	APP->history = new history::State;
+	APP->patch = new patch::Manager;
+	APP->engine->setSampleRate(kRate);
+	plugin::Plugin *bidoo = plugin::getPlugin("Bidoo");
+	if (!bidoo) {
+		std::printf("Bidoo not loaded from %s\n", argv[1]);
+		return 2;
+	}
+	std::set<std::string> only;
+	for (int i = 2; i < argc; i++)
+		only.insert(argv[i]);
+	const double threshold = std::getenv("ZIPPER_DB") ? std::atof(std::getenv("ZIPPER_DB")) : 10.0;
+	int flagged = 0;
+	for (plugin::Model *model : bidoo->models) {
+		auto fx = kEffects.find(model->slug);
+		if (fx == kEffects.end() || (!only.empty() && !only.count(model->slug)))
+			continue;
+		const char *slug = model->slug.c_str();
+		// one NaN sample: finite after, and back to sound
+		{
+			engine::Module *m = fresh(model);
+			Runner r{m, fx->second.first, fx->second.second};
+			r.run(24000);
+			r.nan = true;
+			auto y = r.run(48000);
+			// the NaN sample itself may pass a dry path once; what counts is what is left after 0.25 s
+			int bad = 0, badLate = 0;
+			double tail = 0.0;
+			for (size_t i = 0; i < y.size(); i++) {
+				const bool ok = std::isfinite(y[i]);
+				bad += !ok;
+				if (i >= 36000) {
+					badLate += !ok;
+					if (ok)
+						tail = std::max(tail, (double)std::fabs(y[i]));
+				}
+			}
+			const bool stuck = badLate > 0 || tail < 0.01;
+			std::printf("%-9s NaN in: %d non-finite samples, %d in the last 0.25 s, its peak %.2f V%s\n", slug, bad, badLate,
+			            tail, stuck ? "  STUCK" : "");
+			if (stuck)
+				flagged++;
+			drop(m);
+		}
+		if (std::getenv("CPU")) {
+			// ns a sample at the defaults with the sine in, the best of 7 runs of 1 s (compare two builds run alternately)
+			engine::Module *m = fresh(model);
+			Runner r{m, fx->second.first, fx->second.second};
+			r.run(48000);
+			double best = 1e30;
+			for (int k = 0; k < 7; k++) {
+				const auto t0 = std::chrono::steady_clock::now();
+				r.run(48000);
+				const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 48000.0;
+				best = std::min(best, ns);
+			}
+			std::printf("%-9s CPU %.1f ns a sample\n", slug, best);
+			drop(m);
+			continue;
+		}
+		if (std::getenv("NAN_ONLY"))
+			continue;
+		engine::Module *probe = fresh(model);
+		const size_t nParams = probe->params.size();
+		drop(probe);
+		for (size_t p = 0; p < nParams; p++) {
+			engine::Module *m = fresh(model);
+			engine::ParamQuantity *q = m->paramQuantities[p];
+			if (!q || q->snapEnabled || q->getMaxValue() <= q->getMinValue()) {
+				drop(m);
+				continue;
+			}
+			Runner r{m, fx->second.first, fx->second.second};
+			const float lo = q->getMinValue(), hi = q->getMaxValue(), d = q->getDefaultValue();
+			// a drag over a quarter of the range, in 6 frames of the UI (100 ms), towards the side with room
+			const float to = d + 0.25f * (hi - lo) <= hi ? d + 0.25f * (hi - lo) : d - 0.25f * (hi - lo);
+			std::vector<float> y = r.run(24000);   // 0.5 s settling
+			const size_t still0 = y.size();
+			auto a = r.run(9600);                  // 0.2 s still
+			y.insert(y.end(), a.begin(), a.end());
+			const size_t move0 = y.size();
+			const int frames = 6, per = 800;
+			for (int f = 1; f <= frames; f++) {
+				m->params[p].setValue(d + (to - d) * (float)f / frames);
+				auto b = r.run(per);
+				y.insert(y.end(), b.begin(), b.end());
+			}
+			const size_t move1 = y.size();
+			auto c = r.run(9600);                  // 0.2 s still at the new value
+			y.insert(y.end(), c.begin(), c.end());
+			const double still = std::max(maxD3(y, still0, move0), maxD3(y, move1 + 960, y.size()));
+			const double moving = maxD3(y, move0, move1 + 960);
+			const double db = 20.0 * std::log10(std::max(moving, 1e-9) / std::max(still, 1e-9));
+			const bool silent = still < 1e-6 && moving < 1e-6;
+			if (db > threshold && !silent) {
+				flagged++;
+				std::printf("%-9s %-40s %.3g -> %.3g: third difference %+.1f dB over the still signal\n", slug,
+				            q->getLabel().c_str(), d, to, db);
+			}
+			else if (std::getenv("ZIPPER_ALL"))
+				std::printf("%-9s %-40s %+.1f dB%s\n", slug, q->getLabel().c_str(), db, silent ? " (silent)" : "");
+			drop(m);
+		}
+	}
+	std::printf("%d flagged\n", flagged);
+	std::fflush(stdout);
+	std::_Exit(0);
+}
