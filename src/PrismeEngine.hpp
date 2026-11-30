@@ -58,6 +58,7 @@ struct Engine {
 	static constexpr float kC4 = 261.6256f;
 	static constexpr float kVolts = 10.f / 3.f;   // a single harmonic alone peaks at 3.3 V; a sawtooth (same RMS) near 5 V
 	static constexpr float kFadeFrom = 0.40f, kFadeTo = 0.45f;   // band-limiting, as fractions of the sample rate
+	static constexpr float kNormFrom = 0.40f * 44100.f, kNormTo = 0.45f * 44100.f;   // the band the level counts, Hz
 	static constexpr float kStretch = 0.12f;  // STRETCH at +-1: harmonic k at k^(1 +- 0.12)
 	static constexpr float kDead = 1e-4f;     // a released voice below -80 dB stops
 	static constexpr float kLoopNear = 0.02f; // loop mode: a harmonic rises again within 2 % of its fall to SUSTAIN
@@ -287,7 +288,7 @@ struct Engine {
 			const float sExp = 1.f + kStretch * stretch;
 
 			float_4 a[kGroups], incT[kGroups];
-			float_4 sum = 0.f, sum2 = 0.f;
+			float_4 sum = 0.f, sum2 = 0.f, sumRate = 0.f, sum2Rate = 0.f;
 			for (int g = 0; g < kGroups; g++) {
 				const float_4 log2r = log2k[g] * sExp;           // the harmonic's ratio to the fundamental, in octaves
 				const float_4 nf = exp2v(log2r) * (f0 * iSr);    // its frequency, in cycles per sample
@@ -298,17 +299,27 @@ struct Engine {
 					* rack::simd::fmin(b * 20.f, 1.f) * oddEven;
 				if (depth > 0.f)
 					x *= (1.f - depth) + depth * formantGain(barsFormant, log2r + log2f0, shift);
+				// the level counts the harmonics under the band 44.1 kHz keeps (the same Hz at every rate): counting
+				// those this rate keeps, a stretched or bright note came out 1.5 dB louder at 44.1 than at 96 kHz
+				const float_4 hz = nf * sampleRate;
+				const float_4 xn = x * rack::simd::clamp((kNormTo - hz) * (1.f / (kNormTo - kNormFrom)), 0.f, 1.f);
 				x *= rack::simd::clamp((kFadeTo - nf) * (1.f / (kFadeTo - kFadeFrom)), 0.f, 1.f);
 				a[g] = x;
 				incT[g] = rack::simd::fmin(nf, 0.5f);
-				sum += x;
-				sum2 += x * x;
+				sum += xn;
+				sum2 += xn * xn;
+				sumRate += x;
+				sum2Rate += x * x;
 			}
 			// the level: every spectrum at the same RMS, so drawing more harmonics keeps the loudness (one harmonic alone
 			// peaks at 3.3 V, a sawtooth near 5 V); a spectrum whose harmonics would all add up in phase (a pulse train)
 			// is held lower, its peak never over 5 x 3.3 V
 			const float s1 = sum[0] + sum[1] + sum[2] + sum[3], s2 = sum2[0] + sum2[1] + sum2[2] + sum2[3];
-			const float norm = kVolts * level / std::max(std::max(std::sqrt(s2), s1 * 0.2f), 1e-3f);
+			const float r1 = sumRate[0] + sumRate[1] + sumRate[2] + sumRate[3], r2 = sum2Rate[0] + sum2Rate[1] + sum2Rate[2] + sum2Rate[3];
+			// never more than 6 dB over what this rate plays would give: a note heard only above 19.8 kHz (possible at
+			// 88.2 / 96 kHz) would otherwise be raised by the floor alone, to the output limiter
+			const float den = std::max(std::max(std::sqrt(s2), s1 * 0.2f), 0.5f * std::max(std::sqrt(r2), r1 * 0.2f));
+			const float norm = kVolts * level / std::max(den, 1e-3f);
 			int groups = 0;
 			for (int g = 0; g < kGroups; g++) {
 				const float_4 target = a[g] * v.env[g] * norm;
