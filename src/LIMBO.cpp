@@ -147,6 +147,8 @@ struct LIMBO : BidooModule {
 	float lastBoost[16], pre[16], post[16];
 	// the boost glides (about 3 ms): its gain jumped with a CV or a knob; its exp2, worked out when it moves
 	float boostNow[16], boostOf[16], boostGain[16];
+	// CUTOFF (in octaves) and RESONANCE glide like the boost: a knob moves in steps, one per frame of the UI
+	KnobGlide octGlide, qGlide;
 	bool wasNonLinear = false;
 	// a MODE change crossfades over 5 ms from the old mode, run on a copy of each filter
 	int modeFadeLen = 240;   // 5 ms at the rate of the change
@@ -187,8 +189,9 @@ struct LIMBO : BidooModule {
 
 	static float_4 loadT(const float *a, float_4) { return float_4::load(a); }
 	static float loadT(const float *a, float) { return a[0]; }
-	static float_4 voltsT(Input &in, int c, float_4) { return in.getPolyVoltageSimd<float_4>(c); }
-	static float voltsT(Input &in, int c, float) { return in.getPolyVoltage(c); }
+	// a NaN or infinity in comes in as 0 (it would stay in the ladder for good)
+	static float_4 voltsT(Input &in, int c, float_4) { return finiteOr0(in.getPolyVoltageSimd<float_4>(c)); }
+	static float voltsT(Input &in, int c, float) { return finiteOr0(in.getPolyVoltage(c)); }
 	static float laneT(float_4 v, int j) { return v[j]; }
 	static float laneT(float v, int) { return v; }
 
@@ -228,11 +231,11 @@ struct LIMBO : BidooModule {
 		f.rate = f.nonLinear ? 2.0f * args.sampleRate : args.sampleRate;
 		f.oldRate = oldNonLinear ? 2.0f * args.sampleRate : args.sampleRate;
 		f.fMax = 0.45f * args.sampleRate;
-		f.knobOct = 4.5f + 9.5f * params[CUTOFF_PARAM].getValue();
-		f.cmod = params[CMOD_PARAM].getValue();
-		f.qKnob = params[Q_PARAM].getValue();
-		f.boostKnob = params[MUG_PARAM].getValue();
 		f.boostGlide = std::min(1.f, 336.f / args.sampleRate);   // 0.007 a sample at 48 kHz
+		f.knobOct = octGlide.step(4.5f + 9.5f * params[CUTOFF_PARAM].getValue(), f.boostGlide);
+		f.cmod = params[CMOD_PARAM].getValue();
+		f.qKnob = qGlide.step(params[Q_PARAM].getValue(), f.boostGlide);
+		f.boostKnob = params[MUG_PARAM].getValue();
 
 		const bool monoNow = f.channels == 1;
 		if (monoNow != monoActive) {
@@ -321,11 +324,23 @@ struct LIMBO : BidooModule {
 				yR = oR + f.fadeNew * (yR - oR);
 			}
 		}
+		bool finite = true;
 		for (int j = 0; j < lanes; j++) {
 			const float l = softLimit(laneT(yL, j));
-			outputs[OUT_L].setVoltage(l, c0 + j);
 			// without a right input, the right side would be the same filter on the same input
-			outputs[OUT_R].setVoltage(f.rightIn ? softLimit(laneT(yR, j)) : l, c0 + j);
+			const float r = f.rightIn ? softLimit(laneT(yR, j)) : l;
+			finite = finite && std::isfinite(l) && std::isfinite(r);
+			outputs[OUT_L].setVoltage(l, c0 + j);
+			outputs[OUT_R].setVoltage(r, c0 + j);
+		}
+		if (!finite) {
+			// a safety net: a non-finite output (a NaN that got past the cleaned inputs) restarts this group from silence
+			grp.l = Side<T>();
+			grp.r = Side<T>();
+			for (int j = 0; j < lanes; j++) {
+				outputs[OUT_L].setVoltage(0.f, c0 + j);
+				outputs[OUT_R].setVoltage(0.f, c0 + j);
+			}
 		}
 	}
 
