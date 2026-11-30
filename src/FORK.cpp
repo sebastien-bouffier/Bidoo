@@ -1,5 +1,6 @@
 #include "plugin.hpp"
 #include "BidooComponents.hpp"
+#include "Svf.hpp"   // KnobGlide
 
 using namespace std;
 
@@ -206,6 +207,8 @@ struct FORK : BidooModule {
 			preset = clamp((int)json_integer_value(presetJ), 0, NUM_PRESETS - 1);
 	}
 
+	KnobGlide pitchGlide;
+
 	void process(const ProcessArgs &args) override;
 };
 
@@ -241,7 +244,8 @@ void FORK::process(const ProcessArgs &args) {
 		fCv[k] = inputs[F_INPUT + k].isConnected();
 		aCv[k] = inputs[A_INPUT + k].isConnected();
 	}
-	float pitchKnob = params[PITCH_PARAM].getValue();
+	// PITCH glides (a knob moves in steps, one per frame of the UI: the formants' carriers jumped at each)
+	float pitchKnob = pitchGlide.step(params[PITCH_PARAM].getValue(), knobGlideCoef(args.sampleRate));
 
 	for (int c = 0; c < channels; c++) {
 		ForkVoice &v = voices[c];

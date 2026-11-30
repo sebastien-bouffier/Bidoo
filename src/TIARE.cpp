@@ -1,6 +1,7 @@
 #include "plugin.hpp"
 #include "BidooComponents.hpp"
 #include "TiareOscillator.hpp"
+#include "Svf.hpp"   // KnobGlide
 
 using namespace std;
 
@@ -100,18 +101,24 @@ struct TIARE : BidooModule {
 		}
 	}
 
-	float_4 distortion(int input, int param, int c) {
+	// the X / Y sliders glide (a knob moves in steps, one per frame of the UI: the wave jumped at each)
+	KnobGlide distGlide[2];
+
+	float_4 distortion(int input, int c, float knob) {
 		if (inputs[input].isConnected()) {
 			float_4 v = simd::clamp(inputs[input].getPolyVoltageSimd<float_4>(c), 0.f, 10.f);
 			return DIST_MIN + v * ((DIST_MAX - DIST_MIN) / 10.f);
 		}
-		return params[param].getValue();
+		return knob;
 	}
 
 	void process(const ProcessArgs &args) override {
 		float freqParam = params[FREQ_PARAM].getValue() / 12.f;
 		freqParam += dsp::quadraticBipolar(params[FINE_PARAM].getValue()) * 3.f / 12.f;
 		float fmParam = dsp::quadraticBipolar(params[FM_PARAM].getValue());
+		const float glideK = knobGlideCoef(args.sampleRate);
+		const float distXKnob = distGlide[0].step(params[DIST_X_PARAM].getValue(), glideK);
+		const float distYKnob = distGlide[1].step(params[DIST_Y_PARAM].getValue(), glideK);
 
 		// as many voices as the widest input, so a poly sync, FM, PW or
 		// distortion cable with a mono pitch still plays every voice
@@ -136,8 +143,8 @@ struct TIARE : BidooModule {
 			}
 			oscillator->setPitch(pitch, freqFactor);
 			oscillator->setPulseWidth(params[PW_PARAM].getValue() + params[PWM_PARAM].getValue() * inputs[PW_INPUT].getPolyVoltageSimd<float_4>(c) / 10.f);
-			oscillator->distX = distortion(DIST_X_INPUT, DIST_X_PARAM, c);
-			oscillator->distY = distortion(DIST_Y_INPUT, DIST_Y_PARAM, c);
+			oscillator->distX = distortion(DIST_X_INPUT, c, distXKnob);
+			oscillator->distY = distortion(DIST_Y_INPUT, c, distYKnob);
 			if (c == 0) {
 				displayX = oscillator->distX[0];
 				displayY = oscillator->distY[0];

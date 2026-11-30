@@ -46,6 +46,8 @@ struct ACIDE : BidooModule {
 	int channels = 1;
 	int tick = 0;
 	float volume = 0.f, volumeStep = 0.f;
+	KnobGlide resGlide, volGlide;
+	float resKnob = 0.5f;
 
 	ACIDE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -92,7 +94,7 @@ struct ACIDE : BidooModule {
 
 	void control(int c) {
 		bidoo::dsp::AcidVoice &voice = voices[c];
-		const float res = clamp(params[RES_PARAM].getValue() + cv(RES_INPUT, c) * 0.1f, 0.f, 1.f);
+		const float res = clamp(resKnob + cv(RES_INPUT, c) * 0.1f, 0.f, 1.f);
 		const float env = clamp(params[ENVMOD_PARAM].getValue() + cv(ENVMOD_INPUT, c) * 0.1f, 0.f, 1.f);
 		const float decay = clamp(params[DECAY_PARAM].getValue() + cv(DECAY_INPUT, c) * 0.1f, 0.f, 1.f);
 		voice.setSquare(params[WAVE_PARAM].getValue() > 0.5f);
@@ -117,9 +119,12 @@ struct ACIDE : BidooModule {
 		channels = n;
 		if (--tick <= 0 || newVoices) {
 			tick = kControl;
+			// RESONANCE and VOLUME glide (a knob moves in steps, one per frame of the UI), worked out at the control rate
+			const float k = std::min(1.f, knobGlideCoef(args.sampleRate) * kControl);
+			resKnob = resGlide.step(params[RES_PARAM].getValue(), k);
 			for (int c = 0; c < n; c++)
 				control(c);
-			volumeStep = (params[VOLUME_PARAM].getValue() - volume) / kControl;
+			volumeStep = (volGlide.step(params[VOLUME_PARAM].getValue(), k) - volume) / kControl;
 		}
 		volume += volumeStep;
 		for (int c = 0; c < n; c++) {
