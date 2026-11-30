@@ -28,6 +28,7 @@ struct HCTIP : BidooModule {
 	PitchShifter *pShifter[16] = {};
 	// paused (nothing patched, or the channel unused): its buffers are cleared before it plays again
 	bool paused[16];
+	KnobGlide pitchGlide;   // the knob glides: it moves in steps, one per frame of the UI
 
 	HCTIP() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -90,16 +91,22 @@ struct HCTIP : BidooModule {
 		const int channels = std::max(1, std::max(inputs[INPUT].getChannels(), inputs[PITCH_INPUT].getChannels()));
 		for (int c = channels; c < 16; c++)
 			paused[c] = true;
+		const float pitchKnob = pitchGlide.step(params[PITCH_PARAM].getValue(), knobGlideCoef(args.sampleRate));
 		for (int c = 0; c < channels; c++) {
 			if (paused[c]) {
 				pShifter[c]->clear();
 				paused[c] = false;
 			}
-			float semis = params[PITCH_PARAM].getValue() + inputs[PITCH_INPUT].getPolyVoltage(c) * 12.f;
+			float semis = pitchKnob + finiteOr0(inputs[PITCH_INPUT].getPolyVoltage(c)) * 12.f;
 			semis = clamp(semis, -12.f, 24.f);
 			float ratio = dsp::exp2_taylor5(semis / 12.f);
 			// one 256-sample hop of FFT work at a time instead of eight at once
-			float y = pShifter[c]->step(ratio, inputs[INPUT].getPolyVoltage(c) * 0.2f);
+			// a NaN or infinity in comes in as 0 (it would stay in the shifter's buffers for good)
+			float y = pShifter[c]->step(ratio, finiteOr0(inputs[INPUT].getPolyVoltage(c)) * 0.2f);
+			if (!std::isfinite(y)) {
+				pShifter[c]->clear();
+				y = 0.f;
+			}
 			outputs[OUTPUT].setVoltage(bidooSoftLimit(y * 5.0f * levelFix(semis)), c);
 		}
 		outputs[OUTPUT].setChannels(channels);
