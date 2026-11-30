@@ -132,6 +132,14 @@ public:
         pos = 0;
     }
 
+    // Silence, as after prepare (audio thread: allocates nothing)
+    void clear()
+    {
+        for (auto& b : buf)
+            std::fill (b.begin(), b.end(), 0.0f);
+        pos = 0;
+    }
+
     void push (float l, float r)
     {
         buf[0][(size_t) pos] = l;
@@ -181,8 +189,35 @@ public:
         sinceTrigger = 0;
         lastControl = 0;
         freqLog = -1.0f;
+        paramRampLeft = 0;
         for (auto* g : { &dryGain, &wetGain, &panL, &panR })
             g->prepare (sampleRate);
+    }
+
+    // Back to silence, as prepare leaves the slot (a host reset; audio thread: allocates nothing). The
+    // effect's big buffers are cleared before their next use (Effect::recover).
+    void reset()
+    {
+        declickLeft = 0;
+        retrigger = false;
+        declick[0] = declick[1] = 0.0f;
+        lastWet[0] = lastWet[1] = prevWet[0] = prevWet[1] = 0.0f;
+        inFade = 1.0f;
+        effect.recover();
+        dryDelay.clear();
+        filter.reset();
+        fade = 0.0f;
+        playing = false;
+        lastFx = Fx::Off;
+        dryLatency = -1;
+        dryFadeLeft = 0;
+        drive = target = env = 0.0f;
+        sinceTrigger = 0;
+        lastControl = 0;
+        freqLog = -1.0f;
+        paramRampLeft = 0;
+        for (auto* g : { &dryGain, &wetGain, &panL, &panR })
+            g->prepare (sr);
     }
 
     // The word for this piece: playing or not, a block (or the knob) starting here, and the drive.
@@ -206,6 +241,7 @@ public:
             lastControl = c.counter;
             computeTargets (s, c, seed);
             effect.trigger (s.fx, p, c, continuing);
+            snapParams();
             retrigger = continuing; // a block on a block: the effect starts afresh while it sounds
             lastFx = s.fx;
         }
@@ -249,12 +285,19 @@ public:
                 effect.trigger (s.fx, p, c, true); // another effect while playing: starts afresh, crossfaded
                 lastFx = s.fx;
                 retrigger = true;
+                snapParams();
             }
+            else
+                glideParams();
             if (s.filter > 0)
             {
                 const float f = std::log (freqMap().convertFrom0to1 (live[kTargetFreq]));
-                freqLog = freqLog < 0.0f ? f : freqLog + (1.0f - std::exp (-elapsed / (float) (0.015 * sr))) * (f - freqLog);
-                filter.set (std::exp (freqLog), s.q, sr);
+                const bool first = freqLog < 0.0f;
+                freqLog = first ? f : freqLog + (1.0f - std::exp (-elapsed / (float) (0.015 * sr))) * (f - freqLog);
+                if (first)
+                    filter.set (std::exp (freqLog), s.q, sr);
+                else
+                    filter.glide (std::exp (freqLog), s.q, sr, kControl); // to the next control point, sample by sample
             }
             float dg, wg;
             lawGains (law, live[kTargetMix], dg, wg);
@@ -284,7 +327,29 @@ public:
             effL = fl;
             effR = fr;
         }
-        effect.process (lastFx, p, seed, slot, h, c, effL, effR, wl, wr, n, sideL, sideR);
+        int done = 0;
+        for (; done < n && paramRampLeft > 0; ++done)
+        {
+            // a parameter gliding to the control point's value: the effect runs a sample at a time
+            if (--paramRampLeft == 0)
+                std::copy (p, p + kNumEffectParams, pNow);
+            else
+                for (int k = 0; k < kNumEffectParams; ++k)
+                    pNow[k] += pStep[k];
+            Clock at = c;
+            at.counter += done;
+            at.offset += done;
+            effect.process (lastFx, pNow, seed, slot, h, at, effL + done, effR + done, wl + done, wr + done, 1,
+                            sideL != nullptr ? sideL + done : nullptr, sideR != nullptr ? sideR + done : nullptr);
+        }
+        if (done < n)
+        {
+            Clock at = c;
+            at.counter += done;
+            at.offset += done;
+            effect.process (lastFx, pNow, seed, slot, h, at, effL + done, effR + done, wl + done, wr + done, n - done,
+                            sideL != nullptr ? sideL + done : nullptr, sideR != nullptr ? sideR + done : nullptr);
+        }
         const int latency = effect.latency (lastFx, p);
         if (latency != dryLatency)
         {
@@ -302,6 +367,7 @@ public:
         if (s.filter > 0)
             for (int i = 0; i < n; ++i)
             {
+                filter.step();
                 wl[i] = filter.tick (0, wl[i], s.filter);
                 wr[i] = filter.tick (1, wr[i], s.filter);
             }
@@ -454,6 +520,37 @@ private:
     int64_t sinceTrigger = 0, lastControl = 0;
     float freqLog = -1.0f; // the filter frequency's log, gliding (below 0: not started)
     float live[kNumTargets] {}, p[kNumEffectParams] {};
+    // What the effect plays: p, or on its way there. A continuous parameter that moved at a control point
+    // glides to its new value over the next kControl samples, a step per sample (no zipper); a stepped one
+    // (a mode, a length, semitones) changes at once. paramRampLeft 0: pNow is p.
+    float pNow[kNumEffectParams] {}, pStep[kNumEffectParams] {};
+    int paramRampLeft = 0;
+
+    void snapParams()
+    {
+        std::copy (p, p + kNumEffectParams, pNow);
+        paramRampLeft = 0;
+    }
+
+    void glideParams()
+    {
+        bool moving = false;
+        for (int k = 0; k < kNumEffectParams; ++k)
+        {
+            if (numSteps (paramDef (lastFx, k)) > 0)
+            {
+                pNow[k] = p[k];
+                pStep[k] = 0.0f;
+                continue;
+            }
+            pStep[k] = (p[k] - pNow[k]) / (float) kControl;
+            moving = moving || p[k] != pNow[k];
+        }
+        if (moving)
+            paramRampLeft = kControl;
+        else
+            snapParams();
+    }
     float modNow[kNumMods] {}, modScaleNow[kNumMods] {}, lfoPhaseNow[2] {};
     Fx lastFx = Fx::Off;
     static constexpr int kDryFade = 64; // samples: the dry tap's crossfade when the latency changes
@@ -560,6 +657,41 @@ public:
         limiterRelease = 1.0f - std::exp (-1.0f / (float) (0.12 * sampleRate));
         for (auto* g : { &mDry, &mWet, &mPanL, &mPanR })
             g->prepare (sampleRate);
+        playStep.store (-1.0f);
+    }
+
+    // A host's reset (CLAP reset, a VST3 stop): every slot, the history, the internal clock and the
+    // pattern's place back to silence, as after prepare; the scene notes waiting are dropped. Audio
+    // thread: allocates nothing, but the history's clear is a big memset (with its two decimated copies about
+    // 14 MB at 48 kHz, 56 MB at 192 kHz: a few ms), and each slot's recover clears its effects' state.
+    void reset()
+    {
+        pendingScene = -1;
+        pendingStart = pendingStop = pendingDue = false;
+        activeNote = -1;
+        open = false;
+        history.clear();
+        for (auto& s : slots)
+            s.reset();
+        scEnv = randomValue = 0.0f;
+        flowWasDynamic = false;
+        lastGlobalControl = 0;
+        for (auto& g : globalMods)
+            g = 0.0f;
+        for (auto& g : globalScales)
+            g = 0.0f;
+        intClock.reset();
+        lastStep = -1;
+        chosen = -1;
+        for (auto& w : laneWasOn)
+            w = false;
+        for (auto& b : blocks)
+            b = {};
+        for (auto& rec : recording)
+            rec = {};
+        limiterGain = 1.0f;
+        for (auto* g : { &mDry, &mWet, &mPanL, &mPanR })
+            g->prepare (sr);
         playStep.store (-1.0f);
     }
 

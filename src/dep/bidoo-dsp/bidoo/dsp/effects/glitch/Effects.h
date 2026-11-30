@@ -76,6 +76,42 @@ public:
         k = 1.0f / jmax (0.1f, q);
         for (auto& s : svf)
             s.setCoefficients (g, k);
+        gNow = g;
+        rampLeft = 0;
+    }
+
+    // To (freq, q) over `len` samples, the coefficients gliding sample by sample (step() before each
+    // sample's ticks), so a frequency or Q set at the control rate does not step (zipper). Unchanged
+    // coefficients: nothing to glide, the filter costs what it did.
+    void glide (float freq, float q, double sr, int len)
+    {
+        const float f = jlimit (10.0f, (float) (sr * 0.49), freq);
+        const float g = std::tan (Pi<float>::pi * f / (float) sr), kk = 1.0f / jmax (0.1f, q);
+        if (g == gNow && kk == k && rampLeft == 0)
+            return;
+        gStep = (g - gNow) / (float) len;
+        kStep = (kk - k) / (float) len;
+        gEnd = g;
+        kEnd = kk;
+        rampLeft = len;
+    }
+
+    void step()
+    {
+        if (rampLeft <= 0)
+            return;
+        if (--rampLeft == 0)
+        {
+            gNow = gEnd;
+            k = kEnd;
+        }
+        else
+        {
+            gNow += gStep;
+            k += kStep;
+        }
+        for (auto& s : svf)
+            s.setCoefficients (gNow, k);
     }
 
     float tick (int ch, float v0, int mode)
@@ -92,7 +128,9 @@ public:
     }
 
 private:
-    float k = 1.0f;
+    float k = 1.0f, gNow = 0.0f;
+    float gStep = 0.0f, kStep = 0.0f, gEnd = 0.0f, kEnd = 1.0f;
+    int rampLeft = 0;
     bidoo::dsp::TptSvf<float> svf[2];
 };
 
@@ -151,6 +189,7 @@ public:
         sr = sampleRate;
         xfSamples = jmax (8, (int) (sampleRate * 0.003));
         delayMax = (int) (sampleRate * 2.5); // Delay (up to 2 s), the comb filter, the flanger
+        combGlide = 1.0 - std::exp (-1.0 / (0.005 * sampleRate));
         for (auto& b : delayLine)
             b.prepare (delayMax + 4);
         tonalMax = (int) (sampleRate / 25.0); // Tonalizer: down to 25 Hz
@@ -175,6 +214,7 @@ public:
 
     void reset()
     {
+        combDelay = -1.0; // the comb's next length is taken as it is
         phaserLive = false; // the phaser's coefficients again from its LFO, not from where they were
         tap.reset();
         gateEnv = 1.0f;
@@ -662,6 +702,7 @@ private:
         if (type < 4)
         {
             svf.set (cutoff, 0.5f + reso * reso * 14.0f, sr);
+            combDelay = -1.0; // back to the comb: its length taken as it is then
             for (int i = 0; i < n; ++i)
             {
                 l[i] = svf.tick (0, inL[i], type + 1);
@@ -672,9 +713,22 @@ private:
         useTail (kDelayTail);
         const double d = jlimit (2.0, (double) delayMax, sr / cutoff);
         const float fb = reso * 0.97f;
-        const FixedRead tap (d - 1.0); // d after the sample was written
+        if (combDelay < 0.0 || std::abs (d - combDelay) < 1.0e-4)
+            combDelay = d;
+        const bool gliding = combDelay != d;
+        // Still: one read position for the block. A new length (the cutoff moved): the length glides there
+        // (a 5 ms one-pole), read afresh every sample, so the comb does not click; a big jump bends the
+        // pitch briefly on the way, as a tape's head would.
+        FixedRead tap (combDelay - 1.0); // d after the sample was written
         for (int i = 0; i < n; ++i)
         {
+            if (gliding)
+            {
+                combDelay += combGlide * (d - combDelay);
+                if (std::abs (d - combDelay) < 1.0e-4)
+                    combDelay = d;
+                tap = FixedRead (combDelay - 1.0);
+            }
             float y[2];
             for (int ch = 0; ch < 2; ++ch)
             {
@@ -1309,6 +1363,7 @@ private:
     // Delay and the comb filter (and the flanger), the filter, the reverb
     bidoo::dsp::ModDelayLine delayLine[2];
     int delayMax = 0; // the longest delay, samples (2.5 s)
+    double combDelay = -1.0, combGlide = 0.004; // the comb's length now (samples; below 0: none yet), its glide per sample
     double delayTime = -1.0;
     Svf svf;
     bidoo::dsp::reverb::FdnEcoReverb reverb;
