@@ -136,6 +136,25 @@ int main(int argc, char **argv) {
 	const double threshold = std::getenv("ZIPPER_DB") ? std::atof(std::getenv("ZIPPER_DB")) : 10.0;
 	int flagged = 0;
 	for (plugin::Model *model : bidoo->models) {
+		if (std::getenv("DUMP")) {
+			// the module's ports and knobs (ids, names, ranges), to write a generator's entry
+			if (!only.empty() && !only.count(model->slug))
+				continue;
+			engine::Module *m = fresh(model);
+			std::printf("== %s\n", model->slug.c_str());
+			for (size_t i = 0; i < m->inputs.size(); i++)
+				std::printf("  in  %2d %s\n", (int)i, m->inputInfos[i] ? m->inputInfos[i]->getName().c_str() : "");
+			for (size_t i = 0; i < m->outputs.size(); i++)
+				std::printf("  out %2d %s\n", (int)i, m->outputInfos[i] ? m->outputInfos[i]->getName().c_str() : "");
+			for (size_t i = 0; i < m->params.size(); i++) {
+				engine::ParamQuantity *q = m->paramQuantities[i];
+				if (q)
+					std::printf("  par %2d %-36s %g..%g def %g%s\n", (int)i, q->getLabel().c_str(), q->getMinValue(),
+					            q->getMaxValue(), q->getDefaultValue(), q->snapEnabled ? " snap" : "");
+			}
+			drop(m);
+			continue;
+		}
 		auto fx = kEffects.find(model->slug);
 		if (fx == kEffects.end() || (!only.empty() && !only.count(model->slug)))
 			continue;
