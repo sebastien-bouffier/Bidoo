@@ -88,6 +88,10 @@ struct ZINC : BidooModule {
 	// envelope follower: one-pole coefficients for the attack and decay knobs
 	float tunedAttack = -1.f, tunedDecay = -1.f, envRate = 0.f;
 	float cAttack = 1.f, cDecay = 1.f;
+	// the gain knobs glide: they move in steps, one per frame of the UI
+	KnobGlide modGlide, carrGlide, outGlide;
+	float_4 bandNow[BANDS4] = {};   // the band gains' glide, four lanes at a time (KnobGlide's arithmetic)
+	bool bandStarted = false;
 
 	// the knob (1 to 10, 5 in the middle) as a Q: 5 meets the neighbours
 	static float knobToQ(float k) {
@@ -172,7 +176,8 @@ struct ZINC : BidooModule {
 			return;
 		}
 		// a polyphonic modulator is analysed as its sum (the mix you would hear); mono is unchanged
-		float inM = inputs[IN_MOD].getVoltageSum() / 5.0f;
+		// a NaN or infinity in comes in as 0 (it would stay in the filters for good)
+		float inM = finiteOr0(inputs[IN_MOD].getVoltageSum()) / 5.0f;
 		const int channels = std::max(1, inputs[IN_CARR].getChannels());
 		// carrier channels that come back start from silence
 		for (int c = carrierChannels; c < channels; c++)
@@ -181,9 +186,10 @@ struct ZINC : BidooModule {
 		carrierChannels = channels;
 		tune(args.sampleRate);
 		tuneEnvelope(args.sampleRate);
-		float gMod = params[GMOD_PARAM].getValue() * modNorm;
-		float gCarr = params[GCARR_PARAM].getValue() * carNorm;
-		float gOut = params[G_PARAM].getValue();
+		const float k = knobGlideCoef(args.sampleRate);
+		float gMod = modGlide.step(params[GMOD_PARAM].getValue(), k) * modNorm;
+		float gCarr = carrGlide.step(params[GCARR_PARAM].getValue(), k) * carNorm;
+		float gOut = outGlide.step(params[G_PARAM].getValue(), k);
 
 		float_4 bgs[BANDS4];
 		for (int i = 0; i < BANDS4; i++) {
@@ -193,11 +199,15 @@ struct ZINC : BidooModule {
 			float_4 c = simd::ifelse(peak > coeff, float_4(cAttack), float_4(cDecay));
 			coeff += c * (peak - coeff);
 			mem[i] = coeff;
-			bgs[i] = {params[BG_PARAM + i*4].getValue(), params[BG_PARAM + i*4+1].getValue(), params[BG_PARAM + i*4+2].getValue(), params[BG_PARAM + i*4+3].getValue()};
+			const float_4 target = {params[BG_PARAM + i*4].getValue(), params[BG_PARAM + i*4+1].getValue(), params[BG_PARAM + i*4+2].getValue(), params[BG_PARAM + i*4+3].getValue()};
+			const float_4 d = target - bandNow[i];
+			bandNow[i] = bandStarted ? simd::ifelse(simd::fabs(d) < 1e-5f, target, bandNow[i] + k * d) : target;
+			bgs[i] = bandNow[i];
 		}
+		bandStarted = true;
 
 		for (int ch = 0; ch < channels; ch++) {
-			float inC = inputs[IN_CARR].getVoltage(ch) / 5.0f;
+			float inC = finiteOr0(inputs[IN_CARR].getVoltage(ch)) / 5.0f;
 			float out = 0.0f;
 			ZBiquadState *st = cState[ch];
 			for (int i = 0; i < BANDS4; i++) {
