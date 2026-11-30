@@ -1,3 +1,17 @@
+### v2.7.13 (30/11/2026)
+Changes of sound
+- TiARE: its audio outputs are now 6 samples later, and at audio rate every wave is centred and stays within ±5 V before band limiting (VCV's voltage standard). The analog saw had up to 3.4 V of DC: it now runs about +2.2 / -6.4 V (-6.4 with its edge's overshoot), 2.8 dB quieter. Saw, triangle and sine had up to 3 V of DC with phase distortion: each is centred at any X / Y and scaled down as much as needed to stay within ±5 V, so waves skewed by X / Y sound quieter; the analog square, centred by its AC coupling, likewise at extreme pulse widths. LFO mode is unchanged (the waves run -5 to +5 V there as before)
+- aCiDe and TiARE no longer alias at high notes: aCiDe's oscillator is band limited and its ladder oversampled (inharmonic energy at C4 -66 dB -> -94 dB, C6 -31 dB -> -90 dB, C8 +22 dB -> -26 dB; a voice costs about twice the CPU at high notes, about the same under 300 Hz); TiARE's jumps and corners are band limited and its decimator sharper (no fold-back from C5)
+- rICOcHEt: the record limiter (Digital, Diffuse, Reverse) no longer aliases on a 5 V signal (-33 dB near 14 kHz -> -49 dB, clean at 4 V); it now bends from 8 V. Self-oscillation is about 4 dB louder
+- liMonADe: the wavetable no longer folds back (aliasing -46 dB at C4 -> -81 dB)
+- EMILE: harmonics mode no longer distorts and folds back at rest (-30 dB -> -90 dB)
+- PRiSME: the level no longer depends on the sample rate with BRIGHT or STRETCH up (it moved 3.1 dB between 44.1 and 96 kHz)
+- cOPIA: the glitch effects' continuous parameters (knobs, CV, modulators) glide sample by sample instead of stepping every 32 samples; nothing changes while they stand still
+Fixes
+- Knob moves no longer step the output (zipper noise): lIMbO (CUTOFF, RESONANCE), pErCO (CUTOFF, RESONANCE), ziNC (band and output gains), HCTIP (PITCH), FiLTRe (CUTOFF, MIX), bAFIs (crossovers), REI (WIDTH, MOTION, DEPTH), TiARE (phase distortion X / Y), aCiDe (VOLUME, RESONANCE), ForK (PITCH)
+- lIMbO, pErCO, ziNC, HCTIP: one NaN at the input no longer leaves the output NaN for good
+- TiARE: a pulse at extreme widths with X and Y at their ends no longer bursts, a hard sync just past another edge no longer clicks, and a wave plugged in again (or back from LFO mode) starts from silence instead of its old state
+- HCTIP and pARtiCuLeS: no click when the pitch shift moves through 0
 ### v2.7.12 (28/11/2026)
 Improvements
 - Factory presets for the sequencers, each holding a whole pattern (right-click > Preset): zOù MAï (house, breakbeat, trap hats and ratchets, euclidean polymeter, acid line, a 3-against-4 arpeggio, a generative melody), enCORE (micro timing, a triplet shuffle, speed ratios, fills and conditions, a jungle break), dTrOY and bordL (acid lines, arpeggios, ratchets, a brownian walk, probabilities), rEgIStRE (chord progression, bass and lead, polyrhythm, modulation, drums with rolls, verse and chorus), rATEAU (four on the floor, breakbeat, polyrhythm, triplets, shuffle, a clock divider), ChUTE and lATe (swing amounts). zOù MAï and enCORE start when RUN is pressed, the others as soon as a clock is patched
