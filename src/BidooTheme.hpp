@@ -13,6 +13,7 @@ const NVGcolor kScreenYellow = YELLOW_BIDOO;             // controls and values
 const NVGcolor kWavePink = PINK_BIDOO;                   // waveforms and spectra
 const NVGcolor kLitOrange = nvgRGB(0xF0, 0x62, 0x2F);    // lit panel buttons and states
 const NVGcolor kButtonWhite = nvgRGB(0xF6, 0xF4, 0xF8);  // a panel button that is off
+const NVGcolor kButtonBlack = nvgRGB(0x38, 0x38, 0x38);  // a button whose off is black (HUITre's, sAiSOn's pattern slots); not pure black, so that it shows on the Black panel
 const NVGcolor kKeyWhite = nvgRGB(0x9A, 0x9A, 0x9A);     // keys and pads on a screen
 const NVGcolor kKeyBlack = nvgRGB(0x62, 0x62, 0x62);
 const NVGcolor kKeyOff = nvgRGB(0x4A, 0x4A, 0x4A);       // keys out of range, tracks

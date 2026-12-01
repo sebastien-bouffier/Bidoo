@@ -138,7 +138,7 @@ struct Controller {
 		m = rig.add(slug);
 		nSlots = std::string(slug) == "SAISON" ? 16 : 8;
 		measure = findInput(m, "Measure");
-		patternOut = findOutput(m, nSlots == 16 ? "Pattern CV (0.625 V per pattern)" : "Pattern CV");
+		patternOut = findOutput(m, "Pattern CV (0.625 V per pattern)");   // HUITRE and SAISON: one module (PatternLauncher.hpp)
 		for (int n = 0; n < nSlots; n++)
 			m->params[findParam(m, "Pattern " + std::to_string(n + 1) + " CV")].setValue(cv(n));
 		m->inputs[measure].channels = 1;
@@ -505,6 +505,50 @@ static void testLights(const Run &base) {
 	CHECK(sentOk, "%s: the sent slot not green alone after the measure", base.controller);
 }
 
+// A HUITRE or SAISON state as 2.7.13 saved it (built here, not read from a file; HUITRE's PTN knobs were 1.25 V apart
+// then) loads with its gate mode and its pattern, and that slot's saved PTN, CV1 and CV2 reach the outputs: the shared
+// module (src/PatternLauncher.hpp) keeps the parameter ids and the saved keys.
+static void testOldPatch(const char *slug, int slots) {
+	Rig rig(48000.f);
+	engine::Module *m = rig.add(slug);
+	json_t *params = json_array();
+	for (int i = 0; i < 4 * slots + 1; i++) {
+		float v = 0.f;
+		if (i >= slots && i < 2 * slots)
+			v = (i - slots) * 10.f / 8.f;   // 2.7.13 HUITRE's PTN defaults
+		else if (i >= 2 * slots && i < 4 * slots)
+			v = 0.1f * (i % slots) + (i < 3 * slots ? 1.f : 2.f);
+		json_t *pj = json_object();
+		json_object_set_new(pj, "value", json_real(v));
+		json_object_set_new(pj, "id", json_integer(i));
+		json_array_append_new(params, pj);
+	}
+	json_t *root = json_object();
+	json_object_set_new(root, "id", json_integer(m->id));
+	json_object_set_new(root, "plugin", json_string("Bidoo"));
+	json_object_set_new(root, "model", json_string(slug));
+	json_object_set_new(root, "version", json_string("2.7.13"));
+	json_object_set_new(root, "params", params);
+	json_t *data = json_object();
+	json_object_set_new(data, "panelTheme", json_integer(5));
+	json_object_set_new(data, "mode", json_true());
+	json_object_set_new(data, "currentPattern", json_integer(5));
+	json_object_set_new(root, "data", data);
+	m->fromJson(root);
+	json_decref(root);
+	for (int f = 0; f < 32; f++)
+		rig.step();
+	const float ptn = m->outputs[findOutput(m, "Pattern CV (0.625 V per pattern)")].getVoltage();
+	const float cv1 = m->outputs[findOutput(m, "CV 1")].getVoltage();
+	const float cv2 = m->outputs[findOutput(m, "CV 2")].getVoltage();
+	CHECK(std::fabs(ptn - 6.25f) < 1e-5f, "%s old patch: PTN out %.4f, not slot 6's saved 6.25 V", slug, ptn);
+	CHECK(std::fabs(cv1 - 1.5f) < 1e-5f && std::fabs(cv2 - 2.5f) < 1e-5f, "%s old patch: CV outs %.4f %.4f, not slot 6's saved 1.5 / 2.5 V", slug, cv1, cv2);
+	for (int n = 0; n < slots; n++) {
+		const float g = m->outputs[findOutput(m, "Pattern " + std::to_string(n + 1) + " trigger (or gate)")].getVoltage();
+		CHECK(g == (n == 5 ? 10.f : 0.f), "%s old patch: gate %d at %.1f V (gate mode, slot 6 saved)", slug, n + 1, g);
+	}
+}
+
 int main(int argc, char **argv) {
 	if (argc < 3) {
 		std::printf("usage: pattern_sync_test <user folder> <presets folder> [quick]\n");
@@ -548,6 +592,8 @@ int main(int argc, char **argv) {
 			}
 		}
 	}
+	testOldPatch("HUITre", 8);
+	testOldPatch("SAISON", 16);
 	std::printf("%d checks, %d failures\n", checks, failures);
 	std::fflush(stdout);
 	std::_Exit(failures ? 1 : 0);

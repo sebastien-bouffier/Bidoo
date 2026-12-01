@@ -1,11 +1,12 @@
-# The picture behind sAiSOn (20 HP): one tree through the seasons, leaves on the left, bare branches, falling leaves and
-# snow on the right. This panel was drawn by hand: only the picture is generated, put into res/SAISON.svg in place of the
-# path863 it had. Its labels, and the logo the other panels borrow, stay as they are.
-import math, os, re
+# sAiSOn's panel (20 HP): the pattern controller's layout (pattern_launcher.py, HUITre's twice), behind it one tree
+# through the seasons, leaves on the left, bare branches, falling leaves and snow on the right. The positions are the
+# same in src/PatternLauncher.hpp. The logo every generated panel borrows (panel_kit.logo) is read from this panel and
+# written back unchanged.
+import math
 import panel_kit as k
+import pattern_launcher
 
 W = 79.375
-SOURCE = os.path.join(k.RES, 'SAISON.svg')
 
 def picture():
     p = k.Picture(16, W)
@@ -61,15 +62,9 @@ def picture():
     p.slices(1.5, 8.5, [0, 0, 1.2, -1.6, 2.8, -3.4, 4.6])
     return p.path_data(lambda x, y: (x + p.shift(y), y), 1.5)
 
-def build(source=SOURCE):
-    with open(source, encoding='utf-8', newline='') as f:
-        s = f.read()
-    # the second half of the picture in the panel it replaced; gone once this has run
-    s = re.sub(r'<path transform="translate\(39\.6875,0\)"\s+inkscape:connector-curvature="0"\s+id="path863-b".*?/>\s*', '', s, count=1, flags=re.S)
+def build():
     d = picture()
-    s, n = re.subn(r'(id="path863"\s+d=")[^"]*(")', lambda m: m.group(1) + d + m.group(2), s, count=1)
-    assert n == 1
-    return s
+    return pattern_launcher.build(16, '16on', f'<path id="picture" style="opacity:{k.PICTURE_OPACITY};fill:#000000" d="{d}"/>')
 
 if __name__ == '__main__':
     k.write('SAISON.svg', build())

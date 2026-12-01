@@ -398,6 +398,7 @@ struct BidooRoundButton : app::Switch {
 	std::function<bool()> litBy;   // a state the module shows here (a radio choice), instead of the param's value
 	NVGcolor litColor = theme::kLitOrange;   // another colour only where the button names a colour (fLAME's schemes)
 	std::function<NVGcolor()> litColorBy;   // a colour the module's state picks (HUITRE: red waiting, green taken)
+	NVGcolor unlitColor = theme::kButtonWhite;   // off: white, or black where off means "not selected" (HUITRE, SAISON)
 	BidooRoundButton() {
 		box.size = Vec(20, 20);
 	}
@@ -413,7 +414,7 @@ struct BidooRoundButton : app::Switch {
 		nvgFill(args.vg);
 		nvgBeginPath(args.vg);
 		nvgCircle(args.vg, c, c, c * inner);
-		nvgFillColor(args.vg, lit ? (litColorBy ? litColorBy() : litColor) : theme::kButtonWhite);
+		nvgFillColor(args.vg, lit ? (litColorBy ? litColorBy() : litColor) : unlitColor);
 		nvgFill(args.vg);
 	}
 };
