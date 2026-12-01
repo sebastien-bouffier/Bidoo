@@ -680,11 +680,11 @@ struct MetroEngine {
 		// A pattern CV sent on a clock reaches PATTERN a sample after that clock: with PATTERN patched the clock and
 		// reset are heard kPatternLead samples late, so the step taken on that clock is the new pattern's (PatternSync.hpp).
 		const bool late = m.inputs[M::PATTERN_INPUT].isConnected();
-		const float clockIn = lateClock.process(ext ? m.inputs[M::EXT_CLOCK_INPUT].getVoltage() : 0.f, late);
-		const float resetIn = lateReset.process(m.inputs[M::RESET_INPUT].getVoltage(), late);
+		const float clockIn = lateClock.process(ext ? m.inputs[M::EXT_CLOCK_INPUT].getVoltage() : 0.f, late && ext);
+		const float resetIn = lateReset.process(m.inputs[M::RESET_INPUT], late);
 		// the external gates pass through with the clock's timing: late with it
-		const float extGate1In = lateExtGate1.process(m.inputs[M::EXTGATE1_INPUT].getVoltage(), late);
-		const float extGate2In = lateExtGate2.process(m.inputs[M::EXTGATE2_INPUT].getVoltage(), late);
+		const float extGate1In = lateExtGate1.process(m.inputs[M::EXTGATE1_INPUT], late);
+		const float extGate2In = lateExtGate2.process(m.inputs[M::EXTGATE2_INPUT], late);
 		bool extEdge = clockTrigger.process(clockIn, 0.1f, 1.f);
 		if (ext) {
 			if (sinceClock >= 0)

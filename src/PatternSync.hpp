@@ -16,20 +16,32 @@ static constexpr int kPatternLead = 4;
 
 // One input heard kPatternLead samples late while `late` is set. Turning `late` on (a pattern cable plugged in) starts
 // from the input as it is now, so an edge already taken in the last samples is not heard a second time; turning it
-// off jumps to the input as it is, so no edge is lost.
+// off jumps to the input as it is, so no edge is lost. Not late it only passes the input on: without a pattern cable,
+// or on an unpatched jack (0 V needs no delay), it costs a test and a branch.
 struct PatternLateInput {
 	float past[kPatternLead] = {};
 	int pos = 0;
 	bool wasLate = false;
 
 	float process(const float v, const bool late) {
-		if (late && !wasLate)
+		if (!late) {
+			wasLate = false;
+			return v;
+		}
+		if (!wasLate) {
+			wasLate = true;
 			for (float &p : past)
 				p = v;
-		wasLate = late;
+		}
 		const float old = past[pos];
 		past[pos] = v;
 		pos = pos + 1 == kPatternLead ? 0 : pos + 1;
-		return late ? old : v;
+		return old;
+	}
+
+	// a jack: late only while it is patched
+	template <typename INPUT>
+	float process(INPUT &in, const bool late) {
+		return process(in.getVoltage(), late && in.isConnected());
 	}
 };

@@ -508,9 +508,9 @@ void RATEAU::process(const ProcessArgs &args) {
 	// reset and start/stop are heard kPatternLead samples late, so a change for the cycle start is in place when the
 	// clock ending the cycle is taken (PatternSync.hpp).
 	const bool late = inputs[BANK_INPUT].isConnected();
-	const float clockIn = lateClock.process(inputs[CLOCK_INPUT].getVoltage(), late);
-	const float resetIn = lateReset.process(inputs[RESET_INPUT].getVoltage(), late);
-	const float startStopIn = lateStartStop.process(inputs[STARTSTOP_INPUT].getVoltage(), late);
+	const float clockIn = lateClock.process(inputs[CLOCK_INPUT], late);
+	const float resetIn = lateReset.process(inputs[RESET_INPUT], late);
+	const float startStopIn = lateStartStop.process(inputs[STARTSTOP_INPUT], late);
 	int nBank = clamp((int)std::round(params[BANK_PARAM].getValue() + inputs[BANK_INPUT].getVoltage() * 1.6f), 0, RIOT_BANKS - 1);
 	if (nBank != bank && nBank != pendingBank) {
 		if (beatSync)

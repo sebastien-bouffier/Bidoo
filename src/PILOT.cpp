@@ -514,10 +514,10 @@ void PILOT::process(const ProcessArgs &args) {
 	// the move, reset and go triggers are heard kPatternLead samples late, so a move or go on that clock goes to the
 	// new scene (PatternSync.hpp).
 	const bool late = inputs[BANK_INPUT].isConnected() || inputs[TOPSCENE_INPUT].isConnected() || inputs[BOTTOMSCENE_INPUT].isConnected();
-	const float moveIn = lateMove.process(inputs[MOVENEXT_INPUT].getVoltage(), late);
-	const float resetIn = lateReset.process(inputs[RESET_INPUT].getVoltage(), late);
-	const float goTopIn = lateGoTop.process(inputs[GOTOP_INPUT].getVoltage(), late);
-	const float goBottomIn = lateGoBottom.process(inputs[GOBOTTOM_INPUT].getVoltage(), late);
+	const float moveIn = lateMove.process(inputs[MOVENEXT_INPUT], late);
+	const float resetIn = lateReset.process(inputs[RESET_INPUT], late);
+	const float goTopIn = lateGoTop.process(inputs[GOTOP_INPUT], late);
+	const float goBottomIn = lateGoBottom.process(inputs[GOBOTTOM_INPUT], late);
 
 	if (copyBankArmed) {
 		if (copyBankId >= 0) {

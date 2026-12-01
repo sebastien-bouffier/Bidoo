@@ -2827,14 +2827,14 @@ void ZouSeq<TRAITS>::process(const ProcessArgs &args) {
 	// A pattern change sent on a clock reaches PATTERN a sample after that clock: with PATTERN patched the timing
 	// inputs are heard kPatternLead samples late, so the change is in place when the clock is taken (PatternSync.hpp).
 	const bool late = inputs[PATTERN_INPUT].isConnected();
-	const float clockIn = lateClock.process(inputs[EXTCLOCK_INPUT].getVoltage(), late);
-	const float resetIn = lateReset.process(inputs[RESET_INPUT].getVoltage(), late);
-	const float runIn = lateRun.process(inputs[RUN_INPUT].getVoltage(), late);
-	const float g1In = lateG1.process(inputs[G1_INPUT].getVoltage(), late);
-	const float g2In = lateG2.process(inputs[G2_INPUT].getVoltage(), late);
+	const float clockIn = lateClock.process(inputs[EXTCLOCK_INPUT], late);
+	const float resetIn = lateReset.process(inputs[RESET_INPUT], late);
+	const float runIn = lateRun.process(inputs[RUN_INPUT], late);
+	const float g1In = lateG1.process(inputs[G1_INPUT], late);
+	const float g2In = lateG2.process(inputs[G2_INPUT], late);
 	float trackResetIn[NUM_TRACKS];
 	for (int i = 0; i < NUM_TRACKS; i++)
-		trackResetIn[i] = lateTrackReset[i].process(inputs[TRACKRESET_INPUTS+i].getVoltage(), late);
+		trackResetIn[i] = lateTrackReset[i].process(inputs[TRACKRESET_INPUTS+i], late);
 	clockTrigged = clockTrigger.process(clockIn, 0.1f, 1.f);
 	long ms = 0;
 	if constexpr (INTERPOLATE) {

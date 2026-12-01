@@ -152,9 +152,9 @@ struct REGISTRE : BidooModule {
 		// and run are heard kPatternLead samples late, so a cue sent on the clock ending a loop is taken at that loop's
 		// end, not the next one's (PatternSync.hpp).
 		const bool late = inputs[PART_INPUT].isConnected() || inputs[GO_INPUT].isConnected();
-		io.clock = clockTrigger.process(lateClock.process(inputs[CLOCK_INPUT].getVoltage(), late), 0.1f, 1.f);
-		io.reset = resetTrigger.process(lateReset.process(inputs[RESET_INPUT].getVoltage(), late), 0.1f, 1.f);
-		if (runTrigger.process(lateRun.process(inputs[RUN_INPUT].getVoltage(), late), 0.1f, 1.f))
+		io.clock = clockTrigger.process(lateClock.process(inputs[CLOCK_INPUT], late), 0.1f, 1.f);
+		io.reset = resetTrigger.process(lateReset.process(inputs[RESET_INPUT], late), 0.1f, 1.f);
+		if (runTrigger.process(lateRun.process(inputs[RUN_INPUT], late), 0.1f, 1.f))
 			params[RUN_PARAM].setValue(params[RUN_PARAM].getValue() > 0.5f ? 0.f : 1.f);
 		engine.running = params[RUN_PARAM].getValue() > 0.5f;
 		io.partGo = goTrigger.process(inputs[GO_INPUT].getVoltage(), 0.1f, 1.f);
