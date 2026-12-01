@@ -6,13 +6,16 @@ import panel_kit as k
 
 HALF = 150                             # one half's width in px (src/PatternLauncher.hpp kHalf)
 TRIM_HALF = 19.1929131 / 2             # BidooBlueTrimpot
-ROWS_DOWN = 4.0                        # src/PatternLauncher.hpp kRowsDown
+ROWS_DOWN = 7.0                        # src/PatternLauncher.hpp kRowsDown: 3 px more, so that the mode button lowered
+                                       # with its label keeps its room above the first row
 ROW_Y = tuple(52 + TRIM_HALF + ROWS_DOWN + 33.0 * i for i in range(8))
 TRIM_X = tuple(45 + TRIM_HALF + 27.0 * i for i in range(3))   # PTN, CV1, CV2: 27 apart (kTrimpotRight)
 STEP_X = k.jack_col(0, 4, HALF)        # the pattern buttons and the mode button over HUITre's STEP column
 GATE_X = 130 + 7.5                     # the tiny gate outs: corner 130
-# the mode button's label sits under the left screw (y 0 to 15): its capitals from 16.5, the button 18 below
-MODE_LABEL_Y = 16.5 + k.CAP_HEIGHT * k.BOX_LABEL_SIZE
+# the mode button's label sits under the left screw (y 0 to 15): its capitals from 20.5 (5.5 px under the screw: at
+# 16.5 it touched it, the user 2026-12-01), the button 18 below
+MODE_LABEL_TOP = 20.5                  # src/PatternLauncher.hpp kModeLabelTop
+MODE_LABEL_Y = MODE_LABEL_TOP + k.CAP_HEIGHT * k.BOX_LABEL_SIZE
 MODE_Y = MODE_LABEL_Y + k.SMALL_LABEL_ABOVE   # src/PatternLauncher.hpp kModeY
 STRIP_W = 20.0                         # the gate strip around the tiny jacks, 2.5 px each side
 STRIP_TOP = k.TITLE_Y + 4.0            # under the title's baseline (sAiSOn's left strip sits under its title)

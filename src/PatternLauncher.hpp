@@ -161,11 +161,12 @@ struct PatternLauncherWidget : BidooWidget {
 		const theme::Pos stepCol = theme::jackAt(0, 4, 0, kHalf);
 		// the mode button, lit while the pattern outs give gates: over the left half's buttons, its label under the
 		// screw. kModeY is the same in pattern_launcher.py (MODE_Y)
-		const float kModeY = 16.5f + theme::kCaptionCapHeight + theme::kSmallLabelAbove;
+		const float kModeLabelTop = 20.5f;   // its label's capitals, 5.5 px under the screw (pattern_launcher.py MODE_LABEL_TOP)
+		const float kModeY = kModeLabelTop + theme::kCaptionCapHeight + theme::kSmallLabelAbove;
 		button(theme::sameCol(stepCol, kModeY), M::MODE_PARAM, [=]() { return lit(M::MODE_LIGHT + 1); });
 
 		// the rows, 33 px apart; each from the PTN trimpot's corner, the gate outs in their strip
-		const float kRowsDown = 4.f;       // the same in pattern_launcher.py (ROWS_DOWN)
+		const float kRowsDown = 7.f;       // the same in pattern_launcher.py (ROWS_DOWN)
 		const float kRowBelow = 33.f;
 		const float kTrimpotRight = 27.f;  // from one trimpot to the next
 		const theme::Pos ptn = theme::specificCorner(45, 52, theme::kTrimpotSize).down(kRowsDown);
