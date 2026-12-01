@@ -12,11 +12,14 @@
 // and transients smeared over a frame. For shimmers and pads; for drums, voices or a delay's head use
 // GranularPitchShifter, PsolaStream or PitchHeads. Mono: one per channel. prepare() allocates; process() does
 // not (two FFTs every hop, 1024 samples at 48 kHz).
+// Out of memory in prepare(): nothing kept and isPrepared () false (no exception leaves it); process() and
+// reset() are then the owner's to skip (Prism: no shimmer, decided once per block), as before any prepare().
 
 #include "Fft.h"
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <new>
 #include <vector>
 
 namespace bidoo::dsp
@@ -26,11 +29,58 @@ class PhaseVocoderShifter
 public:
     void prepare (double sampleRate)
     {
+        try
+        {
+            allocate (sampleRate);
+        }
+        catch (const std::bad_alloc&)
+        {
+            release();
+        }
+    }
+
+    bool isPrepared() const noexcept { return fft != nullptr; }
+
+    void reset()
+    {
+        std::fill (input.begin(), input.end(), 0.0f);
+        std::fill (output.begin(), output.end(), 0.0f);
+        std::fill (lastPhase.begin(), lastPhase.end(), 0.0f);
+        std::fill (outPhase.begin(), outPhase.end(), 0.0);
+        writePos = 0;
+        count = 0;
+    }
+
+    void setRatio (float r) { ratio = std::clamp (r, 0.25f, 4.0f); }
+    void setSemitones (float semitones) { setRatio (std::pow (2.0f, semitones / 12.0f)); }
+
+    // samples between an input and its shifted output
+    int latency() const { return n; }
+
+    // only while isPrepared ()
+    float process (float x)
+    {
+        input[(size_t) writePos] = x;
+        writePos = (writePos + 1) & (n - 1);
+        const float y = output[(size_t) count];
+        if (++count == hop)
+        {
+            count = 0;
+            runFrame();
+        }
+        return y;
+    }
+
+private:
+    static constexpr double kPi = 3.14159265358979323846;
+
+    void allocate (double sampleRate)
+    {
+        release(); // a failure part way leaves nothing of the last rate either
         const int order = sampleRate > 64000.0 ? 14 : 13;
         n = 1 << order;
         hop = n / 8;
         bins = n / 2 + 1;
-        fft = std::make_unique<Fft> (order);
         window.resize ((size_t) n);
         double sumSq = 0.0;
         for (int i = 0; i < n; ++i)
@@ -50,40 +100,18 @@ public:
         outRe.assign ((size_t) bins, 0.0f);
         outIm.assign ((size_t) bins, 0.0f);
         peaks.assign ((size_t) bins, 0);
+        fft = std::make_unique<Fft> (order); // last: isPrepared () only once everything is there
         reset();
     }
 
-    void reset()
+    void release() noexcept
     {
-        std::fill (input.begin(), input.end(), 0.0f);
-        std::fill (output.begin(), output.end(), 0.0f);
-        std::fill (lastPhase.begin(), lastPhase.end(), 0.0f);
-        std::fill (outPhase.begin(), outPhase.end(), 0.0);
-        writePos = 0;
-        count = 0;
+        fft.reset();
+        for (auto* v : { &window, &input, &output, &frame, &mag, &phase, &lastPhase, &advance, &outRe, &outIm })
+            std::vector<float>().swap (*v);
+        std::vector<double>().swap (outPhase);
+        std::vector<int>().swap (peaks);
     }
-
-    void setRatio (float r) { ratio = std::clamp (r, 0.25f, 4.0f); }
-    void setSemitones (float semitones) { setRatio (std::pow (2.0f, semitones / 12.0f)); }
-
-    // samples between an input and its shifted output
-    int latency() const { return n; }
-
-    float process (float x)
-    {
-        input[(size_t) writePos] = x;
-        writePos = (writePos + 1) & (n - 1);
-        const float y = output[(size_t) count];
-        if (++count == hop)
-        {
-            count = 0;
-            runFrame();
-        }
-        return y;
-    }
-
-private:
-    static constexpr double kPi = 3.14159265358979323846;
 
     void runFrame()
     {

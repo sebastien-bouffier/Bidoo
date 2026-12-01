@@ -15,7 +15,8 @@
 // in pffft's internal order) through getSetup(), with buffers from pffft_aligned_malloc. It is
 // null for the small sizes.
 //
-// Construct on the message thread or in prepare(): it allocates.
+// Construct on the message thread or in prepare(): it allocates, and throws std::bad_alloc when memory runs out
+// (pffft's setup or buffers included: nothing is kept then).
 
 #include "pffft.h"
 #include <vector>

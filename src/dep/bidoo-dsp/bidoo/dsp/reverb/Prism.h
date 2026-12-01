@@ -38,6 +38,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -158,8 +160,12 @@ public:
         int rampSamples = 0;
     };
 
-    // dense: the FDN algorithms' 16-line voicing (see the top of this file), fixed until the next prepare()
+    // dense: the FDN algorithms' 16-line voicing (see the top of this file), fixed until the next prepare().
+    // Out of memory (std::bad_alloc in any buffer, the shimmer's FFTs included): no exception leaves it, the
+    // buffers are freed and isPrepared () is false; process () then gives silence (wet only) and reset () does
+    // nothing, until a prepare () succeeds (F-087).
     void prepare (float sampleRate, bool dense = false);
+    bool isPrepared() const noexcept { return prepared; }
     // clears every buffer (no allocation); the next change of algorithm then switches at once (no fade)
     void reset();
     // wet output only; non-finite input samples are heard as silence, a non-finite output resets the reverb
@@ -172,6 +178,8 @@ public:
 
 private:
     friend struct PrismTestAccess; // the tests reach the shimmer's shifter alone
+    void allocate (float sampleRate, bool dense); // prepare ()'s work; throws std::bad_alloc
+    void releaseBuffers() noexcept;
     static constexpr int kLines = 16; // storage; 8 run unless dense
     static constexpr int kEr = 24;    // storage; 8 reflections unless dense
     static constexpr int kSpringStages = 20;
@@ -324,6 +332,7 @@ private:
     // shifters inside the FDN's lines: their splices left junk between the octaves and their loss was made up,
     // so the octaves outlived the note)
     PhaseVocoderShifter shiftL, shiftR;
+    bool prepared = false; // isPrepared ()
     float shimL = 0, shimR = 0, shimEnv = 0, inEnv = 0, shimHpL = 0, shimHpR = 0, shimLpL = 0, shimLpR = 0;
     float shimLp2L = 0, shimLp2R = 0;
     // the early reflections' high cut (since 2026-11-26: walls take the highs off; it followed DAMP nowhere)
@@ -626,6 +635,53 @@ inline float PrismReverb::Shifter::process (float x, float ratio, float window)
 // --- setup
 inline void PrismReverb::prepare (float sampleRate, bool denseMode)
 {
+    prepared = false;
+    try
+    {
+        allocate (sampleRate, denseMode);
+    }
+    catch (const std::bad_alloc&)
+    {
+        releaseBuffers();
+        return;
+    }
+    prepared = true;
+    reset();
+}
+
+inline void PrismReverb::releaseBuffers() noexcept
+{
+    // every buffer freed (a failed prepare keeps nothing): the vectors emptied, the shifters released by a
+    // prepare that cannot succeed being skipped, so a fresh object's state is enough here
+    const auto drop = [] (auto& v) { std::decay_t<decltype (v)>().swap (v); };
+    drop (preL.buf);
+    drop (preR.buf);
+    for (auto* group : { &inDiffL, &inDiffR })
+        for (auto& a : *group)
+            drop (a.buf);
+    for (int i = 0; i < kLines; ++i)
+    {
+        drop (lines[(size_t) i].buf);
+        drop (lineAp[(size_t) i].buf);
+        drop (lineAp2[(size_t) i].buf);
+    }
+    for (auto* group : { &erApL, &erApR, &outDiffL, &outDiffR })
+        for (auto& a : *group)
+            drop (a.buf);
+    for (auto& t : tanks)
+    {
+        drop (t.line.buf);
+        drop (t.apX);
+        drop (t.apY);
+    }
+    drop (burstL.buf);
+    drop (burstR.buf);
+    shiftL = PhaseVocoderShifter();
+    shiftR = PhaseVocoderShifter();
+}
+
+inline void PrismReverb::allocate (float sampleRate, bool denseMode)
+{
     sr = sampleRate;
     dense = denseMode;
     nLines = dense ? 16 : 8;
@@ -673,6 +729,8 @@ inline void PrismReverb::prepare (float sampleRate, bool denseMode)
     }
     shiftL.prepare (sr);
     shiftR.prepare (sr);
+    if (! shiftL.isPrepared() || ! shiftR.isPrepared())
+        throw std::bad_alloc(); // their FFTs: the same failure as a buffer's
     stretchFit.prepare (sr);
     for (int i = 0; i < nLines; ++i)
     {
@@ -681,11 +739,12 @@ inline void PrismReverb::prepare (float sampleRate, bool denseMode)
         lfoInc[(size_t) i] = (0.11f + (dense ? 0.1f : 0.137f) * (float) i) / sr * 8.0f;
     }
     algo = -1;
-    reset();
 }
 
 inline void PrismReverb::reset()
 {
+    if (! prepared)
+        return; // no buffers (prepare () failed or never ran)
     clear();
     switchGain = 1;
     snapAlgo = true;    // empty: a new algorithm may start at once
@@ -1305,6 +1364,12 @@ inline void PrismReverb::burst (float inL, float inR, float& outL, float& outR)
 
 inline void PrismReverb::process (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& s)
 {
+    if (! prepared) // out of memory at prepare (): silence, decided once per block
+    {
+        std::fill (outL, outL + n, 0.0f);
+        std::fill (outR, outR + n, 0.0f);
+        return;
+    }
     // A NaN or an infinity would stay in the lines for good: the reverb hears silence in its place. A sum
     // per block, so finite audio goes through untouched (bit for bit) for about one add per sample.
     float inSum = 0.0f;

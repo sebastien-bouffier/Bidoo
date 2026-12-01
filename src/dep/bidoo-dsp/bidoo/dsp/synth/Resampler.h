@@ -107,11 +107,12 @@ public:
     static constexpr int kMaxLevels = 12; // reads up to 2^11 times the source rate
 
     // Copies `x` (n samples) as level 0 and builds the half-band levels while they stay longer
-    // than the interpolator. Main thread.
-    void build (const float* x, int n, const ResampleKernel& kernel)
+    // than the interpolator. Main thread. minPad: zeros each side for a longer kernel read from the
+    // levels (SampleResampler's pitch-up kernels, 64 taps).
+    void build (const float* x, int n, const ResampleKernel& kernel, int minPad = 0)
     {
         taps = kernel.taps();
-        pad = taps; // zeros each side: reads near the ends need no checks
+        pad = std::max (taps, minPad); // zeros each side: reads near the ends need no checks
         levelCount = 0;
         for (auto& l : levels)
             l = Level {};

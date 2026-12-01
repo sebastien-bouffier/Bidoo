@@ -177,6 +177,9 @@ public:
         retrigger = false;
         lastWet[0] = lastWet[1] = prevWet[0] = prevWet[1] = 0.0f;
         inFade = 1.0f;
+#ifndef BIDOO_DSP_GLITCH_LITE
+        effect.seedNoise (0x21u + 0x9E3779B1u * (uint32_t) (index + 1)); // (F-067) each slot's own random draws
+#endif
         effect.prepare (sampleRate);
         dryDelay.prepare (sampleRate);
         filter.reset();
@@ -256,7 +259,11 @@ public:
     float getTarget (int t) const { return live[t]; }
     float getMod (int m) const { return modNow[m]; }            // modulator m now, in its natural range (-1..1 or 0..1)
     float getModScale (int m) const { return modScaleNow[m]; }  // and its depth (x the drive with By drive)
-    float getLfoPhase (int m) const { return lfoPhaseNow[m]; }  // 0..1 through the cycle
+    float getLfoPhase (int m) const                              // 0..1 through the cycle (display only: worked out when read)
+    {
+        const double cycles = lfoBeats / jmax (1.0e-6, lfoRateBeats[m]);
+        return (float) (cycles - std::floor (cycles));
+    }
 
     // `control`: a control point (every kControl samples of the history, and every step).
     // (sideL, sideR): the sidechain (the plugin's input without one), for the effects that take a second signal.
@@ -469,11 +476,9 @@ private:
     void computeTargets (const SlotSettings& s, const Clock& c, int seed)
     {
         const double beats = (double) sinceTrigger * c.beatsPerSample;
+        lfoBeats = beats; // the LFOs' phases for the display: getLfoPhase
         for (int m = 0; m < 2; ++m)
-        {
-            const double cycles = beats / jmax (1.0e-6, s.lfo[m].rateBeats);
-            lfoPhaseNow[m] = (float) (cycles - std::floor (cycles));
-        }
+            lfoRateBeats[m] = s.lfo[m].rateBeats;
         // Each modulator in its natural range (LFOs and random -1..1, the envelopes and the step 0..1)
         // and its depth; each assignment converts it to its own UNI / BI (the shared modulation model,
         // bidoo-dsp ModPolarity) and scales it by its signed depth. At depth 100 % on both, a BI
@@ -551,7 +556,8 @@ private:
         else
             snapParams();
     }
-    float modNow[kNumMods] {}, modScaleNow[kNumMods] {}, lfoPhaseNow[2] {};
+    float modNow[kNumMods] {}, modScaleNow[kNumMods] {};
+    double lfoBeats = 0.0, lfoRateBeats[2] { 1.0, 1.0 };
     Fx lastFx = Fx::Off;
     static constexpr int kDryFade = 64; // samples: the dry tap's crossfade when the latency changes
     int dryLatency = -1, dryFrom = 0, dryFadeLeft = 0;
@@ -620,6 +626,8 @@ class Engine
 {
 public:
     static constexpr int kChunk = 2048;
+    bool display = true;     // setDisplay
+    float shownStep = -1.0f; // the play head at the end of the last chunk, for playStep
 
     // maxBlock: the host's block size (a mono input's second side is that long)
     void prepare (double sampleRate, int maxBlock = kChunk)
@@ -658,6 +666,7 @@ public:
         for (auto* g : { &mDry, &mWet, &mPanL, &mPanR })
             g->prepare (sampleRate);
         playStep.store (-1.0f);
+        shownStep = -1.0f;
     }
 
     // A host's reset (CLAP reset, a VST3 stop): every slot, the history, the internal clock and the
@@ -693,6 +702,7 @@ public:
         for (auto* g : { &mDry, &mWet, &mPanL, &mPanR })
             g->prepare (sr);
         playStep.store (-1.0f);
+        shownStep = -1.0f;
     }
 
     // In place on (l, r), any length. (scL, scR): the sidechain, or null (then the input).
@@ -720,7 +730,13 @@ public:
         }
         if (internal)
             intClock.advance (n);
+        if (display)
+            publishDisplay();
     }
+
+    // Whether an editor or panel reads the displays below (default true: cOPIA's panel is always there; Mangle
+    // sets it from the kit's editorOpen () every block). False: nothing is published. Audio thread, before process.
+    void setDisplay (bool on) noexcept { display = on; }
 
     const History& getHistory() const { return history; }
 
@@ -1057,22 +1073,34 @@ private:
                 limiterGain = 1.0f;
         }
 
-        const Clock end { 0, origin, offset, beatsPerSample, samplesPerBeat, beats, playStart };
-        playStep.store (running ? (float) (end.posAt (n) * div) : -1.0f);
+        if (display)
+        {
+            const Clock end { 0, origin, offset, beatsPerSample, samplesPerBeat, beats, playStart };
+            shownStep = running ? (float) (end.posAt (n) * div) : -1.0f;
+        }
+    }
+
+    // The displays, once per process () while one is read (relaxed: each value stands alone)
+    void publishDisplay() noexcept
+    {
+        constexpr auto rlx = std::memory_order_relaxed;
+        playStep.store (shownStep, rlx);
         for (int s = 0; s < kNumSlots; ++s)
         {
-            sounding[s].store (slots[s].isSounding());
-            liveDrive[s].store (slots[s].getDrive());
+            sounding[s].store (slots[s].isSounding(), rlx);
+            liveDrive[s].store (slots[s].getDrive(), rlx);
             for (int t = 0; t < kNumTargets; ++t)
-                liveTarget[s][t].store (slots[s].getTarget (t));
+                liveTarget[s][t].store (slots[s].getTarget (t), rlx);
             for (int m = 0; m < kNumMods; ++m)
             {
-                liveMod[s][m].store (slots[s].getMod (m));
-                liveModScale[s][m].store (slots[s].getModScale (m));
+                liveMod[s][m].store (slots[s].getMod (m), rlx);
+                liveModScale[s][m].store (slots[s].getModScale (m), rlx);
             }
             for (int m = 0; m < 2; ++m)
-                liveLfoPhase[s][m].store (slots[s].getLfoPhase (m));
+                liveLfoPhase[s][m].store (slots[s].getLfoPhase (m), rlx);
         }
+        for (int k = 0; k < 3; ++k)
+            liveGlobal[k].store (globalMods[k], rlx);
     }
 
     // The global sources at a control point: the sidechain envelope, the seeded random (a new value
@@ -1106,8 +1134,6 @@ private:
         globalScales[0] = g.scDepth;
         globalScales[1] = g.randomDepth;
         globalScales[2] = g.stepDepth;
-        for (int k = 0; k < 3; ++k)
-            liveGlobal[k].store (k == 0 ? sc : k == 1 ? randomValue : stepIndex);
     }
 
     void followSidechain (const GlobalSettings& g, const float* sl, const float* sr2, int n)

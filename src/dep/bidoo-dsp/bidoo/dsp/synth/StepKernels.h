@@ -125,9 +125,16 @@ public:
         while (j + 1 < kBands && step > bandTop[j])
             ++j;
         if (decimated && 0.5 / bandTop[j] > levelStop)
-            return { tables[(size_t) kBands].data(), kWideTaps };
-        return { tables[(size_t) j].data(), kWideTaps };
+            return { tables[(size_t) kBands].data(), wide };
+        return { tables[(size_t) j].data(), wide };
     }
+
+    // Another set of the same design, `taps` long (a multiple of 8) with `attenuationDb` of stop band (a
+    // shorter or looser set costs less and starts its stop band the same: its flat band ends lower). Built
+    // off the audio thread; SampleResampler's pitch-up reads take one (F-079).
+    StepKernels (int taps, double attenuationDb, int phaseCount = kPhases) { build (taps, attenuationDb, phaseCount); }
+    int taps() const noexcept { return wide; }
+    int phases() const noexcept { return nPhases; }
 
     // Where a decimated copy's half-band transition starts (0.41 of its rate): the stopband of the
     // reads from it starts there at the latest.
@@ -140,12 +147,15 @@ public:
     static double halfBandWidth (const ResampleKernel& g) { return std::max (0.01, 0.5 * (1.0 - 2.0 * g.passband())); }
 
 private:
-    StepKernels()
+    StepKernels() { build (kWideTaps, ResampleKernel::shared (ResampleQuality::Good).stopbandDb(), kPhases); }
+
+    void build (int taps, double att, int phaseCount)
     {
+        nPhases = phaseCount;
         const auto& g = ResampleKernel::shared (ResampleQuality::Good);
         good = g.phase (0);
-        const double att = g.stopbandDb();
-        const double transition = (att - 7.95) / (14.36 * kWideTaps); // Kaiser's estimate, as ResampleKernel's
+        wide = taps;
+        const double transition = (att - 7.95) / (14.36 * taps); // Kaiser's estimate, as ResampleKernel's
         const double beta = fir::kaiserBeta (att);
         const double i0Beta = fir::besselI0 (beta);
         for (int j = 0; j <= kBands; ++j)
@@ -156,28 +166,30 @@ private:
             // the -6 dB point: stopband from 0.5 / step (the last: from levelStop)
             const double cutoff = (j < kBands ? 0.5 / step : levelStop()) - 0.5 * transition;
             auto& table = tables[(size_t) j];
-            table.assign ((size_t) (kPhases + 1) * kWideTaps, 0.0f);
-            for (int p = 0; p <= kPhases; ++p)
+            table.assign ((size_t) (nPhases + 1) * (size_t) taps, 0.0f);
+            std::vector<double> h ((size_t) taps);
+            for (int p = 0; p <= nPhases; ++p)
             {
-                const double frac = (double) p / kPhases;
-                double h[kWideTaps], sum = 0.0;
-                for (int k = 0; k < kWideTaps; ++k)
+                const double frac = (double) p / nPhases;
+                double sum = 0.0;
+                for (int k = 0; k < taps; ++k)
                 {
-                    const double t = (double) (k - (kWideTaps / 2 - 1)) - frac;
+                    const double t = (double) (k - (taps / 2 - 1)) - frac;
                     const double u = 2.0 * cutoff * t;
                     const double s = std::abs (u) < 1.0e-12 ? 1.0 : std::sin (kPi * u) / (kPi * u);
-                    const double r = t / (0.5 * kWideTaps);
+                    const double r = t / (0.5 * taps);
                     const double w = std::abs (r) >= 1.0 ? 0.0 : fir::besselI0 (beta * std::sqrt (1.0 - r * r)) / i0Beta;
-                    h[k] = s * w;
-                    sum += h[k];
+                    h[(size_t) k] = s * w;
+                    sum += h[(size_t) k];
                 }
-                for (int k = 0; k < kWideTaps; ++k)
-                    table[(size_t) p * kWideTaps + (size_t) k] = (float) (h[k] / sum); // unity at DC for every phase
+                for (int k = 0; k < taps; ++k)
+                    table[(size_t) p * (size_t) taps + (size_t) k] = (float) (h[(size_t) k] / sum); // unity at DC for every phase
             }
         }
     }
 
     const float* good = nullptr;
+    int wide = kWideTaps, nPhases = kPhases;
     double bandTop[kBands] {};
     std::array<std::vector<float>, kBands + 1> tables;
 };

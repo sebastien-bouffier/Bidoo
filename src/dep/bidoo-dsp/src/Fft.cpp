@@ -2,6 +2,7 @@
 #include "bidoo/dsp/core/Math.h"
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace bidoo::dsp
 {
@@ -16,6 +17,17 @@ Fft::Fft (int order) : size (1 << order)
         setup = pffft_new_setup (size, PFFFT_REAL);
         buf = static_cast<float*> (pffft_aligned_malloc (sizeof (float) * (size_t) size));
         work = static_cast<float*> (pffft_aligned_malloc (sizeof (float) * (size_t) size));
+        // out of memory: nothing kept, and the caller's prepare () sees std::bad_alloc as from its own vectors
+        // (never the small-size DFT in its place, nor a null buffer used later: F-087)
+        if (setup == nullptr || buf == nullptr || work == nullptr)
+        {
+            if (setup != nullptr)
+                pffft_destroy_setup (setup);
+            pffft_aligned_free (buf);
+            pffft_aligned_free (work);
+            throw std::bad_alloc();
+        }
+        return;
     }
     if (setup == nullptr)
     {

@@ -204,6 +204,7 @@ public:
         crossMod.prepare (sampleRate, 512);
         resonator.prepare (sampleRate, 512);
         modal.prepare (sampleRate, 512);
+        noise = noiseSeed;
 #endif
         activeFx = Fx::Off;
         vocReady = false; // the vocoder's bands again at this rate
@@ -239,6 +240,7 @@ public:
         crossMod.reset();
         resonator.reset();
         modal.reset();
+        noise = noiseSeed;
 #endif
     }
 
@@ -246,6 +248,9 @@ public:
     // read head crossfades from where it was.
     void trigger (Fx fx, const float* p, const Clock& c, bool continuing)
     {
+#ifndef BIDOO_DSP_GLITCH_LITE
+        const NoiseScope noiseScope (noise);
+#endif
         const Tap before = tap;
         reset();
         if (continuing)
@@ -307,9 +312,12 @@ public:
         activeFx = fx;
     }
 
-    // The vendored code draws from one shared random sequence (stmlib's): a test seeds it for repeatable renders.
+    // The vendored code draws from stmlib's random sequence, one per thread: this effect lends it its own state (F-067).
+    // seedNoise: that state's start (Slot::prepare gives each slot its own), taken again at prepare and recover.
+    // seedRandom seeds the thread's shared state, which no effect reads any more (kept for older tests).
 #ifndef BIDOO_DSP_GLITCH_LITE
     static void seedRandom (uint32_t seed) { stmlib::Random::Seed (seed); }
+    void seedNoise (uint32_t seed) { noise = noiseSeed = seed; }
 #endif
 
     // The delay, in samples, between the slot's input and this effect's wet output (0 for the others).
@@ -338,6 +346,7 @@ public:
 #else
         if (fx != Fx::Texture)
             return;
+        const NoiseScope noiseScope (noise);
         const int mode = stepValue (paramDef (fx, 0), base[0]);
         if (mode != texture.mode())
             texture.setMode (mode);
@@ -350,6 +359,9 @@ public:
                   const float* inL, const float* inR, float* outL, float* outR, int n,
                   const float* scL = nullptr, const float* scR = nullptr)
     {
+#ifndef BIDOO_DSP_GLITCH_LITE
+        const NoiseScope noiseScope (noise);
+#endif
         switch (fx)
         {
             case Fx::Repeat:   repeat (p, h, c, outL, outR, n); break;
@@ -1393,6 +1405,16 @@ private:
     double sawPhase[4] {};
 #ifndef BIDOO_DSP_GLITCH_LITE
     // Texture, Cross Mod, Resonator, Modal
+    // (F-067) The vendored code draws from stmlib::Random, one state per thread shared by every user: each effect keeps its own
+    // state (noise, seeded noiseSeed at prepare and at a host reset or recovery) and lends it to the generator around its
+    // calls (NoiseScope), so a render repeats bit for bit whatever ran before it on the thread.
+    struct NoiseScope
+    {
+        explicit NoiseScope (uint32_t& s) : state (s) { stmlib::Random::Seed (s); }
+        ~NoiseScope() { state = stmlib::Random::state(); }
+        uint32_t& state;
+    };
+    uint32_t noise = 0x21u, noiseSeed = 0x21u;
     bidoo::dsp::Texture texture;
     bidoo::dsp::CrossModulator crossMod;
     bidoo::dsp::ResonatorFx resonator;
