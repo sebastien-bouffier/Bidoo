@@ -5,6 +5,7 @@
 #include "plugin.hpp"
 #include "Svf.hpp"   // bidooSoftLimit
 #include "CopiaEngine.hpp"
+#include "PatternSync.hpp"
 #include "SounaireFlac.hpp"
 #include "dep/dr_flac/dr_flac.h"
 #include <atomic>
@@ -80,6 +81,7 @@ struct COPIA : BidooModule {
 	float inL[copia::kBlock] = {}, inR[copia::kBlock] = {};
 	float outL[copia::kBlock] = {}, outR[copia::kBlock] = {}, wetL[copia::kBlock] = {}, wetR[copia::kBlock] = {};
 	double ppqs[copia::kBlock] = {};
+	PatternLatePosition latePpq;   // the grid late while SCENE is patched (F-107)
 	int pos = 0;
 	bool blockRunning = false;
 	double blockBpm = 120.0;
@@ -198,7 +200,7 @@ struct COPIA : BidooModule {
 
 		inL[pos] = inputs[INL_INPUT].getVoltageSum() * 0.2f;
 		inR[pos] = (inputs[INR_INPUT].isConnected() ? inputs[INR_INPUT].getVoltageSum() : inputs[INL_INPUT].getVoltageSum()) * 0.2f;
-		ppqs[pos] = ppq;
+		ppqs[pos] = latePpq.process(ppq, inputs[SCENE_INPUT].isConnected());
 		if (pos == 0) {
 			blockRunning = running;
 			blockBpm = bpm;

@@ -45,3 +45,29 @@ struct PatternLateInput {
 		return process(in.getVoltage(), late && in.isConnected());
 	}
 };
+
+// cOPIA's play position, kPatternLead samples late while its SCENE input is patched (F-107). The engine works in blocks
+// and takes the scene CV at a block's end: a bar line on a block's last samples, the CV reaching it a sample after the
+// clock, was missed and the scene came a whole bar (or beat) late. The grid late by up to kPatternLead samples puts the
+// line inside the block that also sees the CV. Not patched it only passes the position on.
+struct PatternLatePosition {
+	double past[kPatternLead] = {};
+	int pos = 0;
+	bool wasLate = false;
+
+	double process(const double v, const bool late) {
+		if (!late) {
+			wasLate = false;
+			return v;
+		}
+		if (!wasLate) {
+			wasLate = true;
+			for (double &p : past)
+				p = v;
+		}
+		const double old = past[pos];
+		past[pos] = v;
+		pos = pos + 1 == kPatternLead ? 0 : pos + 1;
+		return old;
+	}
+};
