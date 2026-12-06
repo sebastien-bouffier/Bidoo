@@ -364,6 +364,11 @@ private:
     static constexpr int kRamped = 12 + 2 * kLines;
     static constexpr int kRampShimGain = 7; // shimGain's place in forRamped's order
     std::array<float, kRamped> rampFrom {}, rampTo {}, rampStep {};
+    // (F-024) only the values that move are stepped: where they live (offsets), and their indices (a value whose step is 0 stays where
+    // it is, exactly; most of the 12 + 2 x 16 do not move when a knob does, and the lines' own are unused by some algorithms)
+    std::array<std::ptrdiff_t, kRamped> rampOff {}; // (byte offsets from this: a copy or a move keeps them right)
+    std::array<int, kRamped> rampActive {};
+    int rampActiveN = 0;
     std::array<double, kLines> eqGainFrom {}, eqGainTo {}, eqGainStep {};
     std::array<std::array<std::array<double, 5>, AttenuationFit::kStages>, kLines> eqFrom {}, eqTo {}, eqStep {};
     int rampLeft = 0;
@@ -382,6 +387,7 @@ private:
     void saveRampStart();
     void startRamp (int samples);
     void stepRamp();
+    void finishEqRamp();
     // a change of algorithm: the output fades out (the old algorithm playing on), the buffers are cleared
     // while silent, the new algorithm fades in; snapAlgo: just reset, nothing to fade
     float switchGain = 1;
@@ -1096,7 +1102,12 @@ inline void PrismReverb::startRamp (int samples)
                    rampTo[i] = v;
                    rampStep[i] = (v - rampFrom[i]) * k;
                    v = rampFrom[i];
+                   rampOff[i] = reinterpret_cast<char*> (&v) - reinterpret_cast<char*> (this);
                });
+    rampActiveN = 0;
+    for (int i = 0; i < kRamped; ++i)
+        if (! (rampStep[(size_t) i] == 0.0f)) // (a NaN step stays in)
+            rampActive[(size_t) rampActiveN++] = i;
     // the stretch filters ramp only while they stay on (switched on, they start at their design, from rest)
     rampEq = stretchWasOn && stretchOn;
     if (rampEq)
@@ -1126,15 +1137,38 @@ inline void PrismReverb::startRamp (int samples)
     rampLeft = samples;
 }
 
+// The stretch filters on the target of the ramp under way (what stepRamp's last step leaves).
+inline void PrismReverb::finishEqRamp()
+{
+    for (int i = 0; i < nLines; ++i)
+    {
+        lineEqGain[(size_t) i] = eqGainTo[(size_t) i];
+        for (int st = 0; st < AttenuationFit::kStages; ++st)
+        {
+            auto& q = lineEq[(size_t) i][(size_t) st];
+            const auto& to = eqTo[(size_t) i][(size_t) st];
+            q.b0 = to[0];
+            q.b1 = to[1];
+            q.b2 = to[2];
+            q.a1 = to[3];
+            q.a2 = to[4];
+        }
+    }
+}
+
 inline void PrismReverb::stepRamp()
 {
     const bool last = --rampLeft == 0;
-    int idx = 0;
-    forRamped ([&] (float& v)
-               {
-                   const size_t i = (size_t) idx++;
-                   v = last ? rampTo[i] : v + rampStep[i];
-               });
+    if (last) // every value on its target, the skipped ones too (a step of 0 can hide a target that differs by a sign of zero)
+        for (int i = 0; i < kRamped; ++i)
+            *reinterpret_cast<float*> (reinterpret_cast<char*> (this) + rampOff[(size_t) i]) = rampTo[(size_t) i];
+    else
+        for (int j = 0; j < rampActiveN; ++j)
+        {
+            const size_t i = (size_t) rampActive[(size_t) j];
+            float& v = *reinterpret_cast<float*> (reinterpret_cast<char*> (this) + rampOff[i]);
+            v += rampStep[i];
+        }
     if (rampEq)
         for (int i = 0; i < nLines; ++i)
         {
@@ -1234,7 +1268,13 @@ inline void PrismReverb::designStretch (const Settings& s, float t60, float hfRa
     for (int k = 0; k < kStretchPoints; ++k)
         key.curve[(size_t) k] = prism_detail::clampf (s.stretchLog2[(size_t) k], -2.0f, 2.0f);
     if (stretchOn && key == stretchKey)
+    {
+        // the same curve, but a ramp may be under way (the owner moved another setting): the filters are mid-way, and
+        // the ramp that starts now takes what is in them for its target. Put them back on their target first (F-025).
+        if (rampLeft > 0 && rampEq)
+            finishEqRamp();
         return;
+    }
     stretchKey = key;
     // the mean loop, its gain and damping as configure () gives a line (Jot: DC g, Nyquist g_hf)
     double ref = 0.0;
