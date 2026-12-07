@@ -1,3 +1,6 @@
+### v2.7.16 (07/12/2026)
+Improvements
+- The modules using pffft (spectral and stretch processing) no longer crash when memory runs out while they set up an FFT: the setup fails cleanly instead (F-122). No change of sound
 ### v2.7.15 (06/12/2026)
 Improvements
 - REI: bidoo-dsp synced to 59c4f35. Prism's ramps step only the values that move (less CPU while a knob moves), and a change made during a Stretch EQ ramp lands the filters on the curve instead of a step off it. No change of sound outside those moves
