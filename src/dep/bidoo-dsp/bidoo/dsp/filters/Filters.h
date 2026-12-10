@@ -141,37 +141,49 @@ inline double butterworthQ (int order, int section)
 }
 } // namespace design
 
+// The transposed direct form II state alone (s1, s2), the coefficients given per call: the channels
+// of one filter share one set of coefficients and each keeps only its two values (Potion's FX rack).
+// T is the arithmetic: double as Biquad, or float (FadaBox's FX, float coefficients). C is any type
+// with b0, b1, b2, a1, a2 (a0 normalised to 1), BiquadCoeffs or a float set.
+template <typename T>
+struct BiquadState
+{
+    T s1 {}, s2 {};
+
+    template <typename C>
+    BIDOO_DSP_INLINE T process (T x, const C& c) noexcept
+    {
+        const T y = (T) c.b0 * x + s1;
+        s1 = (T) c.b1 * x - (T) c.a1 * y + s2;
+        s2 = (T) c.b2 * x - (T) c.a2 * y;
+        return y;
+    }
+
+    void reset() noexcept { s1 = s2 = (T) 0; }
+    // Rung down to below `eps` (both state values).
+    bool quiet (T eps) const noexcept { return std::abs (s1) < eps && std::abs (s2) < eps; }
+};
+
+// A biquad with its own coefficients: BiquadState<double> and a BiquadCoeffs.
 class Biquad
 {
 public:
     void setCoeffs (const BiquadCoeffs& c) { k = c; }
     const BiquadCoeffs& coeffs() const { return k; }
-    void reset() { s1 = s2 = 0.0; }
+    void reset() { st.reset(); }
     // Rung down to below `eps` (both state values).
-    bool quiet (double eps) const { return std::abs (s1) < eps && std::abs (s2) < eps; }
+    bool quiet (double eps) const { return st.quiet (eps); }
 
-    inline double process (double x)
-    {
-        const double y = k.b0 * x + s1;
-        s1 = k.b1 * x - k.a1 * y + s2;
-        s2 = k.b2 * x - k.a2 * y;
-        return y;
-    }
+    inline double process (double x) { return st.process (x, k); }
 
     inline float process (float x) { return (float) process ((double) x); }
 
     // One sample with coefficients given per call (a BiquadCoeffGlide's), the stored ones unused.
-    inline double process (double x, const BiquadCoeffs& c)
-    {
-        const double y = c.b0 * x + s1;
-        s1 = c.b1 * x - c.a1 * y + s2;
-        s2 = c.b2 * x - c.a2 * y;
-        return y;
-    }
+    inline double process (double x, const BiquadCoeffs& c) { return st.process (x, c); }
 
 private:
     BiquadCoeffs k;
-    double s1 = 0.0, s2 = 0.0;
+    BiquadState<double> st;
 };
 
 // Biquad coefficients that glide linearly, sample by sample, across a control block (from
@@ -307,6 +319,7 @@ class OnePole
 public:
     void setLowPass (float f, float sr) { b = std::exp (-2.0f * (float) kPi * std::clamp (f, 1.0f, sr * 0.49f) / sr); }
     void reset (float v = 0.0f) { z = v; }
+    float state() const { return z; }
     inline float lowPass (float x) { return z = x + b * (z - x); }
     inline float highPass (float x) { return x - lowPass (x); }
 
