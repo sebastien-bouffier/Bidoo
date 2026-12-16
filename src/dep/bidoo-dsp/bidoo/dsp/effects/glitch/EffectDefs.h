@@ -1,6 +1,6 @@
 #pragma once
 
-// What Mangle's effects are and what their parameters mean, without JUCE: the effect list, the
+// What Mangle's effects are and what their parameters mean, without a framework: the effect list, the
 // musical lengths, each effect parameter's definition and how a normalised value reads in the
 // effect's own terms. The engine and the effects use it; Params.h adds the host's side (the
 // names, the value texts, the parameter class).

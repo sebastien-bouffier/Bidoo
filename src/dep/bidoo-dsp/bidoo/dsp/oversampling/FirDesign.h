@@ -2,8 +2,8 @@
 
 // FIR design with the Kaiser window (from Plafond): windowed-sinc low passes and half-band filters
 // sized from a specification (transition width and stopband attenuation). Replaces
-// juce::dsp::FilterDesign's equiripple half-band design: for the same specification a Kaiser
-// design needs a few more taps (about 5 to 10 %) but has no design iteration and no JUCE.
+// dsp::FilterDesign's equiripple half-band design: for the same specification a Kaiser
+// design needs a few more taps (about 5 to 10 %) but has no design iteration and no framework.
 // Design runs off the audio thread (it allocates), except halfBandOddTaps, which writes to a
 // caller's array.
 
@@ -73,7 +73,7 @@ inline std::vector<double> windowedSinc (int length, double cutoff, double beta)
 
 // A half-band low pass (cutoff at a quarter of its sample rate) for a transition width
 // (relative to the filter's sample rate, centred on the quarter) and a stopband attenuation in
-// dB, as juce::dsp::FilterDesign::designFIRLowpassHalfBandEquirippleMethod is specified.
+// dB, as dsp::FilterDesign::designFIRLowpassHalfBandEquirippleMethod is specified.
 // Length 4m + 3, so the centre index is odd and every tap at an even distance from it (other
 // than the centre) is zero: the polyphase form the oversamplers use.
 inline std::vector<double> halfBand (double transitionWidth, double attenuationDb)

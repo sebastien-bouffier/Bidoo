@@ -1,7 +1,7 @@
 #pragma once
 
-// JUCE's small maths helpers as plain C++, with JUCE's exact arithmetic, so the engine (Engine.h,
-// Effects.h, Pattern.h, Macros.h, SpectralDelay.h) builds and sounds the same without JUCE.
+// the classic small maths helpers as plain C++, with the classic exact arithmetic, so the engine (Engine.h,
+// Effects.h, Pattern.h, Macros.h, SpectralDelay.h) builds and sounds the same without a framework.
 
 #include <cmath>
 
@@ -20,7 +20,7 @@ struct Pi
     static constexpr F halfPi = static_cast<F> (3.141592653589793238L / 2);
 };
 
-// To nearest, ties to even (juce::roundToInt)
+// To nearest, ties to even (roundToInt)
 inline int roundToInt (double x)
 {
     union { int asInt[2]; double asDouble; } n;
@@ -28,7 +28,7 @@ inline int roundToInt (double x)
     return n.asInt[0];
 }
 
-// juce::Decibels with its -100 dB floor
+// Decibels with its -100 dB floor
 inline float decibelsToGain (float db) { return db > -100.0f ? std::pow (10.0f, db * 0.05f) : 0.0f; }
 inline float gainToDecibels (float g) { return g > 0.0f ? jmax (-100.0f, static_cast<float> (std::log10 (g)) * 20.0f) : -100.0f; }
 
@@ -47,7 +47,7 @@ inline int hexDigitValue (char c)
     return -1;
 }
 
-// A skewed range (juce::NormalisableRange with setSkewForCentre, no interval), its arithmetic exactly
+// A skewed range (NormalisableRange with setSkewForCentre, no interval), its arithmetic exactly
 struct SkewRange
 {
     float start, end, skew;

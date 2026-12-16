@@ -59,7 +59,7 @@ void Fft::performRealOnlyForwardTransform (float* data, bool onlyNonNegative) co
     {
         std::copy (data, data + size, buf);
         pffft_transform_ordered (setup, buf, buf, work, PFFFT_FORWARD);
-        // pffft: [DC, Nyquist, re1, im1, ...]; JUCE: [re0, im0, re1, im1, ..., reN/2, imN/2]
+        // pffft: [DC, Nyquist, re1, im1, ...]; classic: [re0, im0, re1, im1, ..., reN/2, imN/2]
         std::copy (buf + 2, buf + size, data + 2);
         data[0] = buf[0];
         data[1] = 0.0f;

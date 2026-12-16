@@ -1,6 +1,6 @@
 #pragma once
 
-// BIDOO_DSP_INLINE: asks the compiler to inline a small per-sample function (as JUCE's
+// BIDOO_DSP_INLINE: asks the compiler to inline a small per-sample function (as the classic
 // forcedinline did), so a call through the library costs nothing in an audio loop.
 
 #if defined(_MSC_VER)

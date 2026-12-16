@@ -1,14 +1,14 @@
 #pragma once
 
 // Real FFT backed by pffft (SIMD on x86 and ARM), with the buffer layouts and scaling of
-// juce::dsp::FFT's real-only transforms, so code written for JUCE's FFT works unchanged
-// (this is Cabanon's CabanonFft, without JUCE):
+// dsp::FFT's real-only transforms, so code written for the classic FFT works unchanged
+// (this is Cabanon's CabanonFft, without a framework):
 //  - performRealOnlyForwardTransform: N real samples in, interleaved complex bins 0..N/2 out
 //    (and the mirrored negative frequencies up to 2N floats unless onlyNonNegative); unscaled;
 //  - performRealOnlyInverseTransform: interleaved complex bins 0..N/2 in, N real samples out,
 //    scaled by 1/N;
 //  - performFrequencyOnlyForwardTransform: magnitudes of bins 0..N/2 (mirrored unless asked not).
-// The caller's buffer must hold 2N floats, as with JUCE. Sizes too small for pffft (below 32) are
+// The caller's buffer must hold 2N floats, as with the old framework. Sizes too small for pffft (below 32) are
 // computed directly (a plain DFT, cheap at those sizes).
 //
 // For partitioned convolution, use the raw pffft API (pffft_transform + pffft_zconvolve_accumulate

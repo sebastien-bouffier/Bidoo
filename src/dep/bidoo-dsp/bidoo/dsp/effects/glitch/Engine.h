@@ -671,8 +671,9 @@ public:
 
     // A host's reset (CLAP reset, a VST3 stop): every slot, the history, the internal clock and the
     // pattern's place back to silence, as after prepare; the scene notes waiting are dropped. Audio
-    // thread: allocates nothing, but the history's clear is a big memset (with its two decimated copies about
-    // 14 MB at 48 kHz, 56 MB at 192 kHz: a few ms), and each slot's recover clears its effects' state.
+    // thread: allocates nothing; the history forgets at once and zeroes its memory over the next writes
+    // (HistoryBuffer::clear: in one go it was 56 MB at 192 kHz, 5.8 ms, 17 blocks of 64 samples; now
+    // 0.014 ms), and each slot's recover clears its effects' state.
     void reset()
     {
         pendingScene = -1;

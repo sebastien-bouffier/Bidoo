@@ -2,7 +2,7 @@
 
 // FdnReverb: a ready stereo reverb on the Grotte core (Fdn16), for plugins that need "a good
 // reverb" with a few controls: reverb time, brightness, size, width, freeze. It replaces the
-// Freeverb / juce::Reverb combs: 16 lines instead of 8 combs per channel, an exact RT60 at every
+// Freeverb / Reverb combs: 16 lines instead of 8 combs per channel, an exact RT60 at every
 // frequency (AttenuationFit absorption, DecayModel curve) instead of a one-pole damping, a
 // per-line all-pass for echo density, and modulation by a slowly turning feedback matrix so a
 // held note doesn't ring tuned. Wet signal only: the plugin keeps its own dry/wet law.

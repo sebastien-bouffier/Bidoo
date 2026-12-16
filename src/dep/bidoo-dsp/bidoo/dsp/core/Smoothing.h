@@ -1,7 +1,7 @@
 #pragma once
 
 // Parameter smoothing.
-//  - LinearRamp / MultiplicativeRamp: drop-in replacements for juce::SmoothedValue<T, Linear> and
+//  - LinearRamp / MultiplicativeRamp: drop-in replacements for SmoothedValue<T, Linear> and
 //    <T, Multiplicative>. Same member names and the same arithmetic, sample for sample, so a
 //    plugin switching over sounds identical.
 //  - OnePoleSmoother: exponential approach (time constant in ms), for values that keep moving.
@@ -244,5 +244,43 @@ struct BlockRamp
     }
 
     BIDOO_DSP_INLINE float next() noexcept { return cur += step; }
+};
+
+// A host value glided by time at control rate (from Crame's tone / level glide): each control
+// step of len samples moves the value by 1 - exp (-len / (tau fs)) of the way to the host's
+// value, so the path does not depend on how the host cuts its blocks, and a value the host
+// moves once per block no longer steps at the block rate (zipper). It lands on the target
+// exactly, within snap of it or as soon as a step no longer moves the float (large values stall
+// short of the snap otherwise: 19 kHz -> 20 kHz stopped 0.03 Hz short for ever), so a still sound
+// is unchanged and the caller reaches its rest path. A host value that is not finite is ignored.
+// Feed the result to a BlockRamp over the same len for the per-sample part.
+// Meant for a control grid (len of 8 samples or more): the landing step is about 6e-8 * |value| / k,
+// k = 1 - exp (-len / tau in samples); per sample with a tau over 0.1 s it becomes a step that can be
+// heard (tau 1 s at 192 kHz: -42 dB on a gain), so smooth per sample with another block there.
+struct ControlGlide
+{
+    float value = 0.0f;
+
+    void prepare (double sampleRate, double tauSeconds, float snapEps = 1.0e-3f) noexcept
+    {
+        tauSamples = (float) tauSeconds * (float) sampleRate;
+        snap = snapEps;
+    }
+
+    void reset (float v) noexcept { value = v; }
+
+    float advance (float host, int len) noexcept
+    {
+        if (! std::isfinite (host))
+            return value;
+        if (! (tauSamples > 0.0f))
+            return value = host;
+        const float next = value + (1.0f - std::exp (-(float) len / tauSamples)) * (host - value);
+        value = next == value || std::abs (host - next) < snap ? host : next;
+        return value;
+    }
+
+private:
+    float tauSamples = 0.0f, snap = 1.0e-3f;
 };
 } // namespace bidoo::dsp

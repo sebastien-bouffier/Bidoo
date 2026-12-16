@@ -1,7 +1,7 @@
 #pragma once
 
-// Constants and small conversions used everywhere, in place of juce::MathConstants, jlimit,
-// jmap and juce::Decibels.
+// Constants and small conversions used everywhere, in place of MathConstants, jlimit,
+// jmap and Decibels.
 
 #include "Inline.h"
 #include <algorithm>
@@ -16,7 +16,7 @@ constexpr double kTwoPi = 2.0 * kPi;
 constexpr double kHalfPi = 0.5 * kPi;
 constexpr double kSqrt2 = 1.41421356237309504880;
 
-// The level juce::Decibels treats as silence by default.
+// The level Decibels treats as silence by default.
 constexpr double kMinusInfinityDb = -100.0;
 
 template <typename T>
@@ -56,14 +56,14 @@ inline int zeroNonFinite (float* const* channels, int numChannels, int n) noexce
     return replaced;
 }
 
-// x from [inLo, inHi] to [outLo, outHi], like juce::jmap.
+// x from [inLo, inHi] to [outLo, outHi], like jmap.
 template <typename T>
 BIDOO_DSP_INLINE T map (T x, T inLo, T inHi, T outLo, T outHi) noexcept
 {
     return outLo + (outHi - outLo) * (x - inLo) / (inHi - inLo);
 }
 
-// Same results as juce::Decibels: gain 0 below minusInfinityDb, and the reverse.
+// Same results as Decibels: gain 0 below minusInfinityDb, and the reverse.
 template <typename T>
 inline T dbToGain (T db, T minusInfinityDb = (T) kMinusInfinityDb) noexcept
 {

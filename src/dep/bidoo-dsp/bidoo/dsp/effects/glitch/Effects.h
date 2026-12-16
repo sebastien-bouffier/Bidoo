@@ -1080,9 +1080,9 @@ private:
 #endif
 
     // ---- Reverb (bidoo-dsp's FdnEcoReverb, the economy Grotte-style network), with the dry kept and a freeze ----
-    // (It replaced juce::Reverb, a Freeverb: Size keeps the same reverb times through
-    // rt60FromCombRoom, Damp the same share of dark; the wet is at JUCE's level. The dry stays at the
-    // input's level, as Delay's does: JUCE's doubled dry made a slot 6 dB louder at full mix.)
+    // (It replaced Reverb, a Freeverb: Size keeps the same reverb times through
+    // rt60FromCombRoom, Damp the same share of dark; the wet is at the classic level. The dry stays at the
+    // input's level, as Delay's does: the classic doubled dry made a slot 6 dB louder at full mix.)
     void reverbFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
     {
         const auto fx = Fx::Reverb;

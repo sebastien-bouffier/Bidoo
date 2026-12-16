@@ -41,6 +41,7 @@
 #include "../oversampling/FirDesign.h"
 #include "../synth/KernelRead.h"
 #include "../synth/StepKernels.h"
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -71,7 +72,10 @@ public:
                 c.assign (n, 0.0f);
             lv.mask = (int64_t) n - 1;
             lv.written = 0;
+            lv.floor = kNoFloor;
+            lv.zeroedDown = 0;
         }
+        clearing = false;
         for (auto& d : decimators)
             d = Decimator {};
         kernels = nullptr;
@@ -92,13 +96,27 @@ public:
         levelStop = StepKernels::levelStop();
     }
 
+    // Forgets what is held: from now on every read of it gives silence, as if the memory had been
+    // zeroed. Audio thread safe at any size: the memory itself (tens of MB for 12 s with copies at
+    // 192 kHz, a missed deadline at small buffers when done in one go) is zeroed by the next
+    // write() calls, a bounded piece each; until that is done the reads check each level's floor.
     void clear()
     {
         for (auto& lv : levels)
-            for (auto& c : lv.data)
-                std::fill (c.begin(), c.end(), 0.0f);
+        {
+            lv.floor = lv.written;
+            lv.zeroedDown = lv.written;
+        }
         for (auto& d : decimators)
             d = Decimator {};
+        clearing = true;
+    }
+
+    // Samples of the full-rate level still to zero after a clear() (0: nothing pending).
+    int64_t pendingClear() const
+    {
+        const auto& lv = levels[0];
+        return lv.floor == kNoFloor ? 0 : std::max ((int64_t) 0, lv.zeroedDown - (lv.written - (lv.mask + 1)));
     }
 
     // A NaN or an infinity is written as 0: one would stay in the history (and in every read and
@@ -126,6 +144,7 @@ public:
         if (levelCount == 1)
         {
             lv.written += n;
+            zeroForgotten (n);
             return;
         }
         // each odd sample of a level completes a sample of the next
@@ -136,6 +155,7 @@ public:
         for (int k = 0; k + 1 < levelCount; ++k)
             for (int64_t t = std::max ((int64_t) 0, from[k]) | 1; t < levels[(size_t) k].written; t += 2)
                 push (k, t);
+        zeroForgotten (n);
     }
 
     // Samples written so far: the counter of the next one.
@@ -152,8 +172,14 @@ public:
         pos = std::clamp (pos, oldest, (double) newest);
         const auto i = (int64_t) std::floor (pos);
         const float f = (float) (pos - (double) i);
-        l = interp (lv, lv.data[0], i, f, newest);
-        r = interp (lv, lv.data[1], i, f, newest);
+        if (i - 1 >= lv.floor) // nothing forgotten under the four taps: the plain reads
+        {
+            l = interp<false> (lv, lv.data[0], i, f, newest);
+            r = interp<false> (lv, lv.data[1], i, f, newest);
+            return;
+        }
+        l = interp<true> (lv, lv.data[0], i, f, newest);
+        r = interp<true> (lv, lv.data[1], i, f, newest);
     }
 
     // The same read with a ResampleKernel (k.taps() samples around pos; ResampleKernel::shared,
@@ -169,7 +195,7 @@ public:
         const auto w = kernel_read_detail::locate (k, pos);
         float s0, s1;
         const int64_t start = w.first & mask;
-        if (w.first + taps - 1 <= newest && start + taps <= mask + 1)
+        if (w.first + taps - 1 <= newest && start + taps <= mask + 1 && w.first >= lv.floor)
         {
             resampler_detail::dot2 (w.a, w.b, lv.data[0].data() + start, taps, s0, s1);
             l = s0 + (s1 - s0) * w.frac;
@@ -180,9 +206,8 @@ public:
         float tmp[2][64];
         for (int j = 0; j < taps; ++j)
         {
-            const auto at = (size_t) (std::min (w.first + j, newest) & mask);
-            tmp[0][j] = lv.data[0][at];
-            tmp[1][j] = lv.data[1][at];
+            tmp[0][j] = at (lv, lv.data[0], w.first + j, newest);
+            tmp[1][j] = at (lv, lv.data[1], w.first + j, newest);
         }
         resampler_detail::dot2 (w.a, w.b, tmp[0], taps, s0, s1);
         l = s0 + (s1 - s0) * w.frac;
@@ -233,10 +258,16 @@ private:
     static constexpr int kOddTaps = 40; // the half-band's taps at odd distances (34), padded to a multiple of 8
     static constexpr int kRing = 64;    // the last odd samples of a level, doubled so the newest kOddTaps are contiguous
 
+    static constexpr int64_t kNoFloor = std::numeric_limits<int64_t>::min();
+    static constexpr int64_t kClearPerSample = 256; // samples zeroed per sample written after a clear()
+
     struct Level
     {
         std::vector<float> data[2];
         int64_t mask = 0, written = 0;
+        // after a clear(): counters under `floor` read as silence; the memory from `zeroedDown`
+        // up to the floor is zeroed already. kNoFloor: nothing forgotten is left in the memory.
+        int64_t floor = kNoFloor, zeroedDown = 0;
     };
 
     // The odd samples of one level, for the half-band that makes the next.
@@ -248,13 +279,53 @@ private:
 
     static float at (const Level& lv, const std::vector<float>& c, int64_t i, int64_t newest)
     {
+        const int64_t j = std::min (i, newest);
+        return j < lv.floor ? 0.0f : c[(size_t) (j & lv.mask)];
+    }
+
+    // After a clear(): zeroes a piece of the forgotten memory of each level, newest first, sized by
+    // what was just written (n samples), and drops the floor once none of it is left.
+    void zeroForgotten (int n)
+    {
+        if (! clearing)
+            return;
+        bool pending = false;
+        for (int k = 0; k < levelCount; ++k)
+        {
+            auto& lv = levels[(size_t) k];
+            if (lv.floor == kNoFloor)
+                continue;
+            const int64_t size = lv.mask + 1, oldest = lv.written - size; // under it: overwritten since
+            const int64_t piece = std::max ((int64_t) 64, ((int64_t) n * kClearPerSample) >> k);
+            const int64_t lo = std::max (lv.zeroedDown - piece, oldest);
+            for (int64_t t = lo; t < lv.zeroedDown;)
+            {
+                const auto from = (size_t) (t & lv.mask);
+                const auto count = (size_t) std::min (lv.zeroedDown - t, size - (int64_t) from);
+                for (auto& c : lv.data)
+                    std::fill_n (c.begin() + (std::ptrdiff_t) from, count, 0.0f);
+                t += (int64_t) count;
+            }
+            lv.zeroedDown = std::min (lv.zeroedDown, lo);
+            if (lv.zeroedDown <= oldest)
+                lv.floor = kNoFloor;
+            else
+                pending = true;
+        }
+        clearing = pending;
+    }
+
+    static float held (const Level& lv, const std::vector<float>& c, int64_t i, int64_t newest)
+    {
         return c[(size_t) (std::min (i, newest) & lv.mask)];
     }
 
+    // floorCheck: some tap may lie under the level's floor (after a clear()).
+    template <bool floorCheck>
     static float interp (const Level& lv, const std::vector<float>& c, int64_t i, float f, int64_t newest)
     {
-        const float y0 = at (lv, c, i - 1, newest), y1 = at (lv, c, i, newest), y2 = at (lv, c, i + 1, newest),
-                    y3 = at (lv, c, i + 2, newest);
+        const auto tap = [&] (int64_t k) { return floorCheck ? at (lv, c, k, newest) : held (lv, c, k, newest); };
+        const float y0 = tap (i - 1), y1 = tap (i), y2 = tap (i + 1), y3 = tap (i + 2);
         const float c1 = 0.5f * (y2 - y0);
         const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
         const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
@@ -285,7 +356,7 @@ private:
         const int64_t start = first & mask;
         if constexpr (taps == StepKernels::kWideTaps)
         {
-            if (first + taps - 1 <= newest && start + taps <= mask + 1)
+            if (first + taps - 1 <= newest && start + taps <= mask + 1 && first >= lv.floor)
             {
                 step_kernels_detail::blendDot2 (a, b, frac, lv.data[0].data() + start, lv.data[1].data() + start, taps, l, r);
                 return;
@@ -293,15 +364,14 @@ private:
             float tmp[2][taps];
             for (int j = 0; j < taps; ++j)
             {
-                const auto at = (size_t) (std::min (first + j, newest) & mask);
-                tmp[0][j] = lv.data[0][at];
-                tmp[1][j] = lv.data[1][at];
+                tmp[0][j] = at (lv, lv.data[0], first + j, newest);
+                tmp[1][j] = at (lv, lv.data[1], first + j, newest);
             }
             step_kernels_detail::blendDot2 (a, b, frac, tmp[0], tmp[1], taps, l, r);
             return;
         }
         float s0, s1;
-        if (first + taps - 1 <= newest && start + taps <= mask + 1)
+        if (first + taps - 1 <= newest && start + taps <= mask + 1 && first >= lv.floor)
         {
             resampler_detail::dot2 (a, b, lv.data[0].data() + start, taps, s0, s1);
             l = s0 + (s1 - s0) * frac;
@@ -312,9 +382,8 @@ private:
         float tmp[2][taps];
         for (int j = 0; j < taps; ++j)
         {
-            const auto at = (size_t) (std::min (first + j, newest) & mask);
-            tmp[0][j] = lv.data[0][at];
-            tmp[1][j] = lv.data[1][at];
+            tmp[0][j] = at (lv, lv.data[0], first + j, newest);
+            tmp[1][j] = at (lv, lv.data[1], first + j, newest);
         }
         resampler_detail::dot2 (a, b, tmp[0], taps, s0, s1);
         l = s0 + (s1 - s0) * frac;
@@ -342,8 +411,9 @@ private:
         float sl, sr;
         step_kernels_detail::dot2ch (oddTaps, d.odd[0] + newest - (kOddTaps - 1), d.odd[1] + newest - (kOddTaps - 1), kOddTaps, sl,
                                      sr);
-        dst.data[0][out] = centreTap * src.data[0][centre] + sl;
-        dst.data[1][out] = centreTap * src.data[1][centre] + sr;
+        const bool forgotten = t - half < src.floor; // the centre is from before a clear(): silence
+        dst.data[0][out] = centreTap * (forgotten ? 0.0f : src.data[0][centre]) + sl;
+        dst.data[1][out] = centreTap * (forgotten ? 0.0f : src.data[1][centre]) + sr;
         dst.written = o + 1;
     }
 
@@ -352,6 +422,7 @@ private:
     float oddTaps[kOddTaps] {}; // the half-band's taps at odd distances, oldest first
     float centreTap = 0.5f;
     int half = 0, levelCount = 1;
+    bool clearing = false; // a clear()'s memory is still being zeroed (zeroForgotten)
     double levelStop = 0.41;
     const StepKernels* kernels = nullptr;
 };
