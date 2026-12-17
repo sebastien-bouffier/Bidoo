@@ -1,3 +1,9 @@
+### v2.7.17 (17/12/2026)
+Improvements
+- pARtiCuLeS: right-click option "Polyphonic outputs" (off by default). L, R, GRAIN and ENV then carry one channel per V/O channel, dry and without the reverb
+- fLAME: BAND L/R outputs are soft-limited above 8 V instead of reaching tens of volts with loud polyphonic cables
+- pARtiCuLeS: the counter that hands the grains to the V/O channels in turn stays bounded (after more than two billion grains it could read outside the V/O channels). The order of the channels does not change
+- bidoo-dsp copy synced (cOPIA, fLAME, pARtiCuLeS, REI and the modules using HistoryBuffer): no change of sound for the first two syncs; the last one makes HistoryBuffer clear its memory at once
 ### v2.7.16 (07/12/2026)
 Improvements
 - The modules using pffft (spectral and stretch processing) no longer crash when memory runs out while they set up an FFT: the setup fails cleanly instead (F-122). No change of sound
