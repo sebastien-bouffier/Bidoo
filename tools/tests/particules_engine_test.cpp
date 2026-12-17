@@ -294,6 +294,142 @@ static void cost() {
 	CHECK(r.e.active.load() >= 60, "about 64 grains at once, got %d", r.e.active.load());
 }
 
+// The polyphonic outputs (F-689): one channel per V/O channel, dry. `nv` V/O channels, `pch` channels asked for
+// (0: the mode is off). Returns the mono output too, to compare.
+struct PolyRun {
+	Engine e;
+	Controls c;
+	std::vector<float> outL, outR;
+	std::vector<std::vector<float>> pl = std::vector<std::vector<float>>(kPolyMax), pe = std::vector<std::vector<float>>(kPolyMax);
+	std::vector<float> sum;
+	bool allFinite = true;
+	std::vector<int> startsMono, startsPoly = std::vector<int>(kPolyMax, 0);
+	PolyOut poly;
+	int64_t frame = 0;
+	PolyRun() {
+		e.prepare(SR);
+		e.seed(11);
+		c.rate = 40.f;
+		c.size = 0.05f;
+		c.chaos = 0.5f;
+		c.mix = 0.f;
+		c.shimmer = 0.f;
+		c.width = 1.f;
+		c.level = 0.8f;
+	}
+	void go(double seconds, int nv, int pch, bool usePoly = true) {
+		const int blocks = (int)(seconds * SR / kBlock);
+		float inL[kBlock], inR[kBlock], oL[kBlock], oR[kBlock], env[kBlock];
+		double ppq[kBlock] = {};
+		bool trig[kBlock] = {}, started[kBlock];
+		float voct[16];
+		for (int k = 0; k < 16; k++)
+			voct[k] = 0.1f * (float)k;
+		for (int b = 0; b < blocks; b++) {
+			for (int i = 0; i < kBlock; i++)
+				inL[i] = inR[i] = (float)std::sin(2.0 * M_PI * 103.0 * (double)(frame + i) / SR);
+			poly.channels = pch;
+			e.process(inL, inR, ppq, false, 120.0, trig, voct, nv, c, oL, oR, started, env, usePoly ? &poly : nullptr);
+			for (int i = 0; i < kBlock; i++) {
+				outL.push_back(oL[i]);
+				outR.push_back(oR[i]);
+				startsMono.push_back(started[i] ? 1 : 0);
+				float tot = 0.f;
+				for (int k = 0; k < pch; k++) {
+					tot += poly.l[k][i];
+					allFinite = allFinite && std::isfinite(poly.l[k][i]) && std::isfinite(poly.env[k][i]);
+					pl[k].push_back(poly.l[k][i]);
+					pe[k].push_back(poly.env[k][i]);
+					startsPoly[k] += poly.started[k][i] ? 1 : 0;
+				}
+				sum.push_back(tot);
+			}
+			frame += kBlock;
+		}
+	}
+};
+
+static void polyOutputs() {
+	// the mono output is the same samples with the mode on or off
+	PolyRun off, on;
+	off.go(2.0, 4, 0, false);
+	on.go(2.0, 4, 4);
+	CHECK(off.outL == on.outL && off.outR == on.outR, "the mono outputs are the same samples with the polyphonic mode on");
+	// MIX at 0: the channels sum to the mono output (LEVEL included), the grains' starts add up
+	double worst = 0.0, peak = 0.0;
+	for (size_t n = 24000; n < on.outL.size(); n++) {
+		float s = 0.f;
+		for (int k = 0; k < 4; k++)
+			s += on.pl[k][n];
+		worst = std::max(worst, (double)std::fabs(s - on.outL[n]));
+		peak = std::max(peak, (double)std::fabs(on.outL[n]));
+	}
+	CHECK(peak > 0.05 && worst < 1e-5, "4 channels sum to the mono output: peak %.3f, worst difference %.2e", peak, worst);
+	int total = 0, mono = 0;
+	for (int k = 0; k < 4; k++) {
+		total += on.startsPoly[k];
+		CHECK(on.startsPoly[k] > 0, "channel %d got grains", k);
+	}
+	for (int v : on.startsMono)
+		mono += v;
+	CHECK(total == mono, "the grain flags per channel add up to the mono flags: %d against %d", total, mono);
+	// each channel holds only its own grains: 2 V/O channels asked on 4 channels, the others are exactly silent
+	PolyRun two;
+	two.go(2.0, 2, 4);
+	for (int k = 2; k < 4; k++) {
+		float m = 0.f;
+		for (float v : two.pl[k])
+			m = std::max(m, std::fabs(v));
+		CHECK(m == 0.f && two.startsPoly[k] == 0, "channel %d has no V/O channel behind it, so no grains", k);
+	}
+	float m0 = 0.f, m1 = 0.f;
+	for (size_t n = 0; n < two.pl[0].size(); n++) {
+		m0 = std::max(m0, std::fabs(two.pl[0][n]));
+		m1 = std::max(m1, std::fabs(two.pl[1][n]));
+	}
+	CHECK(m0 > 0.05f && m1 > 0.05f, "both channels play: %.3f %.3f", m0, m1);
+	// one V/O channel: one channel, the same as the mono output
+	PolyRun one;
+	one.go(1.0, 1, 1);
+	double d1 = 0.0;
+	for (size_t n = 0; n < one.outL.size(); n++)
+		d1 = std::max(d1, (double)std::fabs(one.pl[0][n] - one.outL[n]));
+	CHECK(d1 < 1e-6, "one channel equals the mono output: %.2e", d1);
+	// the count drops (4 -> 2) and rises (-> 16) while grains play: nothing lost, nothing out of bounds, nothing not finite
+	PolyRun sw;
+	sw.go(1.0, 4, 4);
+	sw.go(0.5, 2, 2);
+	sw.go(0.5, 16, 16);
+	sw.go(0.5, 3, 3);
+	double sdiff = 0.0;
+	for (size_t n = 24000; n < sw.outL.size(); n++)
+		if (n < 48000 || n > 48000 + 2400)   // the first samples after a change glide with MIX / LEVEL smoothing only
+			sdiff = std::max(sdiff, (double)std::fabs(sw.sum[n] - sw.outL[n]));
+	const bool finite = sw.allFinite;
+	CHECK(finite, "all channel samples stay finite when the count changes");
+	CHECK(sdiff < 1e-5, "after a drop or a rise the channels still sum to the mono output (a grain folds into the last one): %.2e", sdiff);
+}
+
+static void polyCost() {
+	for (int ch : {0, 1, 4, 16}) {
+		PolyRun r;
+		r.c.rate = 200.f;
+		r.c.size = 1.f;
+		r.c.mix = 0.5f;
+		r.go(1.0, ch ? ch : 1, ch, ch > 0);
+		double best = 1e9;
+		for (int rep = 0; rep < 3; rep++) {
+			PolyRun q;
+			q.c = r.c;
+			q.go(1.0, ch ? ch : 1, ch, ch > 0);
+			const auto t0 = std::chrono::steady_clock::now();
+			q.go(3.0, ch ? ch : 1, ch, ch > 0);
+			best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+		}
+		std::printf("  64 grains + reverb, %s %d: %.2f %%\n", ch ? "polyphonic" : "mono, V/O", ch ? ch : 1, 100.0 * best / 3.0);
+	}
+}
+
 int main() {
 	envelopes();
 	clockTiming();
@@ -303,6 +439,8 @@ int main() {
 	bufferHandoff();
 	shimmerBounded();
 	cost();
+	polyOutputs();
+	polyCost();
 	std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }
