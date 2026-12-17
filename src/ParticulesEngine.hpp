@@ -200,6 +200,10 @@ struct PolyOut {
 
 class Engine {
 public:
+	// the V/O turn counter and the channel of the last grain (read and set by the tests)
+	int voctTurn() const { return turnVoct; }
+	void setVoctTurn(int t) { turnVoct = t; }
+	int lastSpawnChannel() const { return spawnCh; }
 	// the buffer the grains read (audio thread), a new one waiting (from the UI) and the old one to free (by the UI)
 	std::atomic<Buffer *> pending {nullptr};
 	std::atomic<Buffer *> retired {nullptr};
@@ -530,8 +534,12 @@ private:
 		if (!g)
 			return false;
 		// pitch: V/O in turn, TUNE, DETUNE (free or on octaves / fifths)
-		spawnCh = nv > 0 ? std::max(0, turnVoct % nv) : 0;
-		float semis = c.tune + (nv > 0 ? 12.f * voct[(turnVoct++) % nv] : 0.f);
+		// turnVoct stays below kTurnWrap = lcm(1..16): the channel (turnVoct % nv) is the same as with a counter that
+		// never wraps, for every count 1..16, also when the count changes while playing
+		spawnCh = nv > 0 ? turnVoct % nv : 0;
+		float semis = c.tune + (nv > 0 ? 12.f * voct[spawnCh] : 0.f);
+		if (nv > 0 && ++turnVoct >= kTurnWrap)
+			turnVoct = 0;
 		if (c.detune > 0.f) {
 			if (c.detuneQuant == 0) {
 				semis += (rnd() * 2.f - 1.f) * 12.f * c.detune * c.detune;
@@ -621,6 +629,7 @@ private:
 	Buffer *cur = nullptr, *draining = nullptr;
 	std::array<Grain, kGrains> grains {};
 	uint32_t rng = 0x9E3779B9u;
+	static constexpr int kTurnWrap = 720720;   // lcm(1..16)
 	int turnVoct = 0, spawnCh = 0;
 	double scan = 0.0, lastPpq = -1.0, nextFree = 0.0;
 	float recGain = 0.f, recStep = 0.001f;
