@@ -97,9 +97,10 @@ void PrismReverb::Allpass::prepare (int maxLen)
     pos = 0;
 }
 
-void PrismReverb::Allpass::reset()
+void PrismReverb::Allpass::reset (int written)
 {
-    std::fill (buf.begin(), buf.end(), 0.0f);
+    std::fill (buf.begin(), buf.begin() + std::min ((size_t) std::max (written, 0), buf.size()), 0.0f);
+    pos = 0; // the next sample goes to slot 0: what was written is exactly [0, samples since)
 }
 
 void PrismReverb::Line::prepare (int minLen)
@@ -112,9 +113,10 @@ void PrismReverb::Line::prepare (int minLen)
     write = 0;
 }
 
-void PrismReverb::Line::reset()
+void PrismReverb::Line::reset (int written)
 {
-    std::fill (buf.begin(), buf.end(), 0.0f);
+    std::fill (buf.begin(), buf.begin() + std::min ((size_t) std::max (written, 0), buf.size()), 0.0f);
+    write = 0;
 }
 
 void PrismReverb::Shifter::prepare (float rate)
@@ -234,6 +236,8 @@ void PrismReverb::allocate (float sampleRate, bool denseMode)
         outDiffL[(size_t) i].prepare ((int) (sr * 0.01f));
         outDiffR[(size_t) i].prepare ((int) (sr * 0.01f));
     }
+    shiftL.setStagger (0.0f); // the two shifters' frame work half a hop apart: never in the same sample
+    shiftR.setStagger (0.5f);
     shiftL.prepare (sr);
     shiftR.prepare (sr);
     if (! shiftL.isPrepared() || ! shiftR.isPrepared())
@@ -260,22 +264,24 @@ void PrismReverb::reset()
 
 void PrismReverb::clear()
 {
-    preL.reset();
-    preR.reset();
+    const int w = (int) std::min<unsigned long long> (sinceClear, (unsigned long long) INT_MAX);
+    sinceClear = 0;
+    preL.reset (w);
+    preR.reset (w);
     for (auto& a : inDiffL)
-        a.reset();
+        a.reset (w);
     for (auto& a : inDiffR)
-        a.reset();
+        a.reset (w);
     for (auto& l : lines)
-        l.reset();
+        l.reset (w);
     for (auto& a : lineAp2)
-        a.reset();
+        a.reset (w);
     for (auto& a : lineAp)
-        a.reset();
+        a.reset (w);
     for (auto& a : erApL)
-        a.reset();
+        a.reset (w);
     for (auto& a : erApR)
-        a.reset();
+        a.reset (w);
     dampZ.fill (0);
     dcZ.fill (0);
     for (auto& line : lineEq)
@@ -283,18 +289,18 @@ void PrismReverb::clear()
             bq.reset();
     for (auto& t : tanks)
     {
-        t.line.reset();
+        t.line.reset (w);
         std::fill (t.apX.begin(), t.apX.end(), 0.0f);
         std::fill (t.apY.begin(), t.apY.end(), 0.0f);
         t.apPos = 0;
         t.lp = t.hp = t.out = 0;
     }
-    burstL.reset();
-    burstR.reset();
+    burstL.reset (w);
+    burstR.reset (w);
     for (auto& a : outDiffL)
-        a.reset();
+        a.reset (w);
     for (auto& a : outDiffR)
-        a.reset();
+        a.reset (w);
     burstDampZL = burstDampZR = 0;
     shiftL.reset();
     shiftR.reset();

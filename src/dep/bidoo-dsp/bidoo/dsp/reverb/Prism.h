@@ -49,6 +49,7 @@
 #include "../core/Trig.h" // sinF: per-sample sines, cheap on MinGW (VCV) too
 #include "../shaping/TanhPade.h"
 #include "../fft/PhaseVocoderShifter.h"
+#include <climits>
 #include "AttenuationFit.h"
 
 namespace bidoo::dsp::reverb
@@ -192,7 +193,7 @@ private:
         std::vector<float> buf;
         int pos = 0, len = 1;
         void prepare (int maxLen);
-        void reset();
+        void reset (int written = INT_MAX); // clears the first `written` slots: all it has been given since its last reset
         void setLength (int l) { len = std::clamp (l, 1, (int) buf.size()); }
         inline float process (float x, float g)
         {
@@ -214,7 +215,7 @@ private:
         std::vector<float> buf;
         int mask = 0, write = 0;
         void prepare (int minLen);
-        void reset();
+        void reset (int written = INT_MAX); // as Allpass::reset: only the slots pushed since the last reset
         inline void push (float x)
         {
             buf[(size_t) write] = x;
@@ -258,7 +259,11 @@ private:
                && a.shimmerTone == b.shimmerTone && a.size == b.size && a.density == b.density && a.depth == b.depth
                && a.stretch == b.stretch && (! a.stretch || a.stretchLog2 == b.stretchLog2);
     }
-    void clear(); // the buffers and the running state, for reset() and a change of algorithm
+    // the buffers and the running state, for reset() and a change of algorithm. Every ring is written once per
+    // sample from its start after a clear, so only the first sinceClear slots of each hold anything (a rung-out
+    // reverb's buffers are cleared in full, a fresh one's not at all: F-659)
+    void clear();
+    unsigned long long sinceClear = 0;
     void processFinite (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& s);
     void configure (const Settings& s);
     void reconfigure (const Settings& s); // configure()'s work when the settings changed
@@ -746,12 +751,15 @@ inline void PrismReverb::processFinite (const float* inL, const float* inR, floa
         else
             configure (s);
         snapAlgo = false;
+        int ran = 0;
         // the crossfades only while something moves: still, the loop is what it always was
         if (! fadingOut && switchGain >= 1.0f && preFade >= 1.0f && preTarget == preSamples && preCur == (double) preTarget
             && preMid == (double) preTarget)
-            done += run<false> (inL + done, inR + done, outL + done, outR + done, n - done, false);
+            ran = run<false> (inL + done, inR + done, outL + done, outR + done, n - done, false);
         else
-            done += run<true> (inL + done, inR + done, outL + done, outR + done, n - done, fadingOut);
+            ran = run<true> (inL + done, inR + done, outL + done, outR + done, n - done, fadingOut);
+        done += ran;
+        sinceClear += (unsigned long long) ran;
     }
 }
 

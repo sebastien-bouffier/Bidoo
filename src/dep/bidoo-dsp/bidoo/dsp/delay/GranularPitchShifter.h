@@ -83,24 +83,19 @@ public:
         const float inc = phaseStep (speed, hi); // grain phase per sample
         for (int g = 0; g < 2; ++g)
             advance (g, speed, inc, hi);
-        // both grains read at once (same samples as two read() calls)
-        SincDelayLine::Spot sa, sb;
-        buffer.locate (grain[0].delay, sa);
-        buffer.locate (grain[1].delay, sb);
-        float r[2];
-        SincDelayLine::interpolate2 (sa, sb, r);
-        const float s0 = sinF (3.14159265358979f * grain[0].phase);
-        const float s1 = sinF (3.14159265358979f * grain[1].phase);
-        float out = 0.0f;
-        out += s0 * s0 * r[0];
-        out += s1 * s1 * r[1];
-        return x + mix * (out - x);
+        return read (x);
     }
 
     // process (0) on an empty buffer: the grains move on (and restart) as they would, nothing is read
-    void idle()
+    void idle() { track (0.0f); }
+
+    // Linked channels (2026-12-16): the channels of a stereo signal must be read at one and the same
+    // delay, or each one's own lag search moves them apart and the image wanders. A guide shifter is
+    // fed their mid ((l + r) / 2) with track(), which moves its grains and searches as process() does,
+    // and reads nothing; each channel's shifter then follow()s it: the same grains on its own audio.
+    void track (float x)
     {
-        buffer.write (0.0f);
+        buffer.write (x);
         const bool on = holdOn();
         mix += ((on ? 1.0f : 0.0f) - mix) * 0.002f;
         if (! on && mix < 0.0005f)
@@ -122,6 +117,17 @@ public:
         for (int g = 0; g < 2; ++g)
             advance (g, speed, inc, hi);
     }
+    // process (x) with the grains of `guide` (its track() already called for this sample): no search.
+    // Prepare and reset it as the guide; its own setSemitones is not needed.
+    float follow (const GranularPitchShifter& guide, float x)
+    {
+        buffer.write (x);
+        grain[0] = guide.grain[0];
+        grain[1] = guide.grain[1];
+        mix = guide.mix;
+        running = guide.running;
+        return running ? read (x) : x;
+    }
     void clearAudio() { buffer.reset(); }
 
     bool isActive() const { return mix > 0.0f; }
@@ -131,6 +137,23 @@ private:
     {
         float delay, phase;
     };
+
+    // The two grains' mix at their delays, faded in over the dry x.
+    float read (float x)
+    {
+        // both grains read at once (same samples as two read() calls)
+        SincDelayLine::Spot sa, sb;
+        buffer.locate (grain[0].delay, sa);
+        buffer.locate (grain[1].delay, sb);
+        float r[2];
+        SincDelayLine::interpolate2 (sa, sb, r);
+        const float s0 = sinF (3.14159265358979f * grain[0].phase);
+        const float s1 = sinF (3.14159265358979f * grain[1].phase);
+        float out = 0.0f;
+        out += s0 * s0 * r[0];
+        out += s1 * s1 * r[1];
+        return x + mix * (out - x);
+    }
 
     // Whether it runs: a shift of 0 switches it off (it fades to the dry signal) only once it has
     // lasted `hold` samples (20 ms), so a shift gliding through 0 (an automated Pitch) does not dip
