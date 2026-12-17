@@ -86,7 +86,6 @@ struct PARTICULES : BidooModule {
 	particules::PolyOut poly;
 	bool polyOut = false;   // right-click option (saved): L, R, GRAIN and ENV carry a channel per V/O channel, dry
 	int polyShown = 0;      // channels of the block being played (0: the mono outputs)
-	int polyNext = 0;       // channels of the block being computed
 	int clockPpqn = 4;
 	int detuneQuant = 0;
 	std::string fileName;   // the file loaded (shown), empty for the live buffer; under jobMutex
@@ -271,6 +270,10 @@ struct PARTICULES : BidooModule {
 		// what the block before gave
 		if (polyOut && polyShown > 0) {
 			const int n = polyShown;
+			if (!wasPoly)
+				grainPulse.reset();
+			for (int k = n; k < particules::kPolyMax; k++)   // channels no longer there: no ghost pulse when they come back
+				grainPulses[k].reset();
 			outputs[L_OUTPUT].setChannels(n);
 			outputs[R_OUTPUT].setChannels(n);
 			outputs[GRAIN_OUTPUT].setChannels(n);
@@ -355,8 +358,9 @@ struct PARTICULES : BidooModule {
 			voct[i] = std::isfinite(v) ? clamp(v, -5.f, 5.f) : 0.f;
 		}
 		// polyphonic outputs: the channels of the block now computed play from the next sample on
-		poly.channels = polyOut ? clamp(nv, 1, particules::kPolyMax) : 0;
-		engine.process(inL, inR, ppqs, blockRunning, blockBpm, trigs, voct, nv, c, outL, outR, started, env, polyOut ? &poly : nullptr);
+		const bool polyNow = polyOut;   // the UI thread may flip it: read once
+		poly.channels = polyNow ? clamp(nv, 1, particules::kPolyMax) : 0;
+		engine.process(inL, inR, ppqs, blockRunning, blockBpm, trigs, voct, nv, c, outL, outR, started, env, polyNow ? &poly : nullptr);
 		polyShown = poly.channels;
 		bpmNow = (float)blockBpm;
 		runningNow = blockRunning;
