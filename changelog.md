@@ -1,4 +1,4 @@
-### v2.7.18 (unreleased)
+### v2.7.18 (17/12/2026)
 Improvements
 - REI: with SHIMMER on, the pitch shifter's work is spread over time instead of falling on one sample every 21 ms (48 kHz): the same CPU on average, CPU peaks about 10 times lower. The shimmer's repeats come 10.7 ms later (48 kHz); nothing else changes
 - bidoo-dsp copy synced to b448b91 (REI; pARtiCuLeS: no change of sound)
