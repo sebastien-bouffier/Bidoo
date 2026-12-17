@@ -430,6 +430,38 @@ static void polyCost() {
 	}
 }
 
+// the V/O turn counter stays bounded: started near the int limit it never goes negative or out of range, and across
+// its wrap the grains still take the channels in the order of a counter that never wraps
+static void voctTurnBounded() {
+	for (int phase = 0; phase < 2; phase++) {
+		Engine e;
+		e.prepare(SR);
+		e.seed(7);
+		Controls c;
+		float inL[kBlock] = {}, inR[kBlock] = {}, oL[kBlock], oR[kBlock], env[kBlock];
+		double ppq[kBlock] = {};
+		bool trig[kBlock] = {}, started[kBlock];
+		float voct[5] = {0.f, 0.1f, 0.2f, 0.3f, 0.4f};
+		const int t0 = phase == 0 ? 2147483647 - 2 : 720720 - 2;   // before the fix: 2^31 - 1 then negative, voct[] out of bounds
+		e.setVoctTurn(t0);
+		int bad = 0, grains = 0;
+		for (int b = 0; b < 400 && grains < 30; b++) {
+			const int nv = (phase == 1 && b >= 200) ? 3 : 5;   // the count changes while playing
+			trig[0] = true;
+			e.process(inL, inR, ppq, true, 120.0, trig, voct, nv, c, oL, oR, started, env);
+			if (!started[0])
+				continue;
+			const int ch = e.lastSpawnChannel();
+			if (ch < 0 || ch >= nv || e.voctTurn() < 0)
+				bad++;
+			if (phase == 1 && nv == 5 && ch != (int)(((int64_t)t0 + grains) % 5))
+				bad++;
+			grains++;
+		}
+		CHECK(grains >= 10 && bad == 0, "phase %d: grains %d, channel faults %d with the V/O counter near its limit", phase, grains, bad);
+	}
+}
+
 int main() {
 	envelopes();
 	clockTiming();
@@ -441,6 +473,7 @@ int main() {
 	cost();
 	polyOutputs();
 	polyCost();
+	voctTurnBounded();
 	std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }
