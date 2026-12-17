@@ -183,8 +183,19 @@ struct Grain {
 	int64_t n = 0, len = 1, turn = -1;  // turn: where a ping-pong grain goes back
 	float attack = 0.5f, soft = 0.7f;
 	float gl = 0.7f, gr = 0.7f;
+	int ch = 0;                         // the V/O channel it took (0 when none): its channel in the polyphonic outputs
 	int fadeLeft = -1;                  // a grain cut short (its buffer replaced): samples left
 	float fadeGain = 1.f;
+};
+
+constexpr int kPolyMax = 16;
+
+// The polyphonic outputs: one channel per V/O channel, dry (the grains at MIX 0, times LEVEL, no reverb).
+// `channels` is set by the caller (0: off, the engine writes nothing here); the rest is written by process().
+struct PolyOut {
+	int channels = 0;
+	float l[kPolyMax][kBlock] = {}, r[kPolyMax][kBlock] = {}, env[kPolyMax][kBlock] = {};
+	bool started[kPolyMax][kBlock] = {};
 };
 
 class Engine {
@@ -262,8 +273,10 @@ public:
 	// `trig`: a grain asked for on that sample; `voct`/`nv`: the V/O channels the grains take in turn.
 	// Writes the output (volts / 5), a flag per sample a grain started on, and the newest grain's envelope.
 	void process(const float *inL, const float *inR, const double *ppq, bool running, double bpm, const bool *trig,
-	             const float *voct, int nv, const Controls &c, float *outL, float *outR, bool *started, float *env) {
+	             const float *voct, int nv, const Controls &c, float *outL, float *outR, bool *started, float *env, PolyOut *poly = nullptr) {
 		takePending();
+		// a grain keeps its channel while it lives; when the count drops, the grains above the last channel fold into it
+		const int pch = poly ? std::clamp(poly->channels, 0, kPolyMax) : 0;
 		const int n = kBlock;
 		Buffer &b = *cur;
 		recording = c.record;
@@ -321,13 +334,22 @@ public:
 			if (trig && trig[i])
 				want += c.count;
 			started[i] = false;
+			if (pch > 0)
+				for (int q = 0; q < pch; q++)
+					poly->started[q][i] = false;
 			for (int k = 0; k < want; k++)
-				if (spawn(c, voct, nv, sizeS))
+				if (spawn(c, voct, nv, sizeS)) {
 					started[i] = true;
+					if (pch > 0)
+						poly->started[std::min(spawnCh, pch - 1)][i] = true;
+				}
 
 			// ---- the grains
 			float l = 0.f, r = 0.f;
 			float newestEnv = 0.f;
+			float pl[kPolyMax], pr[kPolyMax], pe[kPolyMax];
+			for (int q = 0; q < pch; q++)
+				pl[q] = pr[q] = pe[q] = 0.f;
 			for (auto &g : grains) {
 				if (!g.on)
 					continue;
@@ -344,6 +366,12 @@ public:
 				l += e * a * g.gl;
 				r += e * bb * g.gr;
 				newestEnv = e;
+				if (pch > 0) {
+					const int q = std::min(g.ch, pch - 1);
+					pl[q] += e * a * g.gl;
+					pr[q] += e * bb * g.gr;
+					pe[q] = e;
+				}
 				g.pos += g.inc;
 				if (g.pos >= (double)g.buf->cap)
 					g.pos -= (double)g.buf->cap;
@@ -358,6 +386,11 @@ public:
 			dryL[i] = l * grainGain;
 			dryR[i] = r * grainGain;
 			env[i] = newestEnv;
+			for (int q = 0; q < pch; q++) {   // LEVEL comes in the last loop, with the mono output's
+				poly->l[q][i] = pl[q] * grainGain;
+				poly->r[q][i] = pr[q] * grainGain;
+				poly->env[q][i] = pe[q];
+			}
 		}
 		retireDraining();
 
@@ -412,6 +445,10 @@ public:
 			}
 			outL[i] = (dryL[i] * mixDry + wetL[i] * mixWet) * levelNow;
 			outR[i] = (dryR[i] * mixDry + wetR[i] * mixWet) * levelNow;
+			for (int q = 0; q < pch; q++) {
+				poly->l[q][i] *= levelNow;
+				poly->r[q][i] *= levelNow;
+			}
 		}
 
 		// ---- for the display
@@ -493,6 +530,7 @@ private:
 		if (!g)
 			return false;
 		// pitch: V/O in turn, TUNE, DETUNE (free or on octaves / fifths)
+		spawnCh = nv > 0 ? std::max(0, turnVoct % nv) : 0;
 		float semis = c.tune + (nv > 0 ? 12.f * voct[(turnVoct++) % nv] : 0.f);
 		if (c.detune > 0.f) {
 			if (c.detuneQuant == 0) {
@@ -544,6 +582,7 @@ private:
 		const float pan = (rnd() * 2.f - 1.f) * std::clamp(c.width, 0.f, 1.f);
 		g->gl = 1.41421356f * std::cos((pan + 1.f) * 0.78539816f);
 		g->gr = 1.41421356f * std::sin((pan + 1.f) * 0.78539816f);
+		g->ch = spawnCh;
 		g->fadeLeft = -1;
 		g->fadeGain = 1.f;
 		return true;
@@ -582,7 +621,7 @@ private:
 	Buffer *cur = nullptr, *draining = nullptr;
 	std::array<Grain, kGrains> grains {};
 	uint32_t rng = 0x9E3779B9u;
-	int turnVoct = 0;
+	int turnVoct = 0, spawnCh = 0;
 	double scan = 0.0, lastPpq = -1.0, nextFree = 0.0;
 	float recGain = 0.f, recStep = 0.001f;
 	float grainGain = 1.f, gainCoef = 0.001f;

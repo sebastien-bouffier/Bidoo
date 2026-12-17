@@ -82,6 +82,10 @@ struct PARTICULES : BidooModule {
 	bidoo::dsp::PulseClock clock;
 	dsp::SchmittTrigger clockIn, resetIn, trigIn;
 	dsp::PulseGenerator grainPulse;
+	dsp::PulseGenerator grainPulses[particules::kPolyMax];   // polyphonic outputs: one per channel
+	particules::PolyOut poly;
+	bool polyOut = false;   // right-click option (saved): L, R, GRAIN and ENV carry a channel per V/O channel, dry
+	int polyShown = 0;      // channels of the block being played (0: the mono outputs)
 	int clockPpqn = 4;
 	int detuneQuant = 0;
 	std::string fileName;   // the file loaded (shown), empty for the live buffer; under jobMutex
@@ -205,10 +209,10 @@ struct PARTICULES : BidooModule {
 		configInput(CLOCK_INPUT, "Clock");
 		configInput(RESET_INPUT, "Reset");
 		configInput(SCAN_INPUT, "Scan CV (5 V = full range)");
-		configOutput(GRAIN_OUTPUT, "Trigger on each grain");
-		configOutput(ENV_OUTPUT, "The newest grain's envelope (0 to 10 V)");
-		configOutput(L_OUTPUT, "Left");
-		configOutput(R_OUTPUT, "Right");
+		configOutput(GRAIN_OUTPUT, "Trigger on each grain (polyphonic option: a channel per V/O channel)");
+		configOutput(ENV_OUTPUT, "The newest grain's envelope (0 to 10 V; polyphonic option: a channel per V/O channel)");
+		configOutput(L_OUTPUT, "Left (polyphonic option: a channel per V/O channel, dry, without the reverb)");
+		configOutput(R_OUTPUT, "Right (polyphonic option: a channel per V/O channel, dry, without the reverb)");
 		configBypass(L_INPUT, L_OUTPUT);
 		configBypass(R_INPUT, R_OUTPUT);
 		updateClockName();
@@ -264,17 +268,52 @@ struct PARTICULES : BidooModule {
 		inR[pos] = std::isfinite(r) ? r : 0.f;
 
 		// what the block before gave
+		if (polyOut && polyShown > 0) {
+			const int n = polyShown;
+			if (!wasPoly)
+				grainPulse.reset();
+			for (int k = n; k < particules::kPolyMax; k++)   // channels no longer there: no ghost pulse when they come back
+				grainPulses[k].reset();
+			outputs[L_OUTPUT].setChannels(n);
+			outputs[R_OUTPUT].setChannels(n);
+			outputs[GRAIN_OUTPUT].setChannels(n);
+			outputs[ENV_OUTPUT].setChannels(n);
+			for (int k = 0; k < n; k++) {
+				outputs[L_OUTPUT].setVoltage(bidooSoftLimit(poly.l[k][pos] * kVolts), k);
+				outputs[R_OUTPUT].setVoltage(bidooSoftLimit(poly.r[k][pos] * kVolts), k);
+				if (poly.started[k][pos])
+					grainPulses[k].trigger(1e-3f);
+				outputs[GRAIN_OUTPUT].setVoltage(grainPulses[k].process(args.sampleTime) ? 10.f : 0.f, k);
+				outputs[ENV_OUTPUT].setVoltage(10.f * clamp(poly.env[k][pos], 0.f, 1.f), k);
+			}
+			wasPoly = true;
+		}
+		else {
+			processMono(args, wasPoly);
+			wasPoly = false;
+		}
+
+		if (++pos < B)
+			return;
+		pos = 0;
+		runBlock();
+	}
+
+	bool wasPoly = false;
+
+	void processMono(const ProcessArgs &args, bool leavingPoly) {
+		if (leavingPoly) {   // back to one channel, the pulses of the extra channels dropped
+			for (auto &g : grainPulses)
+				g.reset();
+			for (int o : {L_OUTPUT, R_OUTPUT, GRAIN_OUTPUT, ENV_OUTPUT})
+				outputs[o].setChannels(1);
+		}
 		outputs[L_OUTPUT].setVoltage(bidooSoftLimit(outL[pos] * kVolts));
 		outputs[R_OUTPUT].setVoltage(bidooSoftLimit(outR[pos] * kVolts));
 		if (started[pos])
 			grainPulse.trigger(1e-3f);
 		outputs[GRAIN_OUTPUT].setVoltage(grainPulse.process(args.sampleTime) ? 10.f : 0.f);
 		outputs[ENV_OUTPUT].setVoltage(10.f * clamp(env[pos], 0.f, 1.f));
-
-		if (++pos < B)
-			return;
-		pos = 0;
-		runBlock();
 	}
 
 	void runBlock() {
@@ -318,7 +357,11 @@ struct PARTICULES : BidooModule {
 			const float v = inputs[VOCT_INPUT].getVoltage(i);
 			voct[i] = std::isfinite(v) ? clamp(v, -5.f, 5.f) : 0.f;
 		}
-		engine.process(inL, inR, ppqs, blockRunning, blockBpm, trigs, voct, nv, c, outL, outR, started, env);
+		// polyphonic outputs: the channels of the block now computed play from the next sample on
+		const bool polyNow = polyOut;   // the UI thread may flip it: read once
+		poly.channels = polyNow ? clamp(nv, 1, particules::kPolyMax) : 0;
+		engine.process(inL, inR, ppqs, blockRunning, blockBpm, trigs, voct, nv, c, outL, outR, started, env, polyNow ? &poly : nullptr);
+		polyShown = poly.channels;
 		bpmNow = (float)blockBpm;
 		runningNow = blockRunning;
 	}
@@ -533,6 +576,7 @@ struct PARTICULES : BidooModule {
 		json_t *rootJ = BidooModule::dataToJson();
 		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn));
 		json_object_set_new(rootJ, "detuneQuant", json_integer(detuneQuant));
+		json_object_set_new(rootJ, "polyOut", json_boolean(polyOut));
 		json_object_set_new(rootJ, "fileName", json_string(shownName().c_str()));
 		return rootJ;
 	}
@@ -543,6 +587,8 @@ struct PARTICULES : BidooModule {
 			clockPpqn = clamp((int)json_integer_value(j), 1, 96);
 		if (json_t *j = json_object_get(rootJ, "detuneQuant"))
 			detuneQuant = clamp((int)json_integer_value(j), 0, 2);
+		if (json_t *j = json_object_get(rootJ, "polyOut"))
+			polyOut = json_is_true(j);
 		if (json_t *j = json_object_get(rootJ, "fileName")) {
 			std::lock_guard<std::mutex> lock(jobMutex);
 			const char *s = json_string_value(j);
@@ -781,6 +827,7 @@ struct PARTICULESWidget : BidooWidget {
 		menu->addChild(createMenuItem("Clear the buffer (back to the live input)", "", [=]() { m->clearBuffer(); }));
 		menu->addChild(new MenuSeparator);
 		menu->addChild(createMenuLabel("Grains"));
+		menu->addChild(createBoolPtrMenuItem("Polyphonic outputs (a channel per V/O channel, dry, without the reverb)", "", &m->polyOut));
 		menu->addChild(createIndexPtrSubmenuItem("Detune steps", {particules::kDetuneQuantNames[0], particules::kDetuneQuantNames[1], particules::kDetuneQuantNames[2]}, &m->detuneQuant));
 		static const int ppqns[8] = {1, 2, 4, 8, 12, 24, 48, 96};
 		menu->addChild(createIndexSubmenuItem("Clock pulses per beat", {"1", "2", "4 (16th notes)", "8", "12", "24 (MIDI clock)", "48", "96"},

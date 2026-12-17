@@ -3,6 +3,7 @@
 #include "BidooComponents.hpp"
 #include "dsp/resampler.hpp"
 #include "dsp/filter.hpp"
+#include "Svf.hpp"
 #include "dep/pffft/pffft.h"
 #include "bidoo-dsp/bidoo/dsp/filters/Filters.h"
 #include <atomic>
@@ -543,8 +544,9 @@ struct FLAME : BidooModule {
 			else
 				band.reset();
 		}
-		outputs[BAND_L_OUTPUT].setVoltage(bandL);
-		outputs[BAND_R_OUTPUT].setVoltage(bandR);
+		// a loud polyphonic cable sums to tens of volts: linear up to 8 V, then under 10 V
+		outputs[BAND_L_OUTPUT].setVoltage(bidooSoftLimit(bandL));
+		outputs[BAND_R_OUTPUT].setVoltage(bidooSoftLimit(bandR));
 	}
 };
 
