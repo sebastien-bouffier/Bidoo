@@ -16,9 +16,11 @@
 #include "../../core/Math.h"
 #include "../../core/Smoothing.h"
 #include "../../synth/ModPolarity.h"
+#include "../../synth/Envelope.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace bidoo::dsp::glitch
@@ -29,6 +31,27 @@ struct ModSettings
     double rateBeats = 1.0;  // LFO cycle length
     float depth = 0.0f;
     bool byDrive = false;    // depth scaled by the drive (the modulation grows as the knob is pushed)
+    // Extras (after the others; the defaults leave the LFO as it was)
+    float swing = 0.0f;      // 0..1: delays the odd steps of the step shapes (Euclid, Curve) by up to half a step
+    int snap = 0;            // 0 off; n: the value snaps to n levels each side of the centre
+    int steps = 8;           // step shapes: steps in the cycle, 1..32
+    int hits = 3;            // Euclid: hits among the steps
+    int rotate = 0;          // Euclid: the pattern's rotation in steps
+};
+
+// A slot's drawn envelope: up to Breakpoints::kMax points (a fixed array) over a length in beats, started by a
+// block (or the knob), by a note (Engine::noteOn) or by the slot's input rising over a level.
+struct DrawnSettings
+{
+    enum Trigger { Block = 0, Note = 1, Level = 2 };
+
+    bidoo::dsp::Breakpoints points; // sanitized by the caller
+    double lengthBeats = 4.0;
+    float depth = 0.0f;             // 0: not computed
+    bool byDrive = false;
+    bool loop = false;              // false: once, then its last value
+    int trigger = Block;
+    float level = 0.25f;            // Level: the envelope follower's value (linear) that starts it
 };
 
 // What one slot's parameters say for the coming block.
@@ -48,6 +71,7 @@ struct SlotSettings
     ModSettings lfo[2];
     float envAttackMs = 5.0f, envReleaseMs = 120.0f, envDepth = 0.0f;
     bool envByDrive = false;
+    DrawnSettings drawn;
 };
 
 // The dry / wet laws (Turnado's five): the dry and wet gains for a mix of 0..1.
@@ -116,15 +140,15 @@ struct Smooth
 // every step), whatever the host's buffer size.
 constexpr int kControl = 32;
 
-// The slot's input, kept for the few milliseconds an effect with latency (Texture, Cross Mod, Resonator, Modal) is
-// late, so that the slot's dry signal can be delayed by as much and the two stay in phase.
+// The slot's input, kept for the few milliseconds an effect with latency (Texture, Cross Mod, Resonator, Modal,
+// Pitch: the longest, 31 ms) is late, so that the slot's dry signal can be delayed by as much and the two stay in phase.
 class DryDelay
 {
 public:
     void prepare (double sampleRate)
     {
         int size = 1;
-        while (size < (int) (sampleRate * 0.02) + 2)
+        while (size < (int) (sampleRate * 0.04) + 2)
             size <<= 1;
         for (auto& b : buf)
             b.assign ((size_t) size, 0.0f);
@@ -147,6 +171,28 @@ public:
         pos = (pos + 1) & mask;
     }
 
+    // n samples at once (the same as n pushes)
+    void pushBlock (const float* l, const float* r, int n)
+    {
+        const int size = mask + 1;
+        if (n >= size)
+        {
+            pos = (pos + n - size) & mask; // the samples before the last `size` only move the write place
+            l += n - size;
+            r += n - size;
+            n = size;
+        }
+        const int first = jmin (n, size - pos);
+        std::copy (l, l + first, buf[0].data() + pos);
+        std::copy (r, r + first, buf[1].data() + pos);
+        if (first < n)
+        {
+            std::copy (l + first, l + n, buf[0].data());
+            std::copy (r + first, r + n, buf[1].data());
+        }
+        pos = (pos + n) & mask;
+    }
+
     // `delay` samples ago (0: the one pushed last)
     void read (int delay, float& l, float& r) const
     {
@@ -159,6 +205,29 @@ private:
     std::vector<float> buf[2];
     int mask = 0, pos = 0;
 };
+
+// Up to kBank envelope followers of the same input run together: each is the serial chain it always was, and the
+// chains are independent, so the processor works on all of them at once (the arithmetic of each is unchanged)
+constexpr int kBank = 9;
+inline void followBank (float* const* envs, const float* att, const float* rel, int count,
+                        const float* l, const float* r, int n)
+{
+    float e[kBank] {}, a[kBank] {}, d[kBank] {};
+    for (int k = 0; k < count; ++k)
+    {
+        e[k] = *envs[k];
+        a[k] = att[k];
+        d[k] = rel[k];
+    }
+    for (int i = 0; i < n; ++i)
+    {
+        const float x = jmax (std::abs (l[i]), std::abs (r[i]));
+        for (int k = 0; k < kBank; ++k)
+            e[k] += (x > e[k] ? a[k] : d[k]) * (x - e[k]);
+    }
+    for (int k = 0; k < count; ++k)
+        *envs[k] = e[k] < 1.0e-9f ? 0.0f : e[k];
+}
 
 // ---------------------------------------------------------------------------------------------
 class Slot
@@ -191,6 +260,9 @@ public:
         drive = target = env = 0.0f;
         sinceTrigger = 0;
         lastControl = 0;
+        levelTime = -1;
+        levelArmed = true;
+        drawnPos = -1.0f;
         freqLog = -1.0f;
         paramRampLeft = 0;
         for (auto* g : { &dryGain, &wetGain, &panL, &panR })
@@ -217,6 +289,9 @@ public:
         drive = target = env = 0.0f;
         sinceTrigger = 0;
         lastControl = 0;
+        levelTime = -1;
+        levelArmed = true;
+        drawnPos = -1.0f;
         freqLog = -1.0f;
         paramRampLeft = 0;
         for (auto* g : { &dryGain, &wetGain, &panL, &panR })
@@ -255,6 +330,8 @@ public:
     bool isSounding() const { return playing || fade > 0.0f; }
     const float* globals = nullptr;      // the global sources' values now, natural range (the engine's)
     const float* globalScales = nullptr; // and their depths
+    const int64_t* noteTime = nullptr;   // the last note's sample (the history's count), -1 before any
+    float getDrawnPos() const { return drawnPos; } // 0..1 through the drawn envelope, -1 while not running
     float getDrive() const { return playing ? drive : 0.0f; }
     float getTarget (int t) const { return live[t]; }
     float getMod (int m) const { return modNow[m]; }            // modulator m now, in its natural range (-1..1 or 0..1)
@@ -272,6 +349,8 @@ public:
     {
         if (! playing && fade <= 0.0f)
         {
+            if (control)
+                watchLevel (s.drawn, c.counter);
             follow (s, l, r, n); // the envelope follower listens all the time
             effect.listen (s.fx, s.base, l, r, n);
             for (int i = 0; i < n; ++i)
@@ -331,8 +410,11 @@ public:
                 fl[i] = l[i] * inFade;
                 fr[i] = r[i] * inFade;
             }
-            effL = fl;
-            effR = fr;
+            if (lastFx != Fx::Pitch && (lastFx < Fx::Freeze || lastFx > Fx::Corrupt)) // these recorded the input while resting: a ramp in it would be heard later
+            {
+                effL = fl;
+                effR = fr;
+            }
         }
         int done = 0;
         for (; done < n && paramRampLeft > 0; ++done)
@@ -438,11 +520,78 @@ public:
     }
 
 private:
+    // The step shapes (Euclid: a decaying pulse on each hit, -1 between; Curve: seeded random points joined by
+    // smooth ramps) with swing, and the snap of any shape.
+    float lfoExtra (const ModSettings& m, double cycles, float ph, int seed, int index) const
+    {
+        float v;
+        if (m.shape < 6)
+            v = lfoBase (m.shape, ph, cycles, seed, index);
+        else
+        {
+            const int n = jlimit (1, 32, m.steps);
+            const double x = (cycles - std::floor (cycles)) * n;
+            const double sw = (double) jlimit (0.0f, 1.0f, m.swing) * 0.5;
+            const double pair = std::floor (x * 0.5), pp = x - 2.0 * pair;
+            int i = (int) pair * 2;
+            double f;
+            if (pp < 1.0 + sw)
+                f = pp / (1.0 + sw);
+            else
+            {
+                ++i;
+                f = (pp - 1.0 - sw) / (1.0 - sw);
+            }
+            i = jmin (i, n - 1);
+            if ((n & 1) != 0 && i == n - 1)
+                f = pp; // an odd count's last step has no partner: it keeps its length
+            const float ff = (float) jlimit (0.0, 1.0, f);
+            if (m.shape == 6)
+            {
+                const int h = jlimit (0, n, m.hits);
+                const int k = (((i + m.rotate) % n) + n) % n;
+                v = ((k * h) % n < h) ? 1.0f - 2.0f * ff : -1.0f;
+            }
+            else
+            {
+                const int64_t base = (int64_t) std::floor (cycles) * n + i;
+                float a, b, c, d;
+                draw2 (seed, 600 + slot * 4 + index, base, a, b);
+                draw2 (seed, 600 + slot * 4 + index, base + 1, c, d);
+                const float t = ff * ff * (3.0f - 2.0f * ff);
+                v = 2.0f * (a + (c - a) * t) - 1.0f;
+            }
+        }
+        if (m.snap > 0)
+            v = std::round (v * (float) m.snap) / (float) m.snap;
+        return v;
+    }
+
+    float lfoBase (int shape, float ph, double cycles, int seed, int index) const
+    {
+        switch (shape)
+        {
+            case 1:  return 1.0f - 4.0f * std::abs (ph - 0.5f);
+            case 2:  return 2.0f * ph - 1.0f;
+            case 3:  return 1.0f - 2.0f * ph;
+            case 4:  return ph < 0.5f ? 1.0f : -1.0f;
+            case 5:
+            {
+                float a, b;
+                draw2 (seed, 16 + slot * 4 + index, (int64_t) std::floor (cycles), a, b);
+                return 2.0f * a - 1.0f;
+            }
+            default: return std::sin (ph * Pi<float>::twoPi);
+        }
+    }
+
     // An LFO's value (-1..1), `beats` after the slot was triggered (the knob or a block restarts it).
     float lfoValue (const ModSettings& m, double beats, int seed, int index) const
     {
         const double cycles = beats / jmax (1.0e-6, m.rateBeats);
         const float ph = (float) (cycles - std::floor (cycles));
+        if (m.shape >= 6 || m.snap > 0)
+            return lfoExtra (m, cycles, ph, seed, index);
         switch (m.shape)
         {
             case 1:  return 1.0f - 4.0f * std::abs (ph - 0.5f);     // triangle
@@ -459,10 +608,30 @@ private:
         }
     }
 
+public:
+    // The envelope follower's coefficients, worked out again only when the times or the rate changed (the same
+    // arithmetic as before: two std::exp per slot per control point were a good part of an idle slot's cost)
+    void followCoefs (const SlotSettings& s, float& att, float& rel)
+    {
+        if (s.envAttackMs != coefAttMs || sr != coefSr)
+        {
+            coefAttMs = s.envAttackMs;
+            coefAtt = 1.0f - std::exp (-1.0f / (float) (jmax (0.1f, s.envAttackMs) * 0.001 * sr));
+        }
+        if (s.envReleaseMs != coefRelMs || sr != coefSr)
+        {
+            coefRelMs = s.envReleaseMs;
+            coefRel = 1.0f - std::exp (-1.0f / (float) (jmax (1.0f, s.envReleaseMs) * 0.001 * sr));
+        }
+        coefSr = sr;
+        att = coefAtt;
+        rel = coefRel;
+    }
+
     void follow (const SlotSettings& s, const float* l, const float* r, int n)
     {
-        const float att = 1.0f - std::exp (-1.0f / (float) (jmax (0.1f, s.envAttackMs) * 0.001 * sr));
-        const float rel = 1.0f - std::exp (-1.0f / (float) (jmax (1.0f, s.envReleaseMs) * 0.001 * sr));
+        float att, rel;
+        followCoefs (s, att, rel);
         for (int i = 0; i < n; ++i)
         {
             const float x = jmax (std::abs (l[i]), std::abs (r[i]));
@@ -472,6 +641,23 @@ private:
             env = 0.0f;
     }
 
+    float coefAttMs = -1.0f, coefRelMs = -1.0f, coefAtt = 0.0f, coefRel = 0.0f;
+    double coefSr = 0.0;
+
+public:
+    // A slot that neither plays nor fades: the signal goes through it as it is (the engine runs the followers
+    // of such slots together, followBank)
+    bool isIdle() const { return ! playing && fade <= 0.0f; }
+    float& envelope() { return env; }
+    // the rest of an idle slot's block (its follower is run by the caller)
+    void idleRest (const SlotSettings& s, const float* l, const float* r, int n)
+    {
+        effect.listen (s.fx, s.base, l, r, n);
+        dryDelay.pushBlock (l, r, n);
+        sinceTrigger += n;
+    }
+
+private:
     // The targets now: knob + amount x curve(drive) + the modulators, 0..1.
     void computeTargets (const SlotSettings& s, const Clock& c, int seed)
     {
@@ -492,11 +678,12 @@ private:
         }
         mods[2] = env > 1.0e-5f ? jlimit (0.0f, 1.0f, (gainToDecibels (env) + 48.0f) / 48.0f) : 0.0f;
         scales[2] = s.envDepth * (s.envByDrive ? drive : 1.0f);
-        for (int m = kNumSlotMods; m < kNumMods; ++m)
+        for (int m = kNumSlotMods; m < kNumSlotMods + kNumGlobalMods; ++m)
         {
             mods[m] = globals != nullptr ? globals[m - kNumSlotMods] : 0.0f;
             scales[m] = globalScales != nullptr ? globalScales[m - kNumSlotMods] : 0.0f;
         }
+        computeDrawn (s.drawn, c, mods[kModDrawn], scales[kModDrawn]);
 
         for (int m = 0; m < kNumMods; ++m)
         {
@@ -517,6 +704,56 @@ private:
             p[k] = live[k];
     }
 
+    // The drawn envelope now (0..1) and its depth; 0 before its first trigger.
+    void computeDrawn (const DrawnSettings& d, const Clock& c, float& value, float& scale)
+    {
+        value = scale = 0.0f;
+        drawnPos = -1.0f;
+        if (d.depth <= 0.0f)
+        {
+            levelArmed = true;
+            return;
+        }
+        watchLevel (d, c.counter);
+        scale = d.depth * (d.byDrive ? drive : 1.0f);
+        int64_t since = sinceTrigger;
+        if (d.trigger == DrawnSettings::Note)
+        {
+            if (noteTime == nullptr || *noteTime < 0)
+                return;
+            since = jmax ((int64_t) 0, c.counter - *noteTime);
+        }
+        else if (d.trigger == DrawnSettings::Level)
+        {
+            if (levelTime < 0)
+                return;
+            since = c.counter - levelTime;
+        }
+        const double cycles = (double) since * c.beatsPerSample / jmax (1.0e-6, d.lengthBeats);
+        drawnPos = (float) (d.loop ? cycles - std::floor (cycles) : jmin (1.0, cycles));
+        value = d.points.valueAt (drawnPos);
+    }
+
+public:
+    // The level trigger, at every control point, playing or not (between blocks too): the input over the level
+    // starts the drawn envelope; it arms again 3 dB under.
+    void watchLevel (const DrawnSettings& d, int64_t counter)
+    {
+        if (d.depth <= 0.0f || d.trigger != DrawnSettings::Level)
+            return;
+        if (levelArmed && env > d.level)
+        {
+            levelTime = counter;
+            levelArmed = false;
+        }
+        else if (env < d.level * 0.708f)
+            levelArmed = true;
+    }
+
+private:
+    int64_t levelTime = -1;
+    bool levelArmed = true;
+    float drawnPos = -1.0f;
     double sr = 44100.0;
     int slot = 0;
     float fade = 0.0f, fadeStep = 0.01f;
@@ -633,6 +870,7 @@ public:
     void prepare (double sampleRate, int maxBlock = kChunk)
     {
         sr = sampleRate;
+        sideAttMs = sideRelMs = std::numeric_limits<float>::quiet_NaN(); // NaN: no value equals it, so the first use works them out
         monoRight.assign ((size_t) jmax (1, maxBlock), 0.0f);
         pendingScene = -1;
         pendingStart = pendingStop = pendingDue = false;
@@ -644,10 +882,13 @@ public:
             slots[s].prepare (sampleRate, s);
             slots[s].globals = globalMods;
             slots[s].globalScales = globalScales;
+            slots[s].noteTime = &noteTime;
         }
         scEnv = randomValue = 0.0f;
         flowWasDynamic = false;
         lastGlobalControl = 0;
+        noteTime = -1;
+        numNotesDue = 0;
         for (auto& g : globalMods)
             g = 0.0f;
         for (auto& g : globalScales)
@@ -686,6 +927,8 @@ public:
         scEnv = randomValue = 0.0f;
         flowWasDynamic = false;
         lastGlobalControl = 0;
+        noteTime = -1;
+        numNotesDue = 0;
         for (auto& g : globalMods)
             g = 0.0f;
         for (auto& g : globalScales)
@@ -740,6 +983,14 @@ public:
     void setDisplay (bool on) noexcept { display = on; }
 
     const History& getHistory() const { return history; }
+
+    // A note for the drawn envelopes triggered by notes, `pos` samples into the next block (in time order; at most
+    // kMaxNotes waiting, a later one then takes the last place). Audio thread, before process / processBlock.
+    void noteOn (int pos)
+    {
+        numNotesDue = jmin (numNotesDue + 1, kMaxNotes);
+        notesDue[numNotesDue - 1] = history.getWritten() + jmax (0, pos);
+    }
 
     // The play head position (beats) `i` samples into the next block, as process() will count it.
     double ppqAt (int i, const HostPosition& host, const EngineSettings& set) const
@@ -841,6 +1092,7 @@ public:
     std::atomic<float> liveMod[kNumSlots][kNumMods] {};      // each modulator now, natural range, per slot
     std::atomic<float> liveModScale[kNumSlots][kNumMods] {}; // and its depth
     std::atomic<float> liveLfoPhase[kNumSlots][2] {};     // the LFOs' position in their cycle, 0..1
+    std::atomic<float> liveDrawnPos[kNumSlots] {};        // the drawn envelope's position, 0..1, -1 while not running
     std::atomic<float> liveGlobal[3] {}; // the sidechain envelope, the random value, the step index (0..1, -1..1, 0..1)
 
 private:
@@ -885,6 +1137,22 @@ private:
             }
         }
     }
+
+    // The notes reached by now: the last one is the drawn envelopes' start.
+    void takeNotes (int64_t now)
+    {
+        int taken = 0;
+        while (taken < numNotesDue && notesDue[taken] <= now)
+            noteTime = notesDue[taken++];
+        if (taken > 0)
+        {
+            std::copy (notesDue + taken, notesDue + numNotesDue, notesDue);
+            numNotesDue -= taken;
+        }
+    }
+    static constexpr int kMaxNotes = 64;
+    int64_t notesDue[kMaxNotes] {}, noteTime = -1;
+    int numNotesDue = 0;
 
     struct BlockState
     {
@@ -955,6 +1223,7 @@ private:
             const bool control = c.counter % kControl == 0 || stepChanged;
             if (control)
                 updateGlobals (set, c, step, steps, div);
+            takeNotes (c.counter);
             if (stepChanged)
             {
                 // REC: the knobs in control write the step they start
@@ -1033,12 +1302,57 @@ private:
             lastStep = running ? step : -1;
 
             history.write (l + i, r + i, len);
-            followSidechain (set.global, sideL + i, sideR + i, len); // after the control point: the same at every buffer size
-            for (int position = 0; position < kNumSlots; ++position)
+            // the side chain follower, after the control point: the same at every buffer size. With no side chain it
+            // hears the input the first slots hear: it runs with theirs
+            bool sideDone = false;
+            for (int position = 0; position < kNumSlots;)
             {
                 const int s = set.dynamicFlow ? flow[position] : set.order[position];
+                if (slots[s].isIdle())
+                {
+                    // the run of idle slots from here: the signal goes through them unchanged
+                    int group[kNumSlots], count = 0;
+                    float* envs[kBank];
+                    float att[kBank], rel[kBank];
+                    int at = position;
+                    for (; at < kNumSlots && count < kNumSlots; ++at)
+                    {
+                        const int t = set.dynamicFlow ? flow[at] : set.order[at];
+                        if (! slots[t].isIdle())
+                            break;
+                        group[count] = t;
+                        envs[count] = &slots[t].envelope();
+                        if (control)
+                            slots[t].watchLevel (used[t]->drawn, c.counter); // before the followers run, as a playing slot
+                        slots[t].followCoefs (*used[t], att[count], rel[count]);
+                        ++count;
+                    }
+                    const bool withSide = position == 0 && scL == nullptr && scR == nullptr && count < kBank;
+                    if (withSide)
+                    {
+                        envs[count] = &scEnv;
+                        sideCoefs (set.global, att[count], rel[count]);
+                    }
+                    followBank (envs, att, rel, count + (withSide ? 1 : 0), l + i, r + i, len);
+                    sideDone = sideDone || withSide;
+                    if (position == 0 && ! withSide)
+                    {
+                        followSidechain (set.global, sideL + i, sideR + i, len);
+                        sideDone = true;
+                    }
+                    for (int g = 0; g < count; ++g)
+                        slots[group[g]].idleRest (*used[group[g]], l + i, r + i, len);
+                    position = at;
+                    continue;
+                }
+                if (! sideDone)
+                {
+                    followSidechain (set.global, sideL + i, sideR + i, len);
+                    sideDone = true;
+                }
                 const History& source = set.liveHistory != nullptr && set.liveSource[s] ? *set.liveHistory : history;
                 slots[s].process (*used[s], set.law, set.seed, source, c, l + i, r + i, len, control, sideL + i, sideR + i);
+                ++position;
             }
 
             i += len;
@@ -1099,6 +1413,7 @@ private:
             }
             for (int m = 0; m < 2; ++m)
                 liveLfoPhase[s][m].store (slots[s].getLfoPhase (m), rlx);
+            liveDrawnPos[s].store (slots[s].getDrawnPos(), rlx);
         }
         for (int k = 0; k < 3; ++k)
             liveGlobal[k].store (globalMods[k], rlx);
@@ -1137,10 +1452,27 @@ private:
         globalScales[2] = g.stepDepth;
     }
 
+    void sideCoefs (const GlobalSettings& g, float& att, float& rel)
+    {
+        if (g.scAttackMs != sideAttMs)
+        {
+            sideAttMs = g.scAttackMs;
+            sideAtt = 1.0f - std::exp (-1.0f / (float) (jmax (0.1f, g.scAttackMs) * 0.001 * sr));
+        }
+        if (g.scReleaseMs != sideRelMs)
+        {
+            sideRelMs = g.scReleaseMs;
+            sideRel = 1.0f - std::exp (-1.0f / (float) (jmax (1.0f, g.scReleaseMs) * 0.001 * sr));
+        }
+        att = sideAtt;
+        rel = sideRel;
+    }
+    float sideAttMs = std::numeric_limits<float>::quiet_NaN(), sideRelMs = std::numeric_limits<float>::quiet_NaN(), sideAtt = 0.0f, sideRel = 0.0f;
+
     void followSidechain (const GlobalSettings& g, const float* sl, const float* sr2, int n)
     {
-        const float att = 1.0f - std::exp (-1.0f / (float) (jmax (0.1f, g.scAttackMs) * 0.001 * sr));
-        const float rel = 1.0f - std::exp (-1.0f / (float) (jmax (1.0f, g.scReleaseMs) * 0.001 * sr));
+        float att, rel;
+        sideCoefs (g, att, rel);
         for (int i = 0; i < n; ++i)
         {
             const float x = jmax (std::abs (sl[i]), std::abs (sr2[i]));

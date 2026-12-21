@@ -14,10 +14,12 @@
 #include "EffectDefs.h"
 #include "../../core/Random.h"
 #include "../../delay/FractionalReads.h"
+#include "../../delay/GranularPitchShifter.h"
 #include "../../delay/HistoryTap.h"
 #include "../../delay/ModDelayLine.h"
 #ifndef BIDOO_DSP_GLITCH_LITE
 #include "SpectralDelay.h"
+#include "SpectralFx.h"
 #include "../../effects/mutable/CrossModulator.h"
 #include "../../effects/mutable/ModalFx.h"
 #include "../../effects/mutable/Resonator.h"
@@ -198,8 +200,12 @@ public:
                 b.prepare (tonalMax + 4);
         bidoo::dsp::KaiserBlepTables::get(); // built here, never on the audio thread (Ring)
         reverb.prepare (sampleRate);
+        pitchGuide.prepare (sampleRate);
+        pitchL.prepare (sampleRate);
+        pitchR.prepare (sampleRate);
 #ifndef BIDOO_DSP_GLITCH_LITE
         spectral.prepare (sampleRate);
+        spectralKit.prepare (sampleRate);
         texture.prepare (sampleRate, 512);
         crossMod.prepare (sampleRate, 512);
         resonator.prepare (sampleRate, 512);
@@ -223,6 +229,7 @@ public:
         repeatIndex = 0;
         repeatGain = 1.0f;
         tapLive = false;
+        headFresh = true; // Stretch, Varispeed: their heads again from the next sample
     }
 
     // After the slot's output went non-finite (Slot::process): every state back to silence, as a
@@ -233,9 +240,10 @@ public:
     {
         reset();
         clearTails();
-        tailsDue |= kDelayTail | kTonalTail | kReverbTail;
+        tailsDue |= kDelayTail | kTonalTail | kReverbTail | kPitchTail;
 #ifndef BIDOO_DSP_GLITCH_LITE
         spectral.clear();
+        spectralKit.clear();
         texture.reset();
         crossMod.reset();
         resonator.reset();
@@ -273,6 +281,20 @@ public:
                 tap.jump ((double) c.counter, 1.0, crossfadeFor (sliceLen));
                 break;
             }
+            case Fx::Pitch:
+                if (! continuing || activeFx != fx)
+                {
+                    useTail (kPitchTail);
+                    if (continuing) // another effect played: nothing was recorded meanwhile
+                    {
+                        pitchGuide.reset();
+                        pitchL.reset();
+                        pitchR.reset();
+                    }
+                    pitchGuide.setSemitones (pitchSemitones (p));
+                    pitchGuide.engage();
+                }
+                break;
             case Fx::Reverser:
                 segStart = c.counter;
                 segLen = 0.0; // starts a segment on the first sample
@@ -289,6 +311,11 @@ public:
             case Fx::Spectral:
                 if (! continuing)
                     spectral.clear(); // only this effect's frames (a second of them): not for every slot start
+                break;
+            case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
+            case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
+                if (! continuing || activeFx != fx)
+                    spectralKit.restart(); // on the input it has recorded
                 break;
             case Fx::Texture:
                 texture.trigger(); // a grain now, or the read point starts over. Its recording is not cleared: it listens while the slot rests
@@ -330,20 +357,43 @@ public:
             case Fx::CrossMod:  return crossMod.latencySamples() + (crossModType (p) == 6 ? crossMod.vocoderExtraLatencySamples() : 0);
             case Fx::Resonator: return resonator.latencySamples();
             case Fx::Modal:     return modal.latencySamples();
+            case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
+            case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
+                return spectralKit.latencySamples(); // one frame
 #endif
-            case Fx::Drive:     return stepValue (paramDef (fx, 0), p[0]) == 2 ? kDriveFoldLatency : 0;
+            // no delay while the shift is 0: the shifter passes its input through
+            case Fx::Pitch:     return std::abs (pitchSemitones (p)) > 0.01f ? (int) pitchGuide.latency() : 0;
+            case Fx::Drive:
+            {
+                const int curve = stepValue (paramDef (fx, 0), p[0]);
+                return isFoldCurve (curve) ? kDriveFoldLatency : curve == kDriveDegrade ? kDriveDegradeLatency : 0;
+            }
             default:            return 0;
         }
     }
 
     // A slot at rest: Texture keeps recording what comes in, so that the next block has something
     // to play; record only (Texture::listen: nothing is synthesised while nobody hears it). `base`
-    // is the slot's P1..P5 knobs.
+    // is the slot's P1..P5 knobs. Pitch records too, so that its block is heard from the first sample.
     void listen (Fx fx, const float* base, const float* inL, const float* inR, int n)
     {
+        if (fx == Fx::Pitch)
+        {
+            useTail (kPitchTail); // a clear still due (after a reset) comes before the recording
+            for (int i = 0; i < n; ++i)
+            {
+                pitchGuide.feed (0.5f * (inL[i] + inR[i]));
+                pitchL.feed (inL[i]);
+                pitchR.feed (inR[i]);
+            }
+            return;
+        }
 #ifdef BIDOO_DSP_GLITCH_LITE
         (void) fx; (void) base; (void) inL; (void) inR; (void) n;
 #else
+        if (isSpectralKit (fx))
+            return spectralKit.feed (inL, inR, n); // so that its block is heard from the first sample
+        spectralKit.forget();
         if (fx != Fx::Texture)
             return;
         const NoiseScope noiseScope (noise);
@@ -361,6 +411,8 @@ public:
     {
 #ifndef BIDOO_DSP_GLITCH_LITE
         const NoiseScope noiseScope (noise);
+        if (! isSpectralKit (fx))
+            spectralKit.forget(); // what it recorded is not what comes before its next block
 #endif
         switch (fx)
         {
@@ -369,6 +421,9 @@ public:
             case Fx::Slicer:   slicer (p, seed, slot, h, c, outL, outR, n); break;
             case Fx::Gate:     gate (p, c, inL, inR, outL, outR, n); break;
             case Fx::Tape:     tape (p, h, c, outL, outR, n); break;
+            case Fx::Stretch:  stretch (p, h, c, outL, outR, n); break;
+            case Fx::Varispeed: varispeed (p, h, c, outL, outR, n); break;
+            case Fx::Pitch:    pitch (p, inL, inR, outL, outR, n); break;
             case Fx::Grain:    grain (p, seed, slot, h, c, outL, outR, n); break;
             case Fx::Crush:    crush (p, inL, inR, outL, outR, n); break;
             case Fx::Drive:    drive (p, inL, inR, outL, outR, n); break;
@@ -391,6 +446,10 @@ public:
             case Fx::CrossMod:  crossModFx (p, inL, inR, scL != nullptr ? scL : inL, scR != nullptr ? scR : inR, outL, outR, n); break;
             case Fx::Resonator: resonatorFx (p, inL, inR, outL, outR, n); break;
             case Fx::Modal:     modalFx (p, inL, inR, outL, outR, n); break;
+            case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
+            case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
+                spectralKitFx (fx, p, seed, slot, c, inL, inR, outL, outR, n);
+                break;
 #endif
             default:
                 std::copy (inL, inL + n, outL);
@@ -409,7 +468,7 @@ private:
     // whatever its effect; the output is the same.
     void clearTails()
     {
-        tailsDue |= tailsDirty;
+        tailsDue |= tailsDirty & ~kPitchTail; // Pitch's buffers hold what came in while the slot rested (listen)
         delayTime = -1.0;
         toneL = toneR = 0.0f;
         svf.reset();
@@ -439,10 +498,13 @@ private:
             a.reset();
         for (auto& o : driveOs)
             o.reset();
+        clearDegrade();
+        for (auto& f : dualSvf)
+            f.reset();
         ringPhase[0] = ringPhase[1] = 0.0;
     }
 
-    enum Tail { kDelayTail = 1, kTonalTail = 2, kReverbTail = 4 };
+    enum Tail { kDelayTail = 1, kTonalTail = 2, kReverbTail = 4, kPitchTail = 8 };
 
     // An effect about to use one of the big buffers: cleared first if a start from silence asked for it.
     void useTail (Tail t)
@@ -462,6 +524,13 @@ private:
                     break;
                 case kReverbTail:
                     reverb.reset();
+                    reverbLoLp[0] = reverbLoLp[1] = reverbLoHold[0] = reverbLoHold[1] = 0.0f;
+                    reverbLoPhase = 1.0f;
+                    break;
+                case kPitchTail:
+                    pitchGuide.reset();
+                    pitchL.reset();
+                    pitchR.reset();
                     break;
             }
             tailsDue &= ~t;
@@ -512,6 +581,197 @@ private:
             l[i] = a * g;
             r[i] = b * g;
             tapePos = jmin ((double) now + 1.0, tapePos + rate);
+        }
+    }
+
+    // ---- Stretch: overlapping grains whose source moves Amount times slower than the output ----
+    // Each new grain starts where the signal best continues the one before it (a short correlation
+    // search around the nominal place, as WSOLA does), so periodic material keeps its phase. With
+    // Amount 1 and no Pitch the two grains read the same samples: the input comes out as it is.
+    void stretch (const float* p, const History& h, const Clock& c, float* l, float* r, int n)
+    {
+        const auto fx = Fx::Stretch;
+        const double amount = jmax (1.0, (double) rangeValue (paramDef (fx, 0), p[0]));
+        const int half = jmax (16, (int) (rangeValue (paramDef (fx, 1), p[1]) * 0.0005f * (float) sr));
+        const double rate = semitonesToRatio (semitoneValue (paramDef (fx, 2), p[2]));
+        const double loop = jmax (64.0, lengthBeats (paramDef (fx, 3), p[3]) * c.samplesPerBeat);
+        for (int i = 0; i < n; ++i)
+        {
+            const int64_t now = c.counter + i;
+            if (headFresh)
+            {
+                headFresh = false;
+                headStart = now;
+                cur = 0;
+                stretchWait = 0;
+                stretchGrain[0] = stretchGrain[1] = { (double) now, 0, 0, 0 };
+            }
+            if (stretchWait <= 0)
+            {
+                const bool first = stretchGrain[cur].len == 0;
+                const bool again = (double) (now - headStart) >= loop;
+                if (again)
+                    headStart = now;
+                // it rises while the grain before falls (as long as that was to last, whatever Grain says now)
+                const int rise = first ? half : stretchGrain[cur].len - stretchGrain[cur].age;
+                // where a grain may start without its end passing the input
+                const double latest = (double) now - jmax (0.0, rate - 1.0) * (rise + half);
+                double pos = jmin (latest, (double) headStart + (double) (now - headStart) / amount);
+                if (first) // the grain before it, at full level, on the same samples
+                    stretchGrain[cur] = { pos, 0, half, 0 };
+                else if (! again)
+                    pos = lineUp (h, now, stretchGrain[cur].pos, pos, latest, half);
+                cur = 1 - cur;
+                stretchGrain[cur] = { pos, 0, rise + half, rise };
+                stretchWait = rise;
+            }
+            l[i] = r[i] = 0.0f;
+            for (auto& g : stretchGrain)
+            {
+                if (g.age >= g.len)
+                    continue;
+                const float at = g.age < g.rise ? (float) g.age / (float) g.rise
+                                                : (float) (g.len - g.age) / (float) (g.len - g.rise);
+                const float win = std::sin (at * 0.5f * Pi<float>::pi);
+                float a, b;
+                readHistory (h, g.pos, rate, rate, now, a, b);
+                l[i] += a * win * win;
+                r[i] += b * win * win;
+                g.pos += rate;
+                ++g.age;
+            }
+            --stretchWait;
+        }
+    }
+
+    // The start near `nominal` (8 ms either side, never past `latest`) whose samples best match those
+    // at `natural`, where the grain before would go on: a coarse search on a 6 kHz grid of lags and
+    // samples, then every lag around the best one.
+    double lineUp (const History& h, int64_t now, double natural, double nominal, double latest, int half) const
+    {
+        if (std::abs (nominal - natural) < 1.0)
+            return natural;
+        const int search = (int) (0.008 * sr);
+        const int step = jmax (1, (int) (sr / 6000.0));
+        const double from = std::floor (natural), centre = std::floor (nominal);
+        // only samples that already exist are compared (a read past now holds the newest one)
+        const int count = jmin (jmin (kLineUp, half / step), (int) (((double) now - from) / step) + 1);
+        if (count < 8)
+            return nominal;
+        const double limit = jmin (latest, (double) now - (count - 1) * step);
+        float ref[kLineUp];
+        const auto mono = [&h, now] (double pos) {
+            float a, b;
+            h.read (pos, now, a, b);
+            return a + b;
+        };
+        for (int k = 0; k < count; ++k)
+            ref[k] = mono (from + k * step);
+        const auto score = [&] (int lag) {
+            float corr = 0.0f, energy = 1.0e-9f;
+            for (int k = 0; k < count; ++k)
+            {
+                const float v = mono (centre + lag + k * step);
+                corr += v * ref[k];
+                energy += v * v;
+            }
+            return corr / std::sqrt (energy);
+        };
+        int best = 0;
+        float bestScore = centre <= limit ? score (0) : -1.0e30f;
+        const auto attempt = [&] (int lag) {
+            if (centre + lag > limit)
+                return;
+            const float s = score (lag);
+            if (s > bestScore)
+            {
+                bestScore = s;
+                best = lag;
+            }
+        };
+        for (int lag = step; lag <= search; lag += step)
+        {
+            attempt (-lag);
+            attempt (lag);
+        }
+        const int coarse = best;
+        for (int d = 1; d < step; ++d)
+        {
+            attempt (coarse - d);
+            attempt (coarse + d);
+        }
+        return jmin (latest, centre + best + (natural - from));
+    }
+
+    // ---- Varispeed: the read head ramps to Speed, and starts again from now every Loop ----
+    void varispeed (const float* p, const History& h, const Clock& c, float* l, float* r, int n)
+    {
+        const auto fx = Fx::Varispeed;
+        const double speed = (double) rangeValue (paramDef (fx, 0), p[0]) * 0.01;
+        const double ramp = jmax (64.0, lengthBeats (paramDef (fx, 1), p[1]) * c.samplesPerBeat);
+        const double loop = jmax (64.0, lengthBeats (paramDef (fx, 3), p[3]) * c.samplesPerBeat);
+        // faster than the input: the head starts far enough back to stay behind it for one loop
+        const double back = jmax (0.0, speed - 1.0) * loop;
+        for (int i = 0; i < n; ++i)
+        {
+            const int64_t now = c.counter + i;
+            if (headFresh)
+            {
+                headFresh = false;
+                headStart = now;
+                varPos = (double) now - back;
+                varFade = 0;
+            }
+            else if ((double) (now - headStart) >= loop)
+            {
+                headStart = now;
+                oldPos = varPos; // the head so far fades out at the speed it had
+                oldRate = varRate;
+                varFade = varFadeLen = crossfadeFor (loop);
+                varPos = (double) now - back;
+            }
+            varRate = 1.0 + (speed - 1.0) * curved ((float) ((double) (now - headStart) / ramp), p[2]);
+            float a, b;
+            readHead (h, varPos, varRate, now, a, b);
+            if (varFade > 0)
+            {
+                float oa, ob;
+                readHead (h, oldPos, oldRate, now, oa, ob);
+                const float x = (float) varFade / (float) varFadeLen;
+                const float g = x * x * (3.0f - 2.0f * x);
+                a += g * (oa - a);
+                b += g * (ob - b);
+                --varFade;
+            }
+            l[i] = a;
+            r[i] = b;
+        }
+    }
+
+    // One sample from a head that then moves on; caught up with the input it moves one sample per sample
+    static void readHead (const History& h, double& pos, double rate, int64_t now, float& a, float& b)
+    {
+        const double step = rate > 1.0 ? jmin (rate, (double) now + 1.0 - pos) : rate;
+        readHistory (h, pos, rate, step, now, a, b);
+        pos = jmin ((double) now + 1.0, pos + rate);
+    }
+
+    // ---- Pitch: GranularPitchShifter, both channels on the grains of their mid ----
+    static float pitchSemitones (const float* p)
+    {
+        return (float) semitoneValue (paramDef (Fx::Pitch, 0), p[0]) + 0.01f * std::round (rangeValue (paramDef (Fx::Pitch, 1), p[1]));
+    }
+
+    void pitch (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
+    {
+        useTail (kPitchTail);
+        pitchGuide.setSemitones (pitchSemitones (p));
+        for (int i = 0; i < n; ++i)
+        {
+            const float a = inL[i], b = inR[i];
+            pitchGuide.track (0.5f * (a + b));
+            l[i] = pitchL.follow (pitchGuide, a);
+            r[i] = pitchR.follow (pitchGuide, b);
         }
     }
 
@@ -587,6 +847,63 @@ private:
     // above Nyquist is taken down, for half a sample of delay); Fold, whose partials reach far
     // higher, also runs at twice the rate. tanh's antiderivative (log cosh) is read from bidoo-dsp's
     // table (shaping/AdaaTanhTable.h, 128 segments per unit on [0, 10]: no exp or log per sample).
+    void clearDegrade()
+    {
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            degradeBlep[ch].reset();
+            degradePrev[ch] = degradeHeld[ch] = 0.0f;
+        }
+        degradePhase = 1.0;
+    }
+
+    // The Degrade curve: a soft clip, then a sample-rate hold (40 kHz down to 2 kHz) and fewer
+    // bits (16 down to 6). The hold's and the quantiser's steps are band-limited (KaiserBlep), so
+    // what folds is only what sampling below the input's band folds, the effect's sound.
+    void degrade (float amount, float gain, float tone, float dcCoeff, const float* inL, const float* inR,
+                  float* l, float* r, int n)
+    {
+        using namespace bidoo::dsp;
+        const double a = (double) jlimit (0.0f, 1.0f, amount);
+        const double inc = std::min (1.0, 40000.0 * std::pow (0.05, a) / sr);
+        const float levels = std::exp2 (15.0f - 10.0f * (float) a), step = 1.0f / levels;
+        float* outs[2] = { l, r };
+        const float* ins[2] = { inL, inR };
+        float* tones[2] = { &toneL, &toneR };
+        const AdaaTanhTable<128> shape;
+        double phase = degradePhase;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            auto& state = driveAdaa[ch];
+            auto& blep = degradeBlep[ch];
+            phase = degradePhase;
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = (float) adaa<1> (state, (double) (ins[ch][i] * gain), shape);
+                blep.advance();
+                phase += inc;
+                if (phase >= 1.0)
+                {
+                    phase -= 1.0;
+                    const float d = (float) jlimit (0.0, 1.0, phase / inc); // samples since the instant
+                    const float v = x + (degradePrev[ch] - x) * d;
+                    const float q = std::round (v * levels) * step;
+                    blep.step (q - degradeHeld[ch], std::min (d, 0.999999f));
+                    degradeHeld[ch] = q;
+                }
+                degradePrev[ch] = x;
+                blep.push (degradeHeld[ch]);
+                const float y = blep.pull() * 0.8f;
+                const float dc = y - dcIn[ch] + dcCoeff * dcOut[ch];
+                dcIn[ch] = y;
+                dcOut[ch] = dc;
+                *tones[ch] += tone * (dc - *tones[ch]);
+                outs[ch][i] = *tones[ch];
+            }
+        }
+        degradePhase = phase;
+    }
+
     void drive (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
     {
         using namespace bidoo::dsp;
@@ -600,9 +917,11 @@ private:
             // another curve (or another rate for Fold): the antiderivative kept for the last input is the old curve's
             for (auto& s : driveAdaa)
                 s.primed = 0.0;
-            if ((curve == 2) != (driveCurve == 2))
+            if (isFoldCurve (curve) != isFoldCurve (driveCurve))
                 for (auto& o : driveOs)
                     o.reset();
+            if (curve == kDriveDegrade)
+                clearDegrade();
             driveCurve = curve;
         }
         float* outs[2] = { l, r };
@@ -631,6 +950,15 @@ private:
         switch (curve)
         {
             case 0:  run (AdaaHardClip {}, 1); break;
+            case 4:  run (AdaaRationalSigmoidTable {}, 1); break; // x / (1 + |x|)
+            case 5:  // two tanh of different heights: a tube's lopsided knee
+            {
+                using Half = AdaaScaled<AdaaTanhTable<128>>;
+                run (AdaaAsymmetric<Half, Half> (Half (0.7, 1.0 / 0.7), Half (1.3, 1.0 / 1.3)), 1);
+                break;
+            }
+            case 6:  run (AdaaTriFold {}, kDriveFoldFactor); break;
+            case kDriveDegrade: degrade (p[3], gain, tone, dcCoeff, inL, inR, l, r, n); break;
             case 2:  run (AdaaScaled<AdaaSine> (1.0, Pi<double>::halfPi), kDriveFoldFactor); break;
             case 3:  run (AdaaBiased<AdaaTanhTable<128>> (0.5), 1); break; // tanh (x + 0.5) - tanh (0.5)
             default: run (AdaaTanhTable<128> {}, 1); break;
@@ -705,12 +1033,64 @@ private:
     }
 
     // ---- Filter: resonant low / high / band pass, notch, or a comb tuned to the cutoff ----
+    // HP+LP: a high pass at Cutoff into a low pass at LP Cut; 24 dB: two sections each (Butterworth
+    // at no resonance, the second one resonant)
+    void dualFilter (bool steep, float hp, float lp, float reso, const float* inL, const float* inR,
+                     float* l, float* r, int n)
+    {
+        const float q = reso * reso * 13.0f;
+        const float q0 = steep ? 0.5412f : 0.7071f + q, q1 = 1.3066f + q;
+        dualSvf[0].set (hp, q0, sr);
+        dualSvf[1].set (lp, q0, sr);
+        if (steep)
+        {
+            dualSvf[2].set (hp, q1, sr);
+            dualSvf[3].set (lp, q1, sr);
+        }
+        float* outs[2] = { l, r };
+        const float* ins[2] = { inL, inR };
+        for (int i = 0; i < n; ++i)
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float v = dualSvf[1].tick (ch, dualSvf[0].tick (ch, ins[ch][i], 2), 1);
+                if (steep)
+                    v = dualSvf[3].tick (ch, dualSvf[2].tick (ch, v, 2), 1);
+                outs[ch][i] = v;
+            }
+    }
+
     void filterFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
     {
         const auto fx = Fx::Filter;
         const int type = stepValue (paramDef (fx, 0), p[0]);
         const float cutoff = rangeValue (paramDef (fx, 1), p[1]);
         const float reso = p[2];
+        // sections that did not run in the last block start from silence, not from an old ring
+        const int sections = type == 5 ? 2 : type == 6 ? 4 : 0;
+        for (int k = dualSections; k < sections; ++k)
+            dualSvf[k].reset();
+        dualSections = sections;
+        if (type >= 8 && ! formantType)
+            for (auto& f : formant)
+                f.reset();
+        formantType = type >= 8;
+        if (type == 5 || type == 6)
+        {
+            combDelay = -1.0;
+            dualFilter (type == 6, cutoff, rangeValue (paramDef (fx, 3), p[3]), reso, inL, inR, l, r, n);
+            return;
+        }
+        if (type >= 8)
+        {
+            // Cutoff walks through the vowels A, E, I, O, U (B: a higher voice's)
+            static const float table[2][5][3] = { { { 730, 1090, 2440 }, { 530, 1840, 2480 }, { 270, 2290, 3010 },
+                                                    { 570, 840, 2410 }, { 300, 870, 2240 } },
+                                                  { { 850, 1220, 2810 }, { 610, 2330, 2990 }, { 310, 2790, 3310 },
+                                                    { 590, 920, 2710 }, { 370, 950, 2670 } } };
+            combDelay = -1.0;
+            formants (table[type - 8], jlimit (0.0f, 1.0f, p[1]) * 4.0f, 1.0f, 2.0f + reso * reso * 18.0f, inL, inR, l, r, n);
+            return;
+        }
         if (type < 4)
         {
             svf.set (cutoff, 0.5f + reso * reso * 14.0f, sr);
@@ -724,7 +1104,9 @@ private:
         }
         useTail (kDelayTail);
         const double d = jlimit (2.0, (double) delayMax, sr / cutoff);
-        const float fb = reso * 0.97f;
+        // Comb minus: the feedback inverted (resonances at the odd multiples of half the cutoff)
+        const float fb = type == 7 ? reso * -0.97f : reso * 0.97f;
+        const float level = 1.0f - std::abs (fb) * 0.5f;
         if (combDelay < 0.0 || std::abs (d - combDelay) < 1.0e-4)
             combDelay = d;
         const bool gliding = combDelay != d;
@@ -747,8 +1129,8 @@ private:
                 y[ch] = (ch == 0 ? inL[i] : inR[i]) + fb * tap.read (delayLine[ch]);
                 delayLine[ch].push (y[ch]);
             }
-            l[i] = y[0] * (1.0f - fb * 0.5f);
-            r[i] = y[1] * (1.0f - fb * 0.5f);
+            l[i] = y[0] * level;
+            r[i] = y[1] * level;
         }
     }
 
@@ -836,17 +1218,12 @@ private:
         }
     }
 
-    // ---- Vowel: three band passes on the formants of A, E, I, O, U (gliding between them) ----
-    void vowel (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
+    // The formant bank of Vowel and of the Filter's formant types: table[vowel][formant], v = 0..4
+    void formants (const float (*table)[3], float v, float shift, float q, const float* inL, const float* inR,
+                   float* l, float* r, int n)
     {
-        const auto fx = Fx::Vowel;
-        static const float table[5][3] = { { 730, 1090, 2440 }, { 530, 1840, 2480 }, { 270, 2290, 3010 },
-                                           { 570, 840, 2410 }, { 300, 870, 2240 } };
-        const float v = rangeValue (paramDef (fx, 0), p[0]);
         const int a = jlimit (0, 4, (int) v), b = jmin (4, a + 1);
         const float t = v - (float) a;
-        const float shift = (float) semitonesToRatio (semitoneValue (paramDef (fx, 2), p[2]));
-        const float q = 2.0f + p[1] * p[1] * 18.0f;
         static const float gains[3] = { 1.0f, 0.7f, 0.45f };
         for (int k = 0; k < 3; ++k)
             formant[k].set ((table[a][k] + (table[b][k] - table[a][k]) * t) * shift, q, sr);
@@ -861,6 +1238,18 @@ private:
             l[i] = yl * q * 0.9f; // narrow bands pass little: brought back to about the input's level
             r[i] = yr * q * 0.9f;
         }
+    }
+
+    // ---- Vowel: three band passes on the formants of A, E, I, O, U (gliding between them) ----
+    void vowel (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
+    {
+        const auto fx = Fx::Vowel;
+        static const float table[5][3] = { { 730, 1090, 2440 }, { 530, 1840, 2480 }, { 270, 2290, 3010 },
+                                           { 570, 840, 2410 }, { 300, 870, 2240 } };
+        const float v = rangeValue (paramDef (fx, 0), p[0]);
+        const float shift = (float) semitonesToRatio (semitoneValue (paramDef (fx, 2), p[2]));
+        const float q = 2.0f + p[1] * p[1] * 18.0f;
+        formants (table, v, shift, q, inL, inR, l, r, n);
     }
 
     // ---- Reactor: a transient starts a loop of what follows it (from the history), played Repeats
@@ -1083,6 +1472,37 @@ private:
     // (It replaced Reverb, a Freeverb: Size keeps the same reverb times through
     // rt60FromCombRoom, Damp the same share of dark; the wet is at the classic level. The dry stays at the
     // input's level, as Delay's does: the classic doubled dry made a slot 6 dB louder at full mix.)
+    // LoFi: the reverb's wet only (the dry stays clean) goes through a one-pole low pass at 5 kHz, is held
+    // at a quarter of the 44.1 kHz rate (about 11 kHz, kept in time at any rate) and quantised on a
+    // square-root (companded) scale to 6 bits: the tail grows gritty as it fades and cuts out near -72 dB
+    // as a sampler's does. No random numbers: the render is repeatable.
+    void reverbLofi (float* wl, float* wr, int m)
+    {
+        const float a = 1.0f - std::exp (-6.2831853f * 5000.0f / (float) sr);
+        const float step = jmin (1.0f, 11025.0f / (float) sr);
+        constexpr float levels = 32.0f; // 6 bits, signed
+        auto crushOne = [&] (float x)
+        {
+            const float c = std::copysign (std::sqrt (std::abs (x)), x);
+            const float q = std::round (c * levels) / levels;
+            return q * std::abs (q);
+        };
+        for (int k = 0; k < m; ++k)
+        {
+            reverbLoLp[0] += a * (wl[k] - reverbLoLp[0]);
+            reverbLoLp[1] += a * (wr[k] - reverbLoLp[1]);
+            reverbLoPhase += step;
+            if (reverbLoPhase >= 1.0f)
+            {
+                reverbLoPhase -= 1.0f;
+                reverbLoHold[0] = crushOne (reverbLoLp[0]);
+                reverbLoHold[1] = crushOne (reverbLoLp[1]);
+            }
+            wl[k] = reverbLoHold[0];
+            wr[k] = reverbLoHold[1];
+        }
+    }
+
     void reverbFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
     {
         const auto fx = Fx::Reverb;
@@ -1093,12 +1513,15 @@ private:
         rp.size = 0.3 + 0.4 * room;
         rp.width = p[2];
         rp.freeze = stepValue (paramDef (fx, 3), p[3]) == 1;
+        const bool lofi = stepValue (paramDef (fx, 4), p[4]) == 1;
         useTail (kReverbTail);
         for (int i = 0; i < n; i += 256)
         {
             const int m = std::min (256, n - i);
             float wl[256], wr[256];
             reverb.process (inL + i, inR + i, wl, wr, m, rp);
+            if (lofi)
+                reverbLofi (wl, wr, m);
             for (int k = 0; k < m; ++k)
             {
                 l[i + k] = inL[i + k] + wl[k] * 0.9f;
@@ -1108,6 +1531,34 @@ private:
     }
 
 #ifndef BIDOO_DSP_GLITCH_LITE
+    // ---- Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt: the knobs in the units SpectralFx takes ----
+    static bool isSpectralKit (Fx fx) { return fx >= Fx::Freeze && fx <= Fx::Corrupt; }
+
+    void spectralKitFx (Fx fx, const float* p, int seed, int slot, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n)
+    {
+        const auto samples = [&] (int i) { return (float) (lengthBeats (paramDef (fx, i), p[i]) * c.samplesPerBeat); };
+        const auto value = [&] (int i) { return rangeValue (paramDef (fx, i), p[i]); };
+        SpectralFx::Params s;
+        auto kind = SpectralFx::Kind::Freeze;
+        switch (fx)
+        {
+            case Fx::Freeze:  s = { samples (0), p[1], p[2], 0.0f }; break;
+            case Fx::Smear:   kind = SpectralFx::Kind::Smear; s = { value (0), p[1], p[2], 0.0f }; break;
+            case Fx::Scatter: kind = SpectralFx::Kind::Scatter; s = { samples (0), samples (1), p[2], p[3] }; break;
+            case Fx::Spread:
+                kind = SpectralFx::Kind::Spread;
+                s = { p[0], (float) countValue (paramDef (fx, 1), p[1]), value (2), p[3] };
+                break;
+            case Fx::Twist:   kind = SpectralFx::Kind::Twist; s = { value (0), value (1), 0.0f, 0.0f }; break;
+            case Fx::Cascade:
+                kind = SpectralFx::Kind::Cascade;
+                s = { samples (0), std::pow (2.0f, (float) semitoneValue (paramDef (fx, 1), p[1]) / 12.0f), p[2], p[3] };
+                break;
+            default:          kind = SpectralFx::Kind::Corrupt; s = { p[0], p[1], p[2], samples (3) }; break;
+        }
+        spectralKit.process (kind, s, (int) ((uint32_t) seed * 31u + (uint32_t) slot), inL, inR, l, r, n);
+    }
+
     // ---- Texture: the recording of the input played back as grains, a stretch, a looping delay or a spectral smear ----
     void textureFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
     {
@@ -1360,6 +1811,20 @@ private:
     double tapePos = 0.0;
     double grainPos[2] {}, grainRate[2] { 1.0, 1.0 };
     int grainLeft[2] {}, grainLen[2] { 1, 1 }, grainWait[2] {};
+
+    // Stretch and Varispeed (their own state: set on the first sample after reset)
+    static constexpr int kLineUp = 96; // samples compared per lag at most
+    struct StretchGrain
+    {
+        double pos;
+        int age, len, rise; // samples: up over rise, then down over len - rise
+    };
+    StretchGrain stretchGrain[2] {};
+    int stretchWait = 0, cur = 0, varFade = 0, varFadeLen = 1;
+    bool headFresh = true;
+    int64_t headStart = 0;
+    double varPos = 0.0, varRate = 1.0, oldPos = 0.0, oldRate = 1.0;
+    bidoo::dsp::GranularPitchShifter pitchGuide, pitchL, pitchR;
     int64_t grainIndex = 0;
     // Crush, Drive, Ring
     float crushPhase = 1.0f, holdL = 0.0f, holdR = 0.0f;
@@ -1368,6 +1833,12 @@ private:
     // at 0.040) delay it by about 3.07 samples at any rate, ADAA by a quarter more (half a sample of
     // the doubled rate); the slot delays its dry by the whole samples.
     static constexpr int kDriveFoldFactor = 2, kDriveFoldLatency = 3;
+    static constexpr int kDriveDegrade = 7, kDriveDegradeLatency = bidoo::dsp::KaiserBlepCorrector::kHalf;
+    // Fold and Tri fold run at twice the rate
+    static constexpr bool isFoldCurve (int curve) { return curve == 2 || curve == 6; }
+    bidoo::dsp::KaiserBlepCorrector degradeBlep[2];
+    float degradePrev[2] {}, degradeHeld[2] {};
+    double degradePhase = 1.0;
     bidoo::dsp::AdaaState driveAdaa[2];
     bidoo::dsp::IirShaperOversampler<> driveOs[2];
     int driveCurve = -1;
@@ -1378,7 +1849,11 @@ private:
     double combDelay = -1.0, combGlide = 0.004; // the comb's length now (samples; below 0: none yet), its glide per sample
     double delayTime = -1.0;
     Svf svf;
+    Svf dualSvf[4]; // the HP+LP types: HP, LP, and the second HP and LP of 24 dB
+    int dualSections = 0;     // of dualSvf, run by the last block
+    bool formantType = false; // the last block was a Formant type
     bidoo::dsp::reverb::FdnEcoReverb reverb;
+    float reverbLoLp[2] {}, reverbLoHold[2] {}, reverbLoPhase = 1.0f; // the LoFi mode
     // Flanger, Phaser (their LFO), Vowel
     double modPhase = 0.0;
     float allpass[12][2] {}, phaserLast[2] {};
@@ -1424,6 +1899,7 @@ private:
     // Spectral, Filter Pattern
 #ifndef BIDOO_DSP_GLITCH_LITE
     SpectralDelay spectral;
+    SpectralFx spectralKit; // Freeze to Corrupt
 #endif
     float patternFreq = -1.0f; // the cutoff's log, gliding (below 0: not started)
 };

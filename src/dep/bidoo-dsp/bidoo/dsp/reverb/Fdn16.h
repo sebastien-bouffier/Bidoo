@@ -27,6 +27,16 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__))
+ #define BIDOO_FDN16_AVX2 1
+ #include <immintrin.h>
+ #if defined(_MSC_VER) && ! defined(__clang__)
+  #include <intrin.h>
+  #define BIDOO_FDN16_TARGET_AVX2
+ #else
+  #define BIDOO_FDN16_TARGET_AVX2 __attribute__ ((target ("avx2")))
+ #endif
+#endif
 
 namespace bidoo::dsp::reverb
 {
@@ -251,8 +261,13 @@ public:
         }
         // the absorption, stage by stage across the lines (independent lanes: vectorised by every
         // compiler, MSVC since the restrict pointers in StageLanes::process)
-        for (auto& st : absorb)
-            st.process (v);
+#if defined(BIDOO_FDN16_AVX2)
+        if (useAvx2)
+            absorbAvx2 (v);
+        else
+#endif
+            for (auto& st : absorb)
+                st.process (v);
         for (int j = 0; j < kLines; ++j)
             y[j] = (float) v[j];
 
@@ -444,6 +459,63 @@ private:
             }
         }
     };
+
+public:
+    // The ten absorption stages run four double lanes at a time on a CPU with AVX2 (found once at run time, the
+    // same operations in the same order as StageLanes::process and no FMA: the bits are the same as the portable
+    // path's). useAvx2 (false) forces the portable path (the tests compare the two).
+    static bool cpuHasAvx2()
+    {
+#if defined(BIDOO_FDN16_AVX2)
+        static const bool has = []
+        {
+            int r[4] {};
+ #if defined(_MSC_VER) && ! defined(__clang__)
+            __cpuid (r, 0);
+            if (r[0] < 7) return false;
+            __cpuid (r, 1);
+            const bool osxsave = (r[2] & (1 << 27)) != 0, avx = (r[2] & (1 << 28)) != 0;
+            if (! osxsave || ! avx || (_xgetbv (0) & 6) != 6) return false;
+            __cpuidex (r, 7, 0);
+            return (r[1] & (1 << 5)) != 0;
+ #else
+            return __builtin_cpu_supports ("avx2") != 0;
+ #endif
+        }();
+        return has;
+#else
+        return false;
+#endif
+    }
+    void setUseAvx2 (bool on) { useAvx2 = on && cpuHasAvx2(); }
+    bool usesAvx2() const { return useAvx2; }
+
+private:
+#if defined(BIDOO_FDN16_AVX2)
+    BIDOO_FDN16_TARGET_AVX2 void absorbAvx2 (double* v)
+    {
+        __m256d x[4];
+        for (int q = 0; q < 4; ++q)
+            x[q] = _mm256_loadu_pd (v + 4 * q);
+        for (auto& st : absorb)
+            for (int q = 0; q < 4; ++q)
+            {
+                const int o = 4 * q;
+                const __m256d c0 = _mm256_loadu_pd (st.b0 + o), c1 = _mm256_loadu_pd (st.b1 + o), c2 = _mm256_loadu_pd (st.b2 + o);
+                const __m256d d1 = _mm256_loadu_pd (st.a1 + o), d2 = _mm256_loadu_pd (st.a2 + o);
+                const __m256d z1 = _mm256_loadu_pd (st.s1 + o), z2 = _mm256_loadu_pd (st.s2 + o);
+                const __m256d in = x[q];
+                const __m256d out = _mm256_add_pd (_mm256_mul_pd (c0, in), z1);
+                _mm256_storeu_pd (st.s1 + o, _mm256_add_pd (_mm256_sub_pd (_mm256_mul_pd (c1, in), _mm256_mul_pd (d1, out)), z2));
+                _mm256_storeu_pd (st.s2 + o, _mm256_sub_pd (_mm256_mul_pd (c2, in), _mm256_mul_pd (d2, out)));
+                x[q] = out;
+            }
+        for (int q = 0; q < 4; ++q)
+            _mm256_storeu_pd (v + 4 * q, x[q]);
+        _mm256_zeroupper();
+    }
+#endif
+    bool useAvx2 = cpuHasAvx2();
 
     double sr = 48000.0;
     AttenuationFit fit;
