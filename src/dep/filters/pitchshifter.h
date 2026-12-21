@@ -1,7 +1,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
-#include "../pffft/pffft.h"
+#include "pffft.h"
 
 using namespace std;
 

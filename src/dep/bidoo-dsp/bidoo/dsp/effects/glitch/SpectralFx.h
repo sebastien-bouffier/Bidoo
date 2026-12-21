@@ -258,7 +258,7 @@ private:
             float* f = frame[ch].data();
             for (int i = 0; i < size; ++i)
                 f[i] = input[ch][(size_t) ((from + i) & (size * 2 - 1))] * window[(size_t) i];
-            pffft_transform_ordered (setup(), f, f, work.data(), PFFFT_FORWARD);
+            pffft_transform_ordered (fft->getSetup(), f, f, work.data(), PFFFT_FORWARD);
             std::copy (f, f + size, out[ch].data()); // [DC, Nyquist, re1, im1, ...]
         }
 
@@ -278,7 +278,7 @@ private:
         for (int ch = 0; ch < 2; ++ch)
         {
             float* f = out[ch].data();
-            pffft_transform_ordered (setup(), f, f, work.data(), PFFFT_BACKWARD);
+            pffft_transform_ordered (fft->getSetup(), f, f, work.data(), PFFFT_BACKWARD);
             for (int i = back * hop; i < size; ++i) // what lies before the next sample is past
                 output[ch][(size_t) ((readPos + i - back * hop) & (size - 1))] += f[i] * window[(size_t) i] * scale;
         }
@@ -697,9 +697,6 @@ private:
             std::copy (out[ch].data(), out[ch].data() + size, held[ch].begin());
         }
     }
-
-    // the pffft the VCV Rack plugin ships is older: its transforms take a non-const setup
-    PFFFT_Setup* setup() const { return const_cast<PFFFT_Setup*> (fft->getSetup()); }
 
     std::unique_ptr<bidoo::dsp::Fft> fft;
     bidoo::dsp::AlignedBuffer<float> work, frame[2], out[2];

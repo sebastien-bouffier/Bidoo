@@ -3,7 +3,7 @@
 // overview), and the voices that play it (loops with crossfades, reverse,
 // declicking, multimode filter, envelope, optional Signalsmith time-stretch).
 // No Rack dependency, so the harness can drive it directly.
-#include "dep/pffft/pffft.h"
+#include "pffft.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>

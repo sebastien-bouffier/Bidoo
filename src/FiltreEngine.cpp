@@ -1,7 +1,7 @@
 // The only file that sees Potion's Filter.h: it needs C++20, the plugin builds as C++17 (see the Makefile).
 #include "FiltreEngine.hpp"
 #include "dep/potion/Filter.h"
-#include "dep/pffft/pffft.h"
+#include "pffft.h"
 
 namespace filtre {
 

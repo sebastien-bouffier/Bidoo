@@ -4,7 +4,7 @@
 #include "dsp/resampler.hpp"
 #include "dsp/filter.hpp"
 #include "Svf.hpp"
-#include "dep/pffft/pffft.h"
+#include "pffft.h"
 #include "bidoo-dsp/bidoo/dsp/filters/Filters.h"
 #include <atomic>
 #include <cstring>

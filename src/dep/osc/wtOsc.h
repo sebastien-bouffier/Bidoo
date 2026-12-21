@@ -17,7 +17,7 @@
 // used for the real discontinuity of hard sync.
 
 #include "dsp/minblep.hpp"
-#include "../pffft/pffft.h"
+#include "pffft.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
