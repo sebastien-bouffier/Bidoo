@@ -28,7 +28,7 @@ constexpr int kPeaks = 1536;                 // the loop's waveform for the disp
 constexpr double kLoopSeconds = 32.0;        // each loop's room at 96 kHz (16 s at 192 kHz)
 constexpr int kLoopFrames = (int)(kLoopSeconds * 96000.0);
 
-// The effects a slot can play: Mangle's that need no compiled code (the lite build).
+// The effects a slot can play: Mangle's in the lite build. A slot's knob is saved as its place here: append only.
 struct EffectChoice {
 	g::Fx fx;
 	const char *shortName;
@@ -38,6 +38,9 @@ inline const EffectChoice kEffects[] = {
 	{g::Fx::Gate, "Gate"}, {g::Fx::Tape, "Tape"}, {g::Fx::Grain, "Grain"}, {g::Fx::Crush, "Crush"},
 	{g::Fx::Drive, "Drive"}, {g::Fx::Filter, "Filter"}, {g::Fx::Delay, "Delay"}, {g::Fx::Ring, "Ring"},
 	{g::Fx::Flanger, "Flange"}, {g::Fx::Phaser, "Phaser"}, {g::Fx::FilterPattern, "F.Patt"}, {g::Fx::Reactor, "React"},
+	{g::Fx::Stretch, "Strtch"}, {g::Fx::Varispeed, "VSpeed"}, {g::Fx::Pitch, "Pitch"}, {g::Fx::Freeze, "Freeze"},
+	{g::Fx::Smear, "Smear"}, {g::Fx::Scatter, "Scattr"}, {g::Fx::Spread, "Spread"}, {g::Fx::Twist, "Twist"},
+	{g::Fx::Cascade, "Cascad"}, {g::Fx::Corrupt, "Corrpt"},
 };
 constexpr int kNumEffects = (int)(sizeof(kEffects) / sizeof(kEffects[0]));
 

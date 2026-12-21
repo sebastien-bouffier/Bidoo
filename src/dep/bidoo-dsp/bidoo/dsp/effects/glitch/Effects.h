@@ -3,8 +3,8 @@
 // The history buffer and the Phase 1 effects.
 //
 // Mangle's glitch engine (effects/glitch, moved from Mangle unchanged), shared with cOPIA (Bidoo VCV).
-// BIDOO_DSP_GLITCH_LITE leaves out the effects that need compiled code (Spectral: the FFT; Texture,
-// Cross Mod, Resonator, Modal: Bidoo::mutable): they pass their input through.
+// BIDOO_DSP_GLITCH_LITE leaves out Spectral, Texture, Cross Mod, Resonator and Modal (the last four need
+// Bidoo::mutable): they pass their input through. Freeze to Corrupt stay: their FFT is src/Fft.cpp (pffft).
 //
 // Every capture effect (Repeat, Reverser, Slicer) reads the one history buffer: the plugin's input,
 // always recording, addressed by a sample counter. Engaging one before audio arrives is never
@@ -17,9 +17,9 @@
 #include "../../delay/GranularPitchShifter.h"
 #include "../../delay/HistoryTap.h"
 #include "../../delay/ModDelayLine.h"
+#include "SpectralFx.h"
 #ifndef BIDOO_DSP_GLITCH_LITE
 #include "SpectralDelay.h"
-#include "SpectralFx.h"
 #include "../../effects/mutable/CrossModulator.h"
 #include "../../effects/mutable/ModalFx.h"
 #include "../../effects/mutable/Resonator.h"
@@ -203,9 +203,9 @@ public:
         pitchGuide.prepare (sampleRate);
         pitchL.prepare (sampleRate);
         pitchR.prepare (sampleRate);
+        spectralKit.prepare (sampleRate);
 #ifndef BIDOO_DSP_GLITCH_LITE
         spectral.prepare (sampleRate);
-        spectralKit.prepare (sampleRate);
         texture.prepare (sampleRate, 512);
         crossMod.prepare (sampleRate, 512);
         resonator.prepare (sampleRate, 512);
@@ -241,9 +241,9 @@ public:
         reset();
         clearTails();
         tailsDue |= kDelayTail | kTonalTail | kReverbTail | kPitchTail;
+        spectralKit.clear();
 #ifndef BIDOO_DSP_GLITCH_LITE
         spectral.clear();
-        spectralKit.clear();
         texture.reset();
         crossMod.reset();
         resonator.reset();
@@ -312,11 +312,13 @@ public:
                 if (! continuing)
                     spectral.clear(); // only this effect's frames (a second of them): not for every slot start
                 break;
+#endif
             case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
             case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
                 if (! continuing || activeFx != fx)
                     spectralKit.restart(); // on the input it has recorded
                 break;
+#ifndef BIDOO_DSP_GLITCH_LITE
             case Fx::Texture:
                 texture.trigger(); // a grain now, or the read point starts over. Its recording is not cleared: it listens while the slot rests
                 break;
@@ -357,10 +359,10 @@ public:
             case Fx::CrossMod:  return crossMod.latencySamples() + (crossModType (p) == 6 ? crossMod.vocoderExtraLatencySamples() : 0);
             case Fx::Resonator: return resonator.latencySamples();
             case Fx::Modal:     return modal.latencySamples();
+#endif
             case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
             case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
                 return spectralKit.latencySamples(); // one frame
-#endif
             // no delay while the shift is 0: the shifter passes its input through
             case Fx::Pitch:     return std::abs (pitchSemitones (p)) > 0.01f ? (int) pitchGuide.latency() : 0;
             case Fx::Drive:
@@ -388,12 +390,12 @@ public:
             }
             return;
         }
-#ifdef BIDOO_DSP_GLITCH_LITE
-        (void) fx; (void) base; (void) inL; (void) inR; (void) n;
-#else
         if (isSpectralKit (fx))
             return spectralKit.feed (inL, inR, n); // so that its block is heard from the first sample
         spectralKit.forget();
+#ifdef BIDOO_DSP_GLITCH_LITE
+        (void) base;
+#else
         if (fx != Fx::Texture)
             return;
         const NoiseScope noiseScope (noise);
@@ -411,9 +413,9 @@ public:
     {
 #ifndef BIDOO_DSP_GLITCH_LITE
         const NoiseScope noiseScope (noise);
+#endif
         if (! isSpectralKit (fx))
             spectralKit.forget(); // what it recorded is not what comes before its next block
-#endif
         switch (fx)
         {
             case Fx::Repeat:   repeat (p, h, c, outL, outR, n); break;
@@ -446,11 +448,11 @@ public:
             case Fx::CrossMod:  crossModFx (p, inL, inR, scL != nullptr ? scL : inL, scR != nullptr ? scR : inR, outL, outR, n); break;
             case Fx::Resonator: resonatorFx (p, inL, inR, outL, outR, n); break;
             case Fx::Modal:     modalFx (p, inL, inR, outL, outR, n); break;
+#endif
             case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
             case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
                 spectralKitFx (fx, p, seed, slot, c, inL, inR, outL, outR, n);
                 break;
-#endif
             default:
                 std::copy (inL, inL + n, outL);
                 std::copy (inR, inR + n, outR);
@@ -1530,7 +1532,6 @@ private:
         }
     }
 
-#ifndef BIDOO_DSP_GLITCH_LITE
     // ---- Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt: the knobs in the units SpectralFx takes ----
     static bool isSpectralKit (Fx fx) { return fx >= Fx::Freeze && fx <= Fx::Corrupt; }
 
@@ -1559,6 +1560,7 @@ private:
         spectralKit.process (kind, s, (int) ((uint32_t) seed * 31u + (uint32_t) slot), inL, inR, l, r, n);
     }
 
+#ifndef BIDOO_DSP_GLITCH_LITE
     // ---- Texture: the recording of the input played back as grains, a stretch, a looping delay or a spectral smear ----
     void textureFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
     {
@@ -1899,8 +1901,8 @@ private:
     // Spectral, Filter Pattern
 #ifndef BIDOO_DSP_GLITCH_LITE
     SpectralDelay spectral;
-    SpectralFx spectralKit; // Freeze to Corrupt
 #endif
+    SpectralFx spectralKit; // Freeze to Corrupt
     float patternFreq = -1.0f; // the cutoff's log, gliding (below 0: not started)
 };
 } // namespace bidoo::dsp::glitch
