@@ -1,6 +1,6 @@
 // pARtiCuLeS's engine without Rack: envelopes, exact timing on a clock and free running, grains that never cross the
 // write head, a new buffer taken without a click, the shimmer that stays bounded, and the cost.
-//   g++ -std=c++17 -O2 -I src -I src/dep/bidoo-dsp tools/tests/particules_engine_test.cpp -o particules_test && ./particules_test
+//   g++ -std=c++17 -O2 -D_USE_MATH_DEFINES -I src -I src/dep/bidoo-dsp tools/tests/particules_engine_test.cpp -o particules_test && ./particules_test
 #include "ParticulesEngine.hpp"
 #include <algorithm>
 #include <chrono>

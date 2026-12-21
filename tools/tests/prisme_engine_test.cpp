@@ -1,7 +1,7 @@
 // PRiSME's engine without Rack: pitch and level, the spectrum it plays, band-limiting, envelopes per harmonic (attack,
 // decay, loop), release to silence, no clicks at note-on, the chain of four spectra, velocity to MORPH, the drawn
 // formant and its envelope, NaN in the CVs, rate changes, and the CPU of 16 voices.
-//   g++ -std=c++17 -O3 -march=nehalem -funsafe-math-optimizations -I src -I G:/Rack-SDK/include -I G:/Rack-SDK/dep/include
+//   g++ -std=c++17 -O3 -march=nehalem -funsafe-math-optimizations -D_USE_MATH_DEFINES -I src -I G:/Rack-SDK/include -I G:/Rack-SDK/dep/include
 //       tools/tests/prisme_engine_test.cpp -o prisme_test && ./prisme_test
 #include "PrismeEngine.hpp"
 #include "PrismeBars.hpp"
