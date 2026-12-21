@@ -9,8 +9,8 @@ namespace bidoo::dsp
 Fft::Fft (int order) : size (1 << order)
 {
     // the sizes are powers of two, valid from pffft's smallest real size (2 x the SIMD width squared): the classic
-    // pffft API only, so the file also builds on the older pffft the VCV Rack plugin ships (no pffft_min_fft_size
-    // / pffft_is_valid_size there); the same sizes as before on bidoo-dsp's own pffft
+    // pffft API only (no pffft_min_fft_size
+    // / pffft_is_valid_size)
     const int simd = pffft_simd_size();
     if (size >= 2 * simd * simd)
     {
