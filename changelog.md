@@ -1,3 +1,9 @@
+### v2.7.19 (21/12/2026)
+Improvements
+- cOPIA: Drive gets four new curves (Warm, Tube, Tri fold, Degrade) and Filter five new types (HP+LP 12, HP+LP 24, Comb minus, Formant A, Formant B); the new choices have a fourth knob (Degrade, LP Cut). Saved patches keep their curve and type and sound the same.
+- cOPIA: ten more effects for its slots, at the end of the list: Stretch, Varispeed, Pitch, Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt. Saved patches keep their effects (a mapping onto a slot's effect knob now spans the longer list). The seven spectral ones (Freeze to Corrupt) work on frames of about 21 ms (48 kHz), so their slot comes out that much late while they play.
+- cOPIA, pARtiCuLeS: DSP library updated, no change of sound.
+
 ### v2.7.18 (17/12/2026)
 Improvements
 - REI: with SHIMMER on, the pitch shifter's work is spread over time instead of falling on one sample every 21 ms (48 kHz): the same CPU on average, CPU peaks about 10 times lower. The shimmer's repeats come 10.7 ms later (48 kHz); nothing else changes

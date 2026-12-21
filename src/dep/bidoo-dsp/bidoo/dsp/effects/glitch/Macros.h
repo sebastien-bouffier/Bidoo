@@ -7,16 +7,20 @@
 // target has
 //   - an amount (-100..100 % of the knob's range) and a curve: the drive (0..1) moves the target
 //     from where its knob is by amount x curve(drive);
-//   - an assignment for each modulator (LFO 1, LFO 2, the envelope follower, and the global
-//     sidechain envelope, seeded random and step index): none, UNI or BI (the shared modulation
+//   - an assignment for each modulator (LFO 1, LFO 2, the envelope follower, the global sidechain
+//     envelope, seeded random and step index, and the slot's drawn envelope): none, UNI or BI (the shared modulation
 //     model: one way from the knob, or both ways around it), and a signed depth (-1..1, 1 = the
 //     modulator's full swing: at depth 100 % a BI LFO moves the target by the knob's whole range
 //     both ways) that scales what that one assignment adds. Invert (a menu item) negates the depth.
+//
+// Each slot also holds its drawn envelope's points, so that scenes, their copies and undo keep them with the
+// assignments (clearTarget leaves them: they belong to the slot, not to its effect).
 //
 // Edited on the message thread, read by the audio thread (atomics), part of the sound (presets,
 // undo, A/B) through the kit's extra state; as XML in MacrosText.h.
 
 #include "Plain.h"
+#include "../../synth/Envelope.h" // Breakpoints, a slot's drawn envelope
 #include <atomic>
 #include <cmath>
 
@@ -24,8 +28,10 @@ namespace bidoo::dsp::glitch
 {
 constexpr int kNumTargets = 7;   // P1..P5, Frequency, Mix
 constexpr int kTargetFreq = 5, kTargetMix = 6;
-constexpr int kNumMods = 6;      // LFO 1, LFO 2, envelope follower (the slot's); sidechain, random, step (global)
-constexpr int kNumSlotMods = 3;
+constexpr int kNumMods = 7;      // LFO 1, LFO 2, envelope follower (the slot's); sidechain, random, step (global); drawn (the slot's)
+constexpr int kNumSlotMods = 3;  // the slot's own before the globals
+constexpr int kNumGlobalMods = 3;
+constexpr int kModDrawn = 6;     // the slot's drawn envelope, after the globals so their indices keep their meaning
 
 enum class Curve : uint8_t { Linear = 0, Log, Exp, Delayed, Stepped, Gap, count };
 
@@ -44,7 +50,7 @@ inline float curveValue (Curve c, float d)
 }
 
 // The modulators' natural ranges: the LFOs and the random swing both ways (-1..1), the envelope
-// follower, the sidechain and the step move one way (0..1). A new assignment starts there.
+// follower, the sidechain, the step and the drawn envelope move one way (0..1). A new assignment starts there.
 inline bool modIsBipolar (int mod) { return mod == 0 || mod == 1 || mod == 4; }
 
 // The depth a new assignment gets: +25 % (bidoo::look::mod::kNewConnectionAmount, the same in every plugin).
@@ -58,6 +64,62 @@ public:
     enum Polarity : uint8_t { None = 0, Uni = 1, Bi = 2 };
 
     Macros() { clear(); }
+
+    // A slot's drawn envelope before anyone draws: full at the start, down to nothing at the end.
+    static bidoo::dsp::Breakpoints defaultDrawn()
+    {
+        bidoo::dsp::Breakpoints b;
+        b.count = 2;
+        b.x[1] = 1.0f;
+        b.y[0] = 1.0f;
+        return b;
+    }
+
+    // The drawn envelope's points (fixed storage, no allocation). Read on the audio thread.
+    bidoo::dsp::Breakpoints drawnPoints (int slot) const
+    {
+        bidoo::dsp::Breakpoints b;
+        for (int tries = 0; tries < 64 && ! loadDrawn (slot, b); ++tries) {}
+        b.sanitize();
+        return b;
+    }
+
+    // The audio thread's read: `out` keeps what it held while the points are being written (never two drawings mixed).
+    bool readDrawnPoints (int slot, bidoo::dsp::Breakpoints& out) const
+    {
+        bidoo::dsp::Breakpoints b;
+        for (int tries = 0; tries < 4; ++tries)
+            if (loadDrawn (slot, b))
+            {
+                b.sanitize();
+                out = b;
+                return true;
+            }
+        return false;
+    }
+
+private:
+    // False when a write overlapped the read.
+    bool loadDrawn (int slot, bidoo::dsp::Breakpoints& b) const
+    {
+        const uint32_t before = drawnEnded[slot].load();
+        b.count = drawnCount[slot].load (std::memory_order_relaxed);
+        for (int i = 0; i < bidoo::dsp::Breakpoints::kMax; ++i)
+        {
+            b.x[i] = drawnX[slot][i].load (std::memory_order_relaxed);
+            b.y[i] = drawnY[slot][i].load (std::memory_order_relaxed);
+            b.c[i] = drawnC[slot][i].load (std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence (std::memory_order_acquire);
+        return drawnBegun[slot].load() == before;
+    }
+
+public:
+    void setDrawnPoints (int slot, bidoo::dsp::Breakpoints b)
+    {
+        storeDrawn (slot, b);
+        touch();
+    }
 
     float amount (int slot, int target) const { return amounts[slot][target].load (std::memory_order_relaxed); }
     Curve curve (int slot, int target) const { return (Curve) curves[slot][target].load (std::memory_order_relaxed); }
@@ -129,12 +191,17 @@ public:
     void clear()
     {
         for (int s = 0; s < 8; ++s)
+        {
+            storeDrawn (s, defaultDrawn());
             for (int t = 0; t < kNumTargets; ++t)
                 clearTarget (s, t);
+        }
     }
 
     void copyFrom (const Macros& other)
     {
+        for (int s = 0; s < 8; ++s)
+            storeDrawn (s, other.drawnPoints (s));
         for (int s = 0; s < 8; ++s)
             for (int t = 0; t < kNumTargets; ++t)
             {
@@ -154,10 +221,27 @@ public:
 private:
     void touch() { revision.fetch_add (1); }
 
+    void storeDrawn (int slot, bidoo::dsp::Breakpoints b)
+    {
+        b.sanitize();
+        drawnBegun[slot].fetch_add (1);
+        drawnCount[slot].store (b.count);
+        for (int i = 0; i < bidoo::dsp::Breakpoints::kMax; ++i)
+        {
+            drawnX[slot][i].store (b.x[i]);
+            drawnY[slot][i].store (b.y[i]);
+            drawnC[slot][i].store (b.c[i]);
+        }
+        drawnEnded[slot].fetch_add (1);
+    }
+
     std::atomic<float> amounts[8][kNumTargets];
     std::atomic<uint8_t> curves[8][kNumTargets];
     std::atomic<uint8_t> assigns[8][kNumTargets][kNumMods]; // Polarity
     std::atomic<float> depths[8][kNumTargets][kNumMods];    // signed, -1..1
+    std::atomic<uint32_t> drawnBegun[8] {}, drawnEnded[8] {}; // writes started and finished (equal: at rest)
+    std::atomic<int> drawnCount[8];
+    std::atomic<float> drawnX[8][bidoo::dsp::Breakpoints::kMax], drawnY[8][bidoo::dsp::Breakpoints::kMax], drawnC[8][bidoo::dsp::Breakpoints::kMax];
     std::atomic<int> revision { 0 };
 };
 } // namespace bidoo::dsp::glitch

@@ -129,6 +129,17 @@ public:
         return running ? read (x) : x;
     }
     void clearAudio() { buffer.reset(); }
+    // Only records x (no grains move): for a shifter at rest that must read real audio when it starts.
+    void feed (float x) { buffer.write (x); }
+    // Starts at once at full level on what was recorded (after setSemitones; a shift of 0 stays off): the
+    // grains line up again on the next sample, and there is no fade in from the dry signal.
+    void engage()
+    {
+        running = false;
+        offFor = shifting ? 0 : hold;
+        mix = shifting ? 1.0f : 0.0f;
+        stale[0] = stale[1] = false;
+    }
 
     bool isActive() const { return mix > 0.0f; }
 

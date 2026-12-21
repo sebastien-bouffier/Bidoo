@@ -327,6 +327,40 @@ static void damaged(plugin::Model *model) {
 	json_decref(data);
 }
 
+// A cOPIA patch saved before Drive got eight curves and Filter ten types keeps its choices: each is stored as
+// its place in the list (0..1), so the value is rewritten when the list grows.
+static void copiaOldPatch(plugin::Model *model) {
+	step("COPIA", "patch saved with the shorter choice lists");
+	engine::Module *m = fresh(model);
+	json_t *j = m->toJson();
+	json_t *data = json_object_get(j, "data");
+	json_object_del(data, "choiceLists");
+	json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), 0), "slots");
+	// slot 0: Drive (fx 8), curve "Shift" (3 of 0..3); slot 1: Filter (fx 11), type "High pass" (1 of 0..4)
+	// slots 2 and 3: values between two choices (Rand, Mutate), which MORPH blends before taking the
+	// choice: the rescale has to be linear
+	const int fx[4] = {8, 11, 8, 11};
+	const double old[4] = {1.0, 0.25, 0.2, 0.6}, want[4] = {3.0 / 7.0, 1.0 / 9.0, 0.2 * 3 / 7, 0.6 * 4 / 9};
+	for (int s = 0; s < 4; s++) {
+		json_t *o = json_array_get(slots, s);
+		json_object_set_new(o, "fx", json_integer(fx[s]));
+		json_array_set_new(json_object_get(o, "p"), 0, json_real(old[s]));
+	}
+	engine::Module *b = fresh(model);
+	b->fromJson(j);
+	json_t *after = dataOf(b);
+	json_t *out = json_object_get(json_array_get(json_object_get(after, "scenes"), 0), "slots");
+	for (int s = 0; s < 4; s++) {
+		const double got = json_number_value(json_array_get(json_object_get(json_array_get(out, s), "p"), 0));
+		if (std::fabs(got - want[s]) > 1e-6)
+			FAIL("COPIA: old choice of slot %d: %g, expected %g", s + 1, got, want[s]);
+	}
+	json_decref(after);
+	json_decref(j);
+	drop(m);
+	drop(b);
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		std::printf("usage: module_harness <user folder> [model slug ...]\n");
@@ -375,6 +409,8 @@ int main(int argc, char **argv) {
 		}
 		drop(m);
 		roundTrip(model);
+		if (model->slug == "COPIA")
+			copiaOldPatch(model);
 		damaged(model);
 	}
 	std::printf("%d modules, %d failures\n", models, failures);

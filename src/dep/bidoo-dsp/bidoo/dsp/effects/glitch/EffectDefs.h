@@ -20,12 +20,14 @@ constexpr int kNumEffectParams = 5;
 
 enum class Fx { Off = 0, Repeat, Reverser, Slicer, Gate, Tape, Grain, Crush, Drive, Ring, Delay, Filter, Reverb,
                 Flanger, Phaser, Vowel, Reactor, Tonalizer, Vocoder, Spectral, FilterPattern,
-                Texture, CrossMod, Resonator, Modal, count };
+                Texture, CrossMod, Resonator, Modal, Stretch, Varispeed, Pitch,
+                Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt, count }; // the last seven: SpectralFx
 
 inline const char* const kEffectNames[] = { "Off", "Repeat", "Reverser", "Slicer", "Gate", "Tape", "Grain",
                                             "Crush", "Drive", "Ring", "Delay", "Filter", "Reverb",
                                             "Flanger", "Phaser", "Vowel", "Reactor", "Tonalizer", "Vocoder", "Spectral",
-                                            "Filter Pattern", "Texture", "Cross Mod", "Resonator", "Modal" };
+                                            "Filter Pattern", "Texture", "Cross Mod", "Resonator", "Modal", "Stretch", "Varispeed", "Pitch",
+                                            "Freeze", "Smear", "Scatter", "Spread", "Twist", "Cascade", "Corrupt" };
 static_assert (std::size (kEffectNames) == (size_t) Fx::count);
 
 // ---- musical lengths, longest first ----------------------------------------------------------
@@ -75,11 +77,13 @@ inline const char* const kReverseModes[] = { "Reverse", "Ping-pong" };
 inline const char* const kTapeModes[] = { "Stop", "Start", "Stop + start", "Scratch" };
 inline const char* const kGrainModes[] = { "Freeze", "Follow", "Reverse" };
 inline const char* const kCrushModes[] = { "Signed", "Unsigned" };
-inline const char* const kDriveModes[] = { "Razor", "Shape", "Fold", "Shift" };
+inline const char* const kDriveModes[] = { "Razor", "Shape", "Fold", "Shift", "Warm", "Tube", "Tri fold", "Degrade" };
 inline const char* const kRingWaves[] = { "Sine", "Triangle", "Square", "Saw" };
 inline const char* const kDelayModes[] = { "Normal", "Ping-pong", "Tape" };
-inline const char* const kFilterModes[] = { "Low pass", "High pass", "Band pass", "Notch", "Comb" };
+inline const char* const kFilterModes[] = { "Low pass", "High pass", "Band pass", "Notch", "Comb",
+                                           "HP+LP 12", "HP+LP 24", "Comb minus", "Formant A", "Formant B" };
 inline const char* const kOffOn[] = { "Off", "On" };
+inline const char* const kReverbModes[] = { "Clean", "LoFi" };
 inline const char* const kFlangerModes[] = { "Flanger", "Chorus" };
 inline const char* const kPhaserStages[] = { "4", "6", "8", "12" };
 inline const char* const kNoteNames[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
@@ -182,20 +186,20 @@ inline const ParamDef& paramDef (Fx fx, int k)
         // Crush: fewer bits, a lower sample rate
         d[(size_t) Fx::Crush] = { count ("Bits", 1, 16, 6), range ("Rate", 200.0f, 44100.0f, 6000.0f, true, " Hz", 0),
                                   choice ("Mode", kCrushModes, 2, 0), {}, {} };
-        // Drive: four curves, a tone
-        d[(size_t) Fx::Drive] = { choice ("Curve", kDriveModes, 4, 1), range ("Drive", 0.0f, 36.0f, 12.0f, false, " dB", 1),
-                                  range ("Tone", 500.0f, 20000.0f, 8000.0f, true, " Hz", 0), {}, {} };
+        // Drive: eight curves, a tone; Degrade (P4) is read by the Degrade curve alone
+        d[(size_t) Fx::Drive] = { choice ("Curve", kDriveModes, 8, 1), range ("Drive", 0.0f, 36.0f, 12.0f, false, " dB", 1),
+                                  range ("Tone", 500.0f, 20000.0f, 8000.0f, true, " Hz", 0), percent ("Degrade", 0.5f), {} };
         // Ring: a ring modulator, its oscillator spread across the sides
         d[(size_t) Fx::Ring] = { range ("Freq", 20.0f, 5000.0f, 440.0f, true, " Hz", 0), choice ("Wave", kRingWaves, 4, 0),
                                  percent ("Spread", 0.0f), {}, {} };
         // Delay: synced, with feedback, ping-pong or a tape that warps when the time changes
         d[(size_t) Fx::Delay] = { length ("Time", "1/8", 1, 9), percent ("Feedback", 0.45f), choice ("Mode", kDelayModes, 3, 0),
                                   range ("Tone", 500.0f, 20000.0f, 6000.0f, true, " Hz", 0), {} };
-        // Filter: a resonant filter, or a comb
-        d[(size_t) Fx::Filter] = { choice ("Type", kFilterModes, 5, 0), range ("Cutoff", 30.0f, 18000.0f, 1200.0f, true, " Hz", 0),
-                                   percent ("Reso", 0.3f), {}, {} };
+        // Filter: a resonant filter, a comb or formants; LP Cut (P4) is read by the two HP+LP types alone
+        d[(size_t) Fx::Filter] = { choice ("Type", kFilterModes, 10, 0), range ("Cutoff", 30.0f, 18000.0f, 1200.0f, true, " Hz", 0),
+                                   percent ("Reso", 0.3f), range ("LP Cut", 30.0f, 18000.0f, 6000.0f, true, " Hz", 0), {} };
         // Reverb: with a freeze
-        d[(size_t) Fx::Reverb] = { percent ("Size", 0.6f), percent ("Damp", 0.4f), percent ("Width", 1.0f), choice ("Freeze", kOffOn, 2, 0), {} };
+        d[(size_t) Fx::Reverb] = { percent ("Size", 0.6f), percent ("Damp", 0.4f), percent ("Width", 1.0f), choice ("Freeze", kOffOn, 2, 0), choice ("Mode", kReverbModes, 2, 0) };
 
         // Flanger (or chorus): a swept short delay, with feedback for the flanger
         d[(size_t) Fx::Flanger] = { choice ("Mode", kFlangerModes, 2, 0), range ("Rate", 0.05f, 8.0f, 0.3f, true, " Hz", 2),
@@ -235,6 +239,37 @@ inline const ParamDef& paramDef (Fx fx, int k)
         // Modal: the input strikes a modal body or a string, with a space around it
         d[(size_t) Fx::Modal] = { range ("Freq", 30.0f, 2000.0f, 110.0f, true, " Hz", 0), percent ("Geometry", 0.3f), percent ("Brightness", 0.5f),
                                   percent ("Damping", 0.5f), percent ("Space", 0.3f) };
+
+        // Stretch: the audio from the block's start, played Amount times slower at its own pitch (grains
+        // lined up with each other); every Loop it starts again from what plays now
+        d[(size_t) Fx::Stretch] = { range ("Amount", 1.0f, 8.0f, 2.0f, true, "x", 2), range ("Grain", 10.0f, 200.0f, 60.0f, true, " ms", 0),
+                                    semis ("Pitch", 12), length ("Loop", "1 bar", 0, 9) };
+
+        // Varispeed: the read head ramps from normal speed to Speed (tape varispeed, pitch and time
+        // together: under 100 % a slow-down); every Loop it starts again from what plays now
+        d[(size_t) Fx::Varispeed] = { range ("Speed", 25.0f, 200.0f, 50.0f, true, " %", 0), length ("Ramp", "1/16", 0, 9),
+                                      percent ("Curve", 0.5f), length ("Loop", "1/2", 0, 9) };
+
+        // Pitch: the chain's signal shifted, its length kept
+        d[(size_t) Fx::Pitch] = { semis ("Semi", 24), range ("Fine", -100.0f, 100.0f, 0.0f, false, " ct", 0) };
+        d[(size_t) Fx::Pitch][0].def = 0.75f; // +12: the effect is heard when chosen
+
+        // The spectral effects (SpectralFx): the spectrum held, captured again every Refresh
+        d[(size_t) Fx::Freeze] = { length ("Refresh", "1 bar", 0, 7), percent ("Diffuse", 0.25f), percent ("Glide", 0.3f), {}, {} };
+        // Smear: every frequency rings on for Time
+        d[(size_t) Fx::Smear] = { range ("Time", 0.05f, 8.0f, 1.0f, true, " s", 2), percent ("Blur", 0.3f), percent ("Diffuse", 0.5f), {}, {} };
+        // Scatter: bands taken from earlier moments, a new draw every Rate
+        d[(size_t) Fx::Scatter] = { length ("Rate", "1/16", 0, 9), length ("Range", "1/8", 2, 9), percent ("Amount", 0.6f), percent ("Width", 0.3f), {} };
+        // Spread: the frequencies placed across the stereo image
+        d[(size_t) Fx::Spread] = { percent ("Width", 1.0f), count ("Bands", 1, 24, 6), range ("Motion", 0.0f, 4.0f, 0.25f, false, " Hz", 2),
+                                   percent ("Decorrelate", 0.3f), {} };
+        // Twist: every frequency moved, by so many Hz and by a ratio
+        d[(size_t) Fx::Twist] = { range ("Shift", -2000.0f, 2000.0f, 150.0f, false, " Hz", 0), range ("Stretch", 0.5f, 2.0f, 1.0f, true, "x", 2), {}, {}, {} };
+        // Cascade: echoes, each moved in pitch again, the highs later with Sweep
+        d[(size_t) Fx::Cascade] = { length ("Time", "1/8", 2, 9), semis ("Step", 12), percent ("Feedback", 0.6f), percent ("Sweep", 0.3f), {} };
+        d[(size_t) Fx::Cascade][1].def = 7.0f / 24.0f; // -5 semitones
+        // Corrupt: the damage of a poor codec and a poor line
+        d[(size_t) Fx::Corrupt] = { percent ("Crush", 0.5f), percent ("Holes", 0.35f), percent ("Loss", 0.2f), length ("Rate", "1/16", 2, 9), {} };
         return d;
     }();
     if (fx <= Fx::Off || fx >= Fx::count || k < 0 || k >= kNumEffectParams)

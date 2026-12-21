@@ -366,6 +366,7 @@ struct COPIA : BidooModule {
 
 	json_t *dataToJson() override {
 		json_t *rootJ = BidooModule::dataToJson();
+		json_object_set_new(rootJ, "choiceLists", json_integer(2)); // see keepOldChoice
 		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn));
 		json_object_set_new(rootJ, "beatsPerBar", json_integer(beatsPerBar));
 		json_object_set_new(rootJ, "sceneQuant", json_integer(sceneQuant));
@@ -437,6 +438,20 @@ struct COPIA : BidooModule {
 		return rootJ;
 	}
 
+	// A choice is stored as its place in the list, 0..1. Patches without "choiceLists" were saved when Drive
+	// had four curves and Filter five types (both lists grew at their end): the same choice, on today's scale.
+	// The fourth knob of both (Degrade, LP Cut: read by the new choices alone) takes its default.
+	static void keepOldChoice(copia::SlotData &sd) {
+		const copia::g::Fx fx = sd.effect();
+		if (fx != copia::g::Fx::Drive && fx != copia::g::Fx::Filter)
+			return;
+		const int before = fx == copia::g::Fx::Drive ? 4 : 5;
+		const int now = copia::g::numSteps(copia::g::paramDef(fx, 0));
+		// Linear, not snapped to the choice: MORPH blends two scenes' values before taking the choice.
+		sd.p[0] = sd.p[0] * (float)(before - 1) / (float)(now - 1);
+		sd.p[3] = copia::g::paramDef(fx, 3).def;
+	}
+
 	static int intOf(json_t *o, const char *key, int def) {
 		json_t *j = json_object_get(o, key);
 		return j ? (int)json_integer_value(j) : def;
@@ -495,9 +510,12 @@ struct COPIA : BidooModule {
 					break;
 				copia::SlotData &sd = sc.slot[s];
 				sd.fx = clamp(intOf(o, "fx", 0), 0, (int)copia::g::Fx::count - 1);
-				if (json_t *ps = json_object_get(o, "p"))
+				if (json_t *ps = json_object_get(o, "p")) {
 					for (int k = 0; k < copia::g::kNumEffectParams; k++)
 						sd.p[k] = clamp((float)json_number_value(json_array_get(ps, k)), 0.f, 1.f);
+					if (!json_object_get(rootJ, "choiceLists"))
+						keepOldChoice(sd);
+				}
 				sd.freq = (float)std::clamp(realOf(o, "freq", 0.5), 0.0, 1.0);
 				sd.filter = clamp(intOf(o, "filter", 0), 0, 4);
 				sd.live = boolOf(o, "live", false);
