@@ -32,7 +32,7 @@ The plugin includes the following code, each under its own license, in `src/dep`
 | [minimp3](https://github.com/lieff/minimp3) | lieff | CC0 1.0 (`minimp3/LICENSE`) | antN |
 | [FAAD2](https://github.com/knik0/faad2) 2.11.4 | M. Bakker, Nero AG and contributors | GPL-2.0-or-later (`faad2/COPYING`) | antN (AAC) |
 | [stb_vorbis](https://github.com/nothings/stb) 1.22 | Sean Barrett | Public domain or MIT (end of `stb_vorbis/stb_vorbis.c`) | antN (Ogg Vorbis) |
-| [PFFFT](https://github.com/marton78/pffft) (bidoo-dsp's copy) | Julien Pommier, Hayati Ayguen, Dario Mambro | FFTPACK license, BSD-like (in `src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt`) | sOUNAiRe, fLAME, FiLTRe, HCTIP, liMonADe, EMILE |
+| [PFFFT](https://github.com/marton78/pffft) (bidoo-dsp's copy) | Julien Pommier, Hayati Ayguen, Dario Mambro | FFTPACK license, BSD-like (in `src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt`) | sOUNAiRe, fLAME, FiLTRe, HCTIP, liMonADe, EMILE, REI, cOPIA |
 | [LodePNG](https://github.com/lvandeve/lodepng) | Lode Vandevenne | zlib (in `lodepng.h`) | EMILE, liMonADe |
 | Resampler | Laurent de Soras | LGPL-2.1 (`resampler/license.txt`) | antN, eDsaroS, fLAME |
 | bidoo-dsp (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`bidoo-dsp/README.md`) | REI, rICOcHEt, cOPIA, aCiDe, bAFIs, lIMbO, fLAME, baR, mINIBar, zOù MAï, enCORE, póUPrè, maGma, oAï |

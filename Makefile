@@ -1,6 +1,9 @@
 RACK_DIR ?= G:/Rack-SDK
 
 DISTRIBUTABLES += $(wildcard LICENSE*) res presets
+# third-party licence texts, at the paths the README gives: their terms ask for them beside the binary
+DISTRIBUTABLES += src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt $(wildcard src/dep/signalsmith/*/LICENSE.txt) \
+	src/dep/minimp3/LICENSE src/dep/faad2/COPYING src/dep/resampler/license.txt
 
 FLAGS += -Idep/include -I./src/dep/dr_wav -I./src/dep/filters -I./src/dep/minimp3 -I./src/dep/lodepng -I./src/dep/bidoo-dsp/third_party/pffft -I./src/dep/signalsmith -I./src/dep/resampler -I./src/dep
 
