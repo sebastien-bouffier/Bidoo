@@ -4,6 +4,7 @@
 #pragma once
 #include <bidoo/dsp/reverb/FdnReverb.h>
 #include <bidoo/dsp/delay/GranularPitchShifter.h>
+#include <bidoo/dsp/delay/HistoryTap.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -51,11 +52,15 @@ struct Buffer {
 	int peakBin = -1;
 	double peakSq = 0.0;      // the bin being recorded: its sum of squares and count
 	int64_t peakN = 0;
+	// the same sound again, with three half-band copies (half, quarter, eighth rate), for the grains' band-limited
+	// reads up to 16x (F-1064): what is written to l / r is written here too, sample for sample
+	bidoo::dsp::HistoryBuffer hist;
 
 	void allocate(int64_t frames, double sampleRate) {
 		cap = std::max<int64_t>(64, frames);
 		l.assign((size_t)cap, 0.f);
 		r.assign((size_t)cap, 0.f);
+		hist.prepare((double)cap, 1.0, 3);
 		length = 0;
 		write = 0;
 		rate = sampleRate;
@@ -68,6 +73,7 @@ struct Buffer {
 		allocate(frames, sampleRate);
 		std::copy(fl, fl + frames, l.begin());
 		std::copy(fr, fr + frames, r.begin());
+		hist.write(fl, fr, (int)frames);
 		length = frames;
 		write = frames % cap;
 		std::vector<double> sq(kPeaks, 0.0);
@@ -92,6 +98,7 @@ struct Buffer {
 		float &a = l[(size_t)write], &b = r[(size_t)write];
 		a += (inL - a) * g;
 		b += (inR - b) * g;
+		hist.write(&a, &b, 1);
 		const int pb = bin(write);
 		if (pb != peakBin) {
 			peakBin = pb;
@@ -119,30 +126,23 @@ struct Buffer {
 			float a = 0.f, b = 0.f;
 			double pos = (double)old + (double)i * ratio;
 			pos -= std::floor(pos / (double)src.cap) * (double)src.cap;
-			src.read(pos, a, b);
+			src.read(pos, ratio, a, b);
 			record(a, b, 1.f);
 		}
 	}
-	// Hermite read at a ring position (wraps)
-	void read(double pos, float &outL, float &outR) const {
-		const int64_t i = (int64_t)std::floor(pos);
-		const float t = (float)(pos - (double)i);
-		if (i >= 1 && i + 2 < cap) {
-			const size_t b = (size_t)i;
-			outL = hermite(l[b - 1], l[b], l[b + 1], l[b + 2], t);
-			outR = hermite(r[b - 1], r[b], r[b + 1], r[b + 2], t);
+	// The sound at a ring position (wraps), for a head moving `step` frames per sample: band-limited for that speed
+	// (HistoryBuffer::readFast on `hist`: a copy at the right rate and a StepKernels kernel, every alias 90 dB down
+	// up to 16x). It was a Hermite read, which aliased hard on grains pitched up (F-1064).
+	void read(double pos, double step, float &outL, float &outR) const {
+		const int64_t written = hist.getWritten();
+		if (written <= 0 || cap <= 0) {
+			outL = outR = 0.f;
 			return;
 		}
-		auto at = [&](int64_t j) { j %= cap; if (j < 0) j += cap; return (size_t)j; };
-		const size_t a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2);
-		outL = hermite(l[a], l[b], l[c], l[d], t);
-		outR = hermite(r[a], r[b], r[c], r[d], t);
-	}
-	static float hermite(float xm1, float x0, float x1, float x2, float t) {
-		const float c1 = 0.5f * (x1 - xm1);
-		const float c2 = xm1 - 2.5f * x0 + 2.f * x1 - 0.5f * x2;
-		const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-		return ((c3 * t + c2) * t + c1) * t + x0;
+		// frames back from the newest one, 0..cap: its counter in hist
+		double back = (double)((write - 1 + cap) % cap) - pos;
+		back -= std::floor(back / (double)cap) * (double)cap;
+		hist.readFast((double)(written - 1) - back, step, written - 1, outL, outR);
 	}
 };
 
@@ -366,7 +366,7 @@ public:
 						g.n = g.len;
 				}
 				float a, bb;
-				g.buf->read(g.pos, a, bb);
+				g.buf->read(g.pos, g.inc, a, bb);
 				l += e * a * g.gl;
 				r += e * bb * g.gr;
 				newestEnv = e;

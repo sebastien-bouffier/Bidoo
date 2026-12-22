@@ -462,7 +462,39 @@ static void voctTurnBounded() {
 	}
 }
 
+// a grain reads the buffer band-limited at its own speed (F-1064; Hermite before): a tone that would fold back
+// above the output's Nyquist is stopped, one under it passes whole, up to +48 semitones (16x)
+static double grainRms(double cyclesPerSample, double step) {
+	static Buffer b;
+	const int64_t n = 1 << 18;
+	std::vector<float> s((size_t)n);
+	for (int64_t i = 0; i < n; i++)
+		s[(size_t)i] = (float)std::sin(2.0 * M_PI * cyclesPerSample * (double)i);
+	b.fill(s.data(), s.data(), n, 48000.0);
+	double sq = 0.0, pos = 100.37;
+	const int count = 4000;
+	for (int k = 0; k < count; k++, pos += step) {
+		float l, r;
+		b.read(pos, step, l, r);
+		sq += (double)l * l;
+	}
+	return std::sqrt(sq / count);
+}
+
+static void grainsBandLimited() {
+	const double pass1 = grainRms(0.05, 1.0), pass4 = grainRms(0.02, 4.0), pass16 = grainRms(0.004, 16.0);
+	const double fold2 = grainRms(0.30, 2.0), fold8 = grainRms(0.08, 8.0), fold16 = grainRms(0.04, 16.0);
+	CHECK(std::fabs(pass1 - M_SQRT1_2) < 0.02 && std::fabs(pass4 - M_SQRT1_2) < 0.05 && std::fabs(pass16 - M_SQRT1_2) < 0.05,
+	      "grain passband: rms %.3f at 1x, %.3f at 4x, %.3f at 16x", pass1, pass4, pass16);
+	CHECK(fold2 < 0.03 && fold8 < 0.03 && fold16 < 0.03, "grain folds back: rms %.4f at 2x, %.4f at 8x, %.4f at 16x (Hermite: ~0.7)",
+	      fold2, fold8, fold16);
+	std::printf("grains: passband %.3f %.3f %.3f, folded %.1f %.1f %.1f dB at 2x 8x 16x\n", pass1, pass4, pass16,
+	            20.0 * std::log10(fold2 / M_SQRT1_2 + 1e-12), 20.0 * std::log10(fold8 / M_SQRT1_2 + 1e-12),
+	            20.0 * std::log10(fold16 / M_SQRT1_2 + 1e-12));
+}
+
 int main() {
+	grainsBandLimited();
 	envelopes();
 	clockTiming();
 	trigOnly();

@@ -11,7 +11,10 @@
 // with C:/Program Files/VCV/Rack2Pro on PATH. Prints one line per knob whose move reads over the threshold
 // (ZIPPER_DB, 10 dB: knobs that glide read about 0 dB, the steps found on 2026-11-30 +14 to +39 dB). ZIPPER_ALL=1
 // prints every knob, NAN_ONLY=1 only the NaN check, CPU=1 only each module's cost (ns a sample at its defaults:
-// alternate runs of two builds, each in its own user folder, and keep the minimum).
+// alternate runs of two builds, each in its own user folder, and keep the minimum). SOUND=1 only the sound checks
+// below: aliasing of BAFIS's folds and fiLTRe's driven Ladder 24 and Phaser (a 7919 Hz sine, the power off its
+// harmonics in dB under the total; run two builds to compare), and fiLTRe's audio FM on CUTOFF set up every 16
+// samples against every sample (its saved rate): the same since F-1071.
 #include <common.hpp>
 #include <context.hpp>
 #include <asset.hpp>
@@ -110,6 +113,112 @@ static double maxD3(const std::vector<float> &y, size_t from, size_t to) {
 	return m;
 }
 
+// The power that is not a harmonic of f0 (Hz, an integer: with 1 s at 48 kHz every harmonic and every alias falls
+// on a bin), in dB under the total: what a non-linearity folded back.
+static double aliasDb(const std::vector<float> &y, int f0) {
+	const int n = (int)y.size();
+	double mean = 0.0, total = 0.0, harm = 0.0;
+	for (float v : y)
+		mean += v;
+	mean /= n;
+	for (float v : y)
+		total += (v - mean) * (v - mean);
+	for (int k = 1; (int64_t)k * f0 < n / 2; k++) {
+		const double w = 2.0 * M_PI * (double)k * f0 / n;
+		double re = 0.0, im = 0.0;
+		for (int i = 0; i < n; i++) {
+			re += (y[i] - mean) * std::cos(w * i);
+			im -= (y[i] - mean) * std::sin(w * i);
+		}
+		harm += 2.0 * (re * re + im * im) / n;
+	}
+	return 10.0 * std::log10(std::max(1e-30, total - harm) / std::max(1e-30, total));
+}
+
+// A module with a sine of f0 Hz at `volts` on input `in`, params set, CV inputs given a sine each; output `out`
+static std::vector<float> runSine(engine::Module *m, int in, int out, int f0, float volts, int n,
+                                  const std::vector<std::pair<int, float>> &params,
+                                  const std::vector<std::pair<int, float>> &cvs = {}, int cvHz = 0) {
+	for (auto &p : params)
+		m->params[p.first].setValue(p.second);
+	m->inputs[in].channels = 1;
+	for (auto &c : cvs)
+		m->inputs[c.first].channels = 1;
+	std::vector<float> y;
+	for (int i = 0; i < 48000 + n; i++) {
+		m->inputs[in].setVoltage(volts * (float)std::sin(2.0 * M_PI * f0 * (double)i / kRate));
+		for (auto &c : cvs)
+			m->inputs[c.first].setVoltage(c.second * (float)std::sin(2.0 * M_PI * cvHz * (double)i / kRate));
+		engine::Module::ProcessArgs args;
+		args.sampleRate = kRate;
+		args.sampleTime = 1.f / kRate;
+		args.frame = frame++;
+		m->process(args);
+		if (i >= 48000)
+			y.push_back(m->outputs[out].getVoltage(0));
+	}
+	return y;
+}
+
+static engine::Module *fresh(plugin::Model *model);
+static void drop(engine::Module *m);
+
+static int soundChecks(plugin::Plugin *bidoo) {
+	int flagged = 0;
+	auto model = [&](const char *slug) -> plugin::Model * {
+		for (plugin::Model *md : bidoo->models)
+			if (md->slug == slug)
+				return md;
+		return nullptr;
+	};
+	if (plugin::Model *md = model("BAFIS")) {
+		// band 4 (above 5 kHz, where the sine is), each fold type at full drive (GAIN 10), a 7919 Hz sine at 5 V
+		const char *names[] = {"tanh", "sin", "clip"};
+		for (int type = 0; type < 3; type++) {
+			engine::Module *m = fresh(md);
+			std::vector<std::pair<int, float>> p = {{7 + 3, 10.f}, {11 + 3, (float)type}};
+			const double db = aliasDb(runSine(m, 0, 0, 7919, 5.f, 48000, p), 7919);
+			std::printf("BAFIS     %s fold, drive 10: aliases %.1f dB\n", names[type], db);
+			drop(m);
+		}
+	}
+	if (plugin::Model *md = model("FILTRE")) {
+		// TYPE 4 Ladder 24, 58 Phaser; CUTOFF 0.9 (10.5 kHz); DRIVE full; RES 0.3
+		const std::pair<int, const char *> types[] = {{4, "Ladder 24"}, {58, "Phaser"}};
+		for (auto &t : types) {
+			engine::Module *m = fresh(md);
+			std::vector<std::pair<int, float>> p = {{0, (float)t.first}, {1, 0.9f}, {2, 0.3f}, {3, 1.f}};
+			const double db = aliasDb(runSine(m, 0, 0, 7919, 5.f, 48000, p), 7919);
+			std::printf("FILTRE    %s, drive full: aliases %.1f dB\n", t.second, db);
+			drop(m);
+		}
+		// audio FM: CUTOFF CV a 2 V sine at 997 Hz, Low 24 (TYPE 3), RES 0.5; set up every 16 samples (rate 0)
+		// against every sample (rate 2)
+		std::vector<float> y[2];
+		for (int k = 0; k < 2; k++) {
+			engine::Module *m = fresh(md);
+			json_t *j = json_object();
+			json_object_set_new(j, "rate", json_integer(k == 0 ? 0 : 2));
+			m->dataFromJson(j);
+			json_decref(j);
+			std::vector<std::pair<int, float>> p = {{0, 3.f}, {1, 0.6f}, {2, 0.5f}};
+			y[k] = runSine(m, 0, 0, 1000, 5.f, 48000, p, {{3, 2.f}}, 997);
+			drop(m);
+		}
+		double d = 0.0, e = 0.0;
+		for (size_t i = 0; i < y[0].size(); i++) {
+			d += (double)(y[0][i] - y[1][i]) * (y[0][i] - y[1][i]);
+			e += (double)y[1][i] * y[1][i];
+		}
+		const double db = 10.0 * std::log10(std::max(1e-30, d) / std::max(1e-30, e));
+		std::printf("FILTRE    audio FM on CUTOFF, every 16 samples against every sample: %.1f dB apart%s\n", db,
+		            db > -60.0 ? "  STEPPED" : "");
+		if (db > -60.0)
+			flagged++;
+	}
+	return flagged;
+}
+
 static engine::Module *fresh(plugin::Model *model) {
 	engine::Module *m = model->createModule();
 	APP->engine->addModule(m);
@@ -154,6 +263,11 @@ int main(int argc, char **argv) {
 		only.insert(argv[i]);
 	const double threshold = std::getenv("ZIPPER_DB") ? std::atof(std::getenv("ZIPPER_DB")) : 10.0;
 	int flagged = 0;
+	if (std::getenv("SOUND")) {
+		flagged = soundChecks(bidoo);
+		std::printf("%d flagged\n", flagged);
+		return flagged ? 1 : 0;
+	}
 	for (plugin::Model *model : bidoo->models) {
 		if (std::getenv("DUMP")) {
 			// the module's ports and knobs (ids, names, ranges), to write a generator's entry

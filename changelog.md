@@ -7,9 +7,14 @@ Fixes
 - cOPIA: a loop loaded while the other one is still fading out no longer overwrites it.
 - cOPIA: memory per instance is now sized to the sample rate (about 25 MB at 48 kHz instead of 49 MB). The longest capture is now 32 s at every rate (it was 64 s at 48 kHz). Saved patches load as before.
 - TIARE: while DIST moves, only the waves patched and the voices playing get their offset worked out again (less CPU); no change of sound.
+- TIARE: the waves' DC offset is worked out once per wave instead of once per voice when DIST comes from the knob, and its fixed parts are cached (less CPU); no change of sound.
+- cOPIA: installing a loop while the engine reads it now waits 50 ms at most, as meant (it could wait about 0.8 s on Windows).
 Changes of sound
 - BAFIS: the sin fold is now anti-aliased like the tanh one: cleaner highs at high drive.
 - fiLTRe: Ladder 24 and the Potion phaser use a faster tanh: lower CPU, a very slight change at high drive.
+- pARtiCuLeS: grains played faster than 1x are band-limited (64-tap kernel instead of Hermite): no more aliasing when pitched up, cleaner highs. The grain read costs about twice the CPU, and each buffer takes about 3 times its memory (up to about 5 times for a loaded file just over a power of two in length).
+- cOPIA: loops read up to 2x faster than captured are band-limited the same way (cleaner highs, less aliasing); above 2x the top octave still folds a little.
+- fiLTRe: a fast CV on CUTOFF (audio-rate FM) is now followed every sample instead of every 16 samples: smooth, no more stepping, at more CPU while it plays. Slow CVs (LFO, envelope) keep the menu's rate.
 
 ### v2.7.19 (21/12/2026)
 Improvements

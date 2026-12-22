@@ -10,6 +10,7 @@
 #include "dep/bidoo-dsp/bidoo/dsp/effects/glitch/Engine.h"
 #include "dep/bidoo-dsp/bidoo/dsp/core/Random.h"
 #include "dep/bidoo-dsp/bidoo/dsp/time/PulseClock.h"
+#include "BidooStepRead.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -532,7 +533,9 @@ public:
 		const int k = f == 0 ? 1 : 0;
 		// the audio may still be fading out of loop k (5 ms): wait for it, at most 50 ms (F-1067). In Rack's onAdd
 		// the engine is held and the module fresh, so this never waits there.
-		for (int t = 0; t < 50 && (reading.load(std::memory_order_acquire) & (1 << k)); t++)
+		// (a deadline, not 50 sleeps of 1 ms: on Windows each sleep lasts a timer tick, up to 16 ms, so 50 came to 0.8 s)
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+		while ((reading.load(std::memory_order_acquire) & (1 << k)) && std::chrono::steady_clock::now() < deadline)
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		// still read after 50 ms (the module bypassed with a fade frozen): leave the loop alone rather than write into it
 		if (reading.load(std::memory_order_acquire) & (1 << k))
@@ -590,13 +593,15 @@ private:
 		}
 		const Loop &lp = loops[k];
 		const double at = phase(lp, pos) * (double)lp.frames;
-		readLoop(lp, at, l, r);
+		// the loop's own samples per output sample: its frames per beat times the beats per sample
+		const double step = beatStep > 0.0 ? (double)lp.frames / lp.beats * beatStep : 1.0;
+		readLoop(lp, at, step, l, r);
 		const double fadeFrom = (double)(lp.frames - lp.pre);
 		if (lp.pre > 0 && at > fadeFrom) {
 			// the end crossfades into what came just before the first bar, which runs on into it
 			const double u = at - fadeFrom;
 			float pl, pr;
-			readRaw(lp, u, pl, pr);
+			readRaw(lp, u, step, pl, pr);
 			const float t = (float)(u / lp.pre);
 			l += (pl - l) * t;
 			r += (pr - r) * t;
@@ -605,30 +610,32 @@ private:
 		r *= playGain;
 	}
 
-	// Hermite on the loop itself (wrapping), and on the raw buffer (clamped)
-	static float hermite(float xm1, float x0, float x1, float x2, float t) {
-		const float c1 = 0.5f * (x1 - xm1);
-		const float c2 = xm1 - 2.5f * x0 + 2.f * x1 - 0.5f * x2;
-		const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-		return ((c3 * t + c2) * t + c1) * t + x0;
-	}
-	static void readLoop(const Loop &lp, double at, float &l, float &r) {
+	// Band-limited reads (BidooStepRead.hpp, F-1068; Hermite before) on the loop itself (wrapping), and on the raw
+	// buffer (clamped), for a head moving `step` of its samples per output sample
+	static void readLoop(const Loop &lp, double at, double step, float &l, float &r) {
 		const int64_t n = lp.frames;
 		const int64_t i = (int64_t)std::floor(at);
-		const float t = (float)(at - (double)i);
-		auto idx = [&](int64_t j) { j %= n; if (j < 0) j += n; return (size_t)(lp.pre + j); };
-		const size_t a = idx(i - 1), b = idx(i), c = idx(i + 1), d = idx(i + 2);
-		l = hermite(lp.l[a], lp.l[b], lp.l[c], lp.l[d], t);
-		r = hermite(lp.r[a], lp.r[b], lp.r[c], lp.r[d], t);
+		const float *L = lp.l.data() + lp.pre, *R = lp.r.data() + lp.pre;
+		if (i >= 32 && i + 33 < n) {   // the 64 taps inside the loop: no wrap
+			bidoo::stepRead2(at, step, [&](int64_t j, float &a, float &b) { a = L[j]; b = R[j]; }, l, r);
+			return;
+		}
+		bidoo::stepRead2(at, step, [&](int64_t j, float &a, float &b) {
+			j %= n;
+			if (j < 0)
+				j += n;
+			const size_t k = (size_t)(lp.pre + j);
+			a = lp.l[k];
+			b = lp.r[k];
+		}, l, r);
 	}
-	static void readRaw(const Loop &lp, double at, float &l, float &r) {
+	static void readRaw(const Loop &lp, double at, double step, float &l, float &r) {
 		const int64_t last = lp.pre + lp.frames - 1;
-		const int64_t i = (int64_t)std::floor(at);
-		const float t = (float)(at - (double)i);
-		auto idx = [&](int64_t j) { return (size_t)std::clamp<int64_t>(j, 0, last); };
-		const size_t a = idx(i - 1), b = idx(i), c = idx(i + 1), d = idx(i + 2);
-		l = hermite(lp.l[a], lp.l[b], lp.l[c], lp.l[d], t);
-		r = hermite(lp.r[a], lp.r[b], lp.r[c], lp.r[d], t);
+		bidoo::stepRead2(at, step, [&](int64_t j, float &a, float &b) {
+			const size_t k = (size_t)std::clamp<int64_t>(j, 0, last);
+			a = lp.l[k];
+			b = lp.r[k];
+		}, l, r);
 	}
 
 	// The next point of a quantize grid after `pos`: 1 the step, 2 the beat, 3 the bar (0: now)

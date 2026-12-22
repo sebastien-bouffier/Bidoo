@@ -80,21 +80,31 @@ T tiareWave(int wave, T phase, bool analog, T pulseWidth) {
 
 // The integral of a wave (not the square) over its distorted phase, from 0 to d (d in [0, 1]): closed forms of
 // tiareWave's pieces (the digital sine's Pade taken as the sine it stands for).
+// expCurveIntegral at 0.5 and 1, worked out once (F-1066: they were worked out again at every call)
+inline const double* tiareExpCurveEnds() {
+	static const double e[2] = {expCurveIntegral(0.5), expCurveIntegral(1.0)};
+	return e;
+}
+
 inline double tiareWaveIntegral(int wave, bool analog, double d) {
+	const double e05 = tiareExpCurveEnds()[0], e1 = tiareExpCurveEnds()[1];
 	switch (wave) {
 		case TIARE_SIN:
 			if (analog) {
-				if (d < 0.5)
-					return d - 16.0 / 3.0 * (std::pow(d - 0.25, 3) + 0.015625);
-				return 1.0 / 3.0 - ((d - 0.5) - 16.0 / 3.0 * (std::pow(d - 0.75, 3) + 0.015625));
+				if (d < 0.5) {
+					const double t = d - 0.25;
+					return d - 16.0 / 3.0 * (t * t * t + 0.015625);
+				}
+				const double t = d - 0.75;
+				return 1.0 / 3.0 - ((d - 0.5) - 16.0 / 3.0 * (t * t * t + 0.015625));
 			}
 			return (1.0 - std::cos(2.0 * M_PI * d)) / (2.0 * M_PI);
 		case TIARE_TRI:
 			if (analog) {
-				const double a = -(expCurveIntegral(1.0) - expCurveIntegral(0.5)) / 2.0;
-				const double b = a + expCurveIntegral(1.0) / 2.0;
+				const double a = -(e1 - e05) / 2.0;
+				const double b = a + e1 / 2.0;
 				if (d < 0.25)
-					return -(expCurveIntegral(2.0 * d + 0.5) - expCurveIntegral(0.5)) / 2.0;
+					return -(expCurveIntegral(2.0 * d + 0.5) - e05) / 2.0;
 				if (d < 0.75)
 					return a + expCurveIntegral(2.0 * d - 0.5) / 2.0;
 				return b - expCurveIntegral(2.0 * d - 1.5) / 2.0;
@@ -107,8 +117,8 @@ inline double tiareWaveIntegral(int wave, bool analog, double d) {
 		default:   // saw
 			if (analog) {
 				if (d < 0.5)
-					return -(expCurveIntegral(d + 0.5) - expCurveIntegral(0.5));
-				return -(expCurveIntegral(1.0) - expCurveIntegral(0.5)) - expCurveIntegral(d - 0.5);
+					return -(expCurveIntegral(d + 0.5) - e05);
+				return -(e1 - e05) - expCurveIntegral(d - 0.5);
 			}
 			return d < 0.5 ? d * d : (1.0 - d) * (1.0 - d);
 	}
@@ -117,7 +127,12 @@ inline double tiareWaveIntegral(int wave, bool analog, double d) {
 // A wave's mean over a cycle with the phase distorted through (x, y): the phase spends x of the cycle on [0, y]
 // and 1 - x on [y, 1], so (x / y) S (y) + ((1 - x) / (1 - y)) (S (1) - S (y)).
 inline double tiareWaveMean(int wave, bool analog, double x, double y) {
-	const double sy = tiareWaveIntegral(wave, analog, y), s1 = tiareWaveIntegral(wave, analog, 1.0);
+	// S (1) per wave and mode, worked out once
+	static const double s1s[3][2] = {
+		{tiareWaveIntegral(0, false, 1.0), tiareWaveIntegral(0, true, 1.0)},
+		{tiareWaveIntegral(1, false, 1.0), tiareWaveIntegral(1, true, 1.0)},
+		{tiareWaveIntegral(2, false, 1.0), tiareWaveIntegral(2, true, 1.0)}};
+	const double sy = tiareWaveIntegral(wave, analog, y), s1 = s1s[wave < 3 ? wave : 2][analog ? 1 : 0];
 	return x / y * sy + (1.0 - x) / (1.0 - y) * (s1 - sy);
 }
 
@@ -230,6 +245,16 @@ struct TiareOscillator {
 				dcAnalog[w][i] = analog;
 				dcX[w][i] = distX[i];
 				dcY[w][i] = distY[i];
+				// a lane at the same DIST as one before it (DIST from the knob: all of them) takes its result
+				int same = -1;
+				for (int j = 0; j < i && same < 0; j++)
+					if (distX[j] == distX[i] && distY[j] == distY[i])
+						same = j;
+				if (same >= 0) {
+					dcOffset[w][i] = dcOffset[w][same];
+					dcScale[w][i] = dcScale[w][same];
+					continue;
+				}
 				const double m = tiareWaveMean(w, analog, distX[i], distY[i]);
 				dcOffset[w][i] = (float)m;
 				dcScale[w][i] = (float)(1.0 / (1.0 + std::fabs(m)));

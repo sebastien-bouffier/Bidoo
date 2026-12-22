@@ -50,6 +50,11 @@ struct FILTRE : BidooModule {
 
 	filtre::Voice voices[kMaxVoices];
 	float mixes[kMaxVoices] = {};
+	// CUTOFF CV is read every sample (F-1071): the other settings of the last control tick, kept per voice
+	int setId[kMaxVoices] = {};
+	float setRes[kMaxVoices] = {}, setDrive[kMaxVoices] = {}, setMorph[kMaxVoices] = {};
+	float cvCutKnob = 1000.f, cvCutAmount = 0.f, cvCutLast[kMaxVoices] = {};
+	bool cvCutPatched = false;
 	// CUTOFF glides (at each set-up of the filters), MIX every sample: a knob moves in steps, one per frame of the UI
 	KnobGlide cutGlide, mixGlide[kMaxVoices];
 	int channels = 1, run = 1, lastRun = 0;
@@ -152,14 +157,22 @@ struct FILTRE : BidooModule {
 		const float morphKnob = params[MORPH_PARAM].getValue(), morphAmount = params[MORPH_CV_PARAM].getValue() * 0.1f;
 		const float mixKnob = params[MIX_PARAM].getValue(), mixAmount = params[MIX_CV_PARAM].getValue() * 0.1f;
 		const bool cutPatched = inputs[CUTOFF_INPUT].isConnected();
+		cvCutPatched = cutPatched;
+		cvCutKnob = cutKnob;
+		cvCutAmount = cutAmount;
 		for (int c = 0; c < run; c++) {
 			const int position = clamp((int)std::round(typeKnob + typeAmount * cv(TYPE_INPUT, c)), 0, filtre::kNumTypes - 1);
 			const int id = filtre::typeAt(position).id;
-			const float cut = cutPatched ? cutKnob * std::pow(2.f, cutAmount * cv(CUTOFF_INPUT, c)) : cutKnob;
+			cvCutLast[c] = cutPatched ? cv(CUTOFF_INPUT, c) : 0.f;
+			const float cut = cutPatched ? cutKnob * std::exp2(cutAmount * cvCutLast[c]) : cutKnob;
 			const float res = clamp(resKnob + resAmount * cv(RES_INPUT, c), 0.f, 1.f);
 			const float drive = clamp(driveKnob + driveAmount * cv(DRIVE_INPUT, c), 0.f, 1.f);
 			const float morph = clamp(morphKnob + morphAmount * cv(MORPH_INPUT, c), 0.f, 1.f);
 			voices[c].set(id, cut, res, drive, morph);
+			setId[c] = id;
+			setRes[c] = res;
+			setDrive[c] = drive;
+			setMorph[c] = morph;
 			mixes[c] = clamp(mixKnob + mixAmount * cv(MIX_INPUT, c), 0.f, 1.f);
 			if (c == 0) {
 				shownId.store(id, std::memory_order_relaxed);
@@ -202,6 +215,15 @@ struct FILTRE : BidooModule {
 			if (!std::isfinite(xr))
 				xr = 0.f;
 			float l = xl, r = xr;
+			// audio FM on CUTOFF: the filter follows a fast CV every sample, not in steps of 16 (F-1071);
+			// a slow one (LFO, envelope) moves less than 10 mV a sample and keeps the control rate's set-up
+			if (cvCutPatched) {
+				const float v = cv(CUTOFF_INPUT, c);
+				if (std::fabs(v - cvCutLast[c]) > 0.01f) {
+					cvCutLast[c] = v;
+					voices[c].set(setId[c], cvCutKnob * std::exp2(cvCutAmount * v), setRes[c], setDrive[c], setMorph[c]);
+				}
+			}
 			voices[c].process(l, r);
 			if (!std::isfinite(l) || !std::isfinite(r)) {
 				voices[c].reset();
