@@ -9,12 +9,15 @@
 // when it has fallen to the sustain level, at its own pace, for as long as the gate is held.
 //
 // Levels, frequencies and envelopes are worked out every kControl samples (or at once on a gate edge) and ramped
-// linearly to the next values, so nothing steps. A harmonic fades out between 0.40 and 0.45 of the sample rate and is
+// linearly to the next values, so nothing steps. A voice whose controls have not moved since its last step reuses its
+// spectrum (the same inputs give the same values, bit for bit), so a strummed chord, a step on each edge, costs about
+// the envelopes alone. A harmonic fades out between 0.40 and 0.45 of the sample rate and is
 // not computed above it; groups of four harmonics that are silent are skipped, as are voices that have died out.
 #pragma once
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <simd/Vector.hpp>
 #include <simd/functions.hpp>
 #include "PrismeBars.hpp"
@@ -101,6 +104,18 @@ struct Engine {
 
 	enum Stage { IDLE, ON, RELEASE };
 
+	// everything a voice's spectrum (levels, frequencies, level normalisation) is worked out from
+	struct SpectrumKey {
+		float f0, sExp, frac, bright, gOdd, gEven, depth, shift, level, sampleRate;
+		int seg;
+		uint32_t barsGen;
+	};
+	// everything the envelopes' steps are worked out from
+	struct EnvKey {
+		float dt, decay, release, attack, damp;
+		uint32_t barsGen;
+	};
+
 	struct Voice {
 		float_4 phase[kGroups], inc[kGroups], dinc[kGroups], amp[kGroups], damp[kGroups];
 		float_4 env[kGroups];
@@ -111,6 +126,11 @@ struct Engine {
 		float sweepPos = 1.f;
 		float shift = 0.f;           // the formant's shift last worked out, for the screen
 		bool gate = false;
+		// the spectrum of the last control step and what it was worked out from (compared bit for bit)
+		SpectrumKey key;
+		bool keyValid = false;
+		float_4 a[kGroups], incT[kGroups];
+		float norm = 0.f;
 	};
 
 	Voice voices[kMaxVoices];
@@ -122,6 +142,13 @@ struct Engine {
 	// the screen's copy: the newest voice, and how many voices play
 	int shownVoice = 0;
 	int shownChannels = 0;
+	// the bars of the last control step: a new generation when any of them moved
+	float barsCopy[kBarPages * kHarmonics] = {};
+	const float *barsSeen = nullptr;
+	uint32_t barsGen = 0;
+	EnvKey envKey;
+	bool envValid = false;
+	float_4 envUp[kGroups], envDc[kGroups], envRc[kGroups];
 
 	Engine() {
 		for (int g = 0; g < kGroups; g++)
@@ -139,6 +166,14 @@ struct Engine {
 	void setSampleRate(float sr) {
 		sampleRate = std::max(sr, 1000.f);
 		countdown = 0;
+		invalidate();
+	}
+
+	void invalidate() {
+		envValid = false;
+		barsSeen = nullptr;
+		for (Voice &v : voices)
+			v.keyValid = false;
 	}
 
 	void reset() {
@@ -154,6 +189,7 @@ struct Engine {
 			v.gate = false;
 		}
 		countdown = 0;
+		invalidate();
 	}
 
 	static float chan(const float *v, int n, int c) {
@@ -209,23 +245,39 @@ struct Engine {
 		const float dt = kControl / sampleRate;
 		const float *barsAttack = io.bars + PAGE_ATTACK * kHarmonics, *barsDecay = io.bars + PAGE_DECAY * kHarmonics;
 		const float *barsFormant = io.bars + PAGE_FORMANT * kHarmonics;
-		// the envelope's steps per harmonic, the same for every voice
-		float_4 up[kGroups], dc[kGroups], rc[kGroups];
-		const float decayTau = std::max(io.decay, 1e-3f) / 6.9078f, releaseTau = std::max(io.release, 1e-3f) / 6.9078f;
-		const float attack = std::max(io.attack, 1e-3f);
-		for (int g = 0; g < kGroups; g++) {
-			const float_4 tm = barToTime(float_4::load(barsDecay + 4 * g)) * exp2v(-io.damp * log2k[g]);
-			dc[g] = rack::simd::exp(-dt / (decayTau * tm));
-			rc[g] = rack::simd::exp(-dt / (releaseTau * tm));
-			up[g] = dt / (attack * barToTime(float_4::load(barsAttack + 4 * g)));
+		if (io.bars != barsSeen || std::memcmp(io.bars, barsCopy, sizeof(barsCopy)) != 0) {
+			std::memcpy(barsCopy, io.bars, sizeof(barsCopy));
+			barsSeen = io.bars;
+			barsGen++;
 		}
+		// the envelope's steps per harmonic, the same for every voice
+		EnvKey ek;
+		std::memset(&ek, 0, sizeof(ek));
+		ek.dt = dt;
+		ek.decay = io.decay;
+		ek.release = io.release;
+		ek.attack = io.attack;
+		ek.damp = io.damp;
+		ek.barsGen = barsGen;
+		if (!envValid || std::memcmp(&ek, &envKey, sizeof(ek)) != 0) {
+			envKey = ek;
+			envValid = true;
+			const float decayTau = std::max(io.decay, 1e-3f) / 6.9078f, releaseTau = std::max(io.release, 1e-3f) / 6.9078f;
+			const float attack = std::max(io.attack, 1e-3f);
+			for (int g = 0; g < kGroups; g++) {
+				const float_4 tm = barToTime(float_4::load(barsDecay + 4 * g)) * exp2v(-io.damp * log2k[g]);
+				envDc[g] = rack::simd::exp(-dt / (decayTau * tm));
+				envRc[g] = rack::simd::exp(-dt / (releaseTau * tm));
+				envUp[g] = dt / (attack * barToTime(float_4::load(barsAttack + 4 * g)));
+			}
+		}
+		const float_4 *up = envUp, *dc = envDc, *rc = envRc;
 		const float sustain = rack::simd::clamp(io.sustain, 0.f, 1.f);
 		const float loopAt = kLoopNear * (1.f - sustain) + 1e-4f;
 		const float sweepStep = io.sweep > 0.f ? dt / io.sweep : 2.f;
 		const float gOdd = std::min(1.f, 1.f - io.oddEven), gEven = std::min(1.f, 1.f + io.oddEven);
 		const float_4 oddEven = oddMask * gOdd + evenMask * gEven;
 		const int spectra = std::min(std::max(io.spectra, 2), kSpectra);
-		const float iSr = 1.f / sampleRate;
 		const float iN = 1.f / kControl;
 
 		for (int c = 0; c < channels; c++) {
@@ -286,46 +338,64 @@ struct Engine {
 			const float level = 1.f - io.velLevel + io.velLevel * vel;
 			const float log2f0 = std::log2(f0);
 			const float sExp = 1.f + kStretch * stretch;
-
-			float_4 a[kGroups], incT[kGroups];
-			float_4 sum = 0.f, sum2 = 0.f, sumRate = 0.f, sum2Rate = 0.f;
-			for (int g = 0; g < kGroups; g++) {
-				const float_4 log2r = log2k[g] * sExp;           // the harmonic's ratio to the fundamental, in octaves
-				const float_4 nf = exp2v(log2r) * (f0 * iSr);    // its frequency, in cycles per sample
-				const float_4 b0 = float_4::load(barsFrom + 4 * g), b1 = float_4::load(barsTo + 4 * g);
-				const float_4 b = rack::simd::clamp(b0 + (b1 - b0) * frac, 0.f, 1.f);
-				// the bar in dB and the tilt in one exp2
-				float_4 x = exp2v((b - 1.f) * (float)(kBarDb / 6.0205999) + bright * log2k[g])
-					* rack::simd::fmin(b * 20.f, 1.f) * oddEven;
-				if (depth > 0.f)
-					x *= (1.f - depth) + depth * formantGain(barsFormant, log2r + log2f0, shift);
-				// the level counts the harmonics under the band 44.1 kHz keeps (the same Hz at every rate): counting
-				// those this rate keeps, a stretched or bright note came out 1.5 dB louder at 44.1 than at 96 kHz
-				const float_4 hz = nf * sampleRate;
-				const float_4 xn = x * rack::simd::clamp((kNormTo - hz) * (1.f / (kNormTo - kNormFrom)), 0.f, 1.f);
-				x *= rack::simd::clamp((kFadeTo - nf) * (1.f / (kFadeTo - kFadeFrom)), 0.f, 1.f);
-				a[g] = x;
-				incT[g] = rack::simd::fmin(nf, 0.5f);
-				sum += xn;
-				sum2 += xn * xn;
-				sumRate += x;
-				sum2Rate += x * x;
+			SpectrumKey key;
+			std::memset(&key, 0, sizeof(key));
+			key.f0 = f0;
+			key.sExp = sExp;
+			key.frac = frac;
+			key.bright = bright;
+			key.gOdd = gOdd;
+			key.gEven = gEven;
+			key.depth = depth;
+			key.shift = shift;
+			key.level = level;
+			key.sampleRate = sampleRate;
+			key.seg = seg;
+			key.barsGen = barsGen;
+			if (!v.keyValid || std::memcmp(&key, &v.key, sizeof(key)) != 0) {
+				v.key = key;
+				v.keyValid = true;
+				const float iSr = 1.f / sampleRate;
+				float_4 *a = v.a, *incT = v.incT;   // what the steps of an unchanged voice reuse
+				float_4 sum = 0.f, sum2 = 0.f, sumRate = 0.f, sum2Rate = 0.f;
+				for (int g = 0; g < kGroups; g++) {
+					const float_4 log2r = log2k[g] * sExp;           // the harmonic's ratio to the fundamental, in octaves
+					const float_4 nf = exp2v(log2r) * (f0 * iSr);    // its frequency, in cycles per sample
+					const float_4 b0 = float_4::load(barsFrom + 4 * g), b1 = float_4::load(barsTo + 4 * g);
+					const float_4 b = rack::simd::clamp(b0 + (b1 - b0) * frac, 0.f, 1.f);
+					// the bar in dB and the tilt in one exp2
+					float_4 x = exp2v((b - 1.f) * (float)(kBarDb / 6.0205999) + bright * log2k[g])
+						* rack::simd::fmin(b * 20.f, 1.f) * oddEven;
+					if (depth > 0.f)
+						x *= (1.f - depth) + depth * formantGain(barsFormant, log2r + log2f0, shift);
+					// the level counts the harmonics under the band 44.1 kHz keeps (the same Hz at every rate): counting
+					// those this rate keeps, a stretched or bright note came out 1.5 dB louder at 44.1 than at 96 kHz
+					const float_4 hz = nf * sampleRate;
+					const float_4 xn = x * rack::simd::clamp((kNormTo - hz) * (1.f / (kNormTo - kNormFrom)), 0.f, 1.f);
+					x *= rack::simd::clamp((kFadeTo - nf) * (1.f / (kFadeTo - kFadeFrom)), 0.f, 1.f);
+					a[g] = x;
+					incT[g] = rack::simd::fmin(nf, 0.5f);
+					sum += xn;
+					sum2 += xn * xn;
+					sumRate += x;
+					sum2Rate += x * x;
+				}
+				// the level: every spectrum at the same RMS, so drawing more harmonics keeps the loudness (one harmonic alone
+				// peaks at 3.3 V, a sawtooth near 5 V); a spectrum whose harmonics would all add up in phase (a pulse train)
+				// is held lower, its peak never over 5 x 3.3 V
+				const float s1 = sum[0] + sum[1] + sum[2] + sum[3], s2 = sum2[0] + sum2[1] + sum2[2] + sum2[3];
+				const float r1 = sumRate[0] + sumRate[1] + sumRate[2] + sumRate[3], r2 = sum2Rate[0] + sum2Rate[1] + sum2Rate[2] + sum2Rate[3];
+				// never more than 6 dB over what this rate plays would give: a note heard only above 19.8 kHz (possible at
+				// 88.2 / 96 kHz) would otherwise be raised by the floor alone, to the output limiter
+				const float den = std::max(std::max(std::sqrt(s2), s1 * 0.2f), 0.5f * std::max(std::sqrt(r2), r1 * 0.2f));
+				v.norm = kVolts * level / std::max(den, 1e-3f);
 			}
-			// the level: every spectrum at the same RMS, so drawing more harmonics keeps the loudness (one harmonic alone
-			// peaks at 3.3 V, a sawtooth near 5 V); a spectrum whose harmonics would all add up in phase (a pulse train)
-			// is held lower, its peak never over 5 x 3.3 V
-			const float s1 = sum[0] + sum[1] + sum[2] + sum[3], s2 = sum2[0] + sum2[1] + sum2[2] + sum2[3];
-			const float r1 = sumRate[0] + sumRate[1] + sumRate[2] + sumRate[3], r2 = sum2Rate[0] + sum2Rate[1] + sum2Rate[2] + sum2Rate[3];
-			// never more than 6 dB over what this rate plays would give: a note heard only above 19.8 kHz (possible at
-			// 88.2 / 96 kHz) would otherwise be raised by the floor alone, to the output limiter
-			const float den = std::max(std::max(std::sqrt(s2), s1 * 0.2f), 0.5f * std::max(std::sqrt(r2), r1 * 0.2f));
-			const float norm = kVolts * level / std::max(den, 1e-3f);
 			int groups = 0;
 			for (int g = 0; g < kGroups; g++) {
-				const float_4 target = a[g] * v.env[g] * norm;
+				const float_4 target = v.a[g] * v.env[g] * v.norm;
 				v.shown[g] = target;
 				v.damp[g] = (target - v.amp[g]) * iN;
-				v.dinc[g] = (incT[g] - v.inc[g]) * iN;
+				v.dinc[g] = (v.incT[g] - v.inc[g]) * iN;
 				if (hmax(rack::simd::fmax(target, v.amp[g])) > 0.f)
 					groups = g + 1;
 			}

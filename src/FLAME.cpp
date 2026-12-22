@@ -206,6 +206,16 @@ struct FLAME : BidooModule {
 	PFFFT_Setup *setups[3] = {};
 	float *work = nullptr, *workOut = nullptr;
 	float hann[MAXN];
+	// The analysis spread over the samples before a row (at most one transform per sample):
+	// side c's transform is computed d samples early with its d newest samples left out
+	// (pre[c], preD[c] = d), and on the row's sample those d samples are added bin by bin
+	// (d N/2 multiply-adds), so the row and AMP come at the same sample as before.
+	float *pre[2] = {};
+	int preD[2] = {};
+	float twCos[MAXN], twSin[MAXN];   // cos and sin of 2 pi n / MAXN
+	// the live spectrum's left side (size 2048, stereo), the right one done on the next sample
+	float liveMag[MAXN / 2 + 2] = {};
+	bool liveRightDue = false;
 	float input[2][MAXN] = {};          // left, right (right = left when IN R is not connected)
 	int inPos = 0, hop = 0;
 	bool stereo = false;                // IN R connected: the right side is analysed on its own
@@ -243,6 +253,7 @@ struct FLAME : BidooModule {
 	float outSmooth[2] = {};  // out through a 5 ms one-pole: no staircase at the row rate
 
 	FlameBand band;
+	bool bandCleared = false;   // band's filters reset since it last played
 	float sampleRate = 0.f;
 
 	dsp::SchmittTrigger sizeTriggers[3];
@@ -269,6 +280,12 @@ struct FLAME : BidooModule {
 			setups[i] = pffft_new_setup(512 << i, PFFFT_REAL);
 		work = (float *)pffft_aligned_malloc(MAXN * sizeof(float));
 		workOut = (float *)pffft_aligned_malloc(MAXN * sizeof(float));
+		for (int c = 0; c < 2; c++)
+			pre[c] = (float *)pffft_aligned_malloc(MAXN * sizeof(float));
+		for (int n = 0; n < MAXN; n++) {
+			twCos[n] = (float)std::cos(2.0 * M_PI * n / MAXN);
+			twSin[n] = (float)std::sin(2.0 * M_PI * n / MAXN);
+		}
 		setSize(1024);
 	}
 
@@ -277,6 +294,8 @@ struct FLAME : BidooModule {
 			pffft_destroy_setup(s);
 		pffft_aligned_free(work);
 		pffft_aligned_free(workOut);
+		for (float *p : pre)
+			pffft_aligned_free(p);
 	}
 
 	void setSize(int n) {
@@ -295,6 +314,8 @@ struct FLAME : BidooModule {
 		std::memset(rowAmp, 0, sizeof(rowAmp));
 		rowsToClear = H;
 		inPos = hop = liveHop = head = filled = 0;
+		preD[0] = preD[1] = 0;
+		liveRightDue = false;
 		boxChanged = true;
 	}
 
@@ -327,16 +348,56 @@ struct FLAME : BidooModule {
 		return 10.0f * std::sqrt(8.0f * (float)std::max(e, 0.0) / 3.0f) / N;
 	}
 
+	PFFFT_Setup *setup() const {
+		return setups[N == 512 ? 0 : (N == 1024 ? 1 : 2)];
+	}
+
+	// side c's transform of the frame that ends d samples from now, its last d samples
+	// (not recorded yet) left out
+	void prepare(int c, int d) {
+		const float *in = input[c];
+		for (int k = 0; k < N - d; k++)
+			work[k] = in[(inPos + d + k) % N] * hann[k];
+		for (int k = N - d; k < N; k++)
+			work[k] = 0.f;
+		pffft_transform_ordered(setup(), work, pre[c], nullptr, PFFFT_FORWARD);
+		preD[c] = d;
+	}
+
 	// the magnitudes of side c's last N samples, oldest first, into r
 	void transform(int c, float *r) {
 		const float *in = input[c];
-		for (int k = 0; k < N; k++)
-			work[k] = in[(inPos + k) % N] * hann[k];
-		pffft_transform_ordered(setups[N == 512 ? 0 : (N == 1024 ? 1 : 2)], work, workOut, nullptr, PFFFT_FORWARD);
-		r[0] = 2.0f * std::fabs(workOut[0]);
+		const float *X = workOut;
+		if (preD[c] > 0) {
+			// the prepared transform, plus the d newest samples: sample j of the frame adds
+			// v e^(-2 pi i k j / N) to bin k (pffft's ordered layout: DC, Nyquist, then re, im)
+			float *P = pre[c];
+			const int st = MAXN / N;
+			for (int j = N - preD[c]; j < N; j++) {
+				const float v = in[(inPos + j) % N] * hann[j];
+				P[0] += v;
+				P[1] += (j & 1) ? -v : v;
+				int idx = 0;
+				for (int k = 1; k < N2; k++) {
+					idx += j;
+					if (idx >= N)
+						idx -= N;
+					P[2 * k] += v * twCos[idx * st];
+					P[2 * k + 1] -= v * twSin[idx * st];
+				}
+			}
+			preD[c] = 0;
+			X = P;
+		}
+		else {
+			for (int k = 0; k < N; k++)
+				work[k] = in[(inPos + k) % N] * hann[k];
+			pffft_transform_ordered(setup(), work, workOut, nullptr, PFFFT_FORWARD);
+		}
+		r[0] = 2.0f * std::fabs(X[0]);
 		for (int k = 1; k < N2; k++)
-			r[k] = 2.0f * std::sqrt(workOut[2 * k] * workOut[2 * k] + workOut[2 * k + 1] * workOut[2 * k + 1]);
-		r[N2] = 2.0f * std::fabs(workOut[1]);  // Nyquist, packed in [1]
+			r[k] = 2.0f * std::sqrt(X[2 * k] * X[2 * k] + X[2 * k + 1] * X[2 * k + 1]);
+		r[N2] = 2.0f * std::fabs(X[1]);  // Nyquist, packed in [1]
 	}
 
 	// both sides into mag, and their per-bin RMS into r (mono: the left side as it is)
@@ -371,10 +432,30 @@ struct FLAME : BidooModule {
 		publishLive(r);
 	}
 
-	// the live spectrum only, between two rows (size 2048)
+	// the live spectrum only, between two rows (size 2048). Display only: in stereo the
+	// right side is transformed on the next sample (one sample later, not seen), so no
+	// sample does two transforms
 	void analyseLive() {
+		if (stereo) {
+			transform(0, liveMag);
+			liveRightDue = true;
+			return;
+		}
 		int w = 1 - liveIdx.load(std::memory_order_relaxed);
-		transformBoth(live[w]);
+		transform(0, live[w]);
+		liveIdx.store(w, std::memory_order_release);
+		liveCount.fetch_add(1, std::memory_order_release);
+	}
+
+	void analyseLiveRight() {
+		liveRightDue = false;
+		if (!stereo)
+			return;
+		int w = 1 - liveIdx.load(std::memory_order_relaxed);
+		float *r = live[w];
+		transform(1, r);
+		for (int k = 0; k <= N2; k++)
+			r[k] = std::sqrt(0.5f * (liveMag[k] * liveMag[k] + r[k] * r[k]));
 		liveIdx.store(w, std::memory_order_release);
 		liveCount.fetch_add(1, std::memory_order_release);
 	}
@@ -520,9 +601,19 @@ struct FLAME : BidooModule {
 			}
 			else   // nothing to show or play without an input
 				out[0] = out[1] = 0.f;
+			preD[0] = preD[1] = 0;
 		}
 		else {
-			if (liveHop >= LIVE_HOP && anyInput()) {
+			// the next row's transforms, one per sample: left 2 samples ahead (stereo) or 1,
+			// right 1 ahead. One missed (an input plugged in between) is done in full
+			const bool in = anyInput();
+			if (in && hop == N2 - (stereo ? 2 : 1))
+				prepare(0, N2 - hop);
+			else if (in && stereo && hop == N2 - 1)
+				prepare(1, 1);
+			if (liveRightDue)
+				analyseLiveRight();
+			else if (liveHop >= LIVE_HOP && in) {
 				liveHop = 0;
 				analyseLive();
 			}
@@ -546,9 +637,12 @@ struct FLAME : BidooModule {
 			if (!band.silent()) {
 				bandL = band.process(0, inL);
 				bandR = stereo ? band.process(1, inR) : bandL;
+				bandCleared = false;
 			}
-			else
+			else if (!bandCleared) {   // once, going silent: nothing touches the filters until it plays again
 				band.reset();
+				bandCleared = true;
+			}
 		}
 		// a loud polyphonic cable sums to tens of volts: linear up to 8 V, then under 10 V
 		outputs[BAND_L_OUTPUT].setVoltage(bidooSoftLimit(bandL));

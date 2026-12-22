@@ -397,6 +397,49 @@ int main() {
 		std::printf("1 voice x 64 harmonics: %.2f %% of one core at 48 kHz [%g]\n", 100.0 * s1 / 10.0, sink * 0.f);
 	}
 	{
+		// a strummed chord: 16 voices held, then released and struck again one after the other, an edge every 3
+		// samples. Each edge is a control step; the held voices whose controls did not move reuse their spectrum, so
+		// the worst sample of the strum costs little more than a plain control step (it was 16 voices' full spectra)
+		Rig r;
+		for (int i = 0; i < kBars; i++)
+			r.bars.v[0][i] = 1.f;
+		r.io.voctChannels = 16;
+		r.io.gate = r.gate;
+		r.io.gateChannels = 16;
+		for (int c = 0; c < 16; c++) {
+			r.voct[c] = -3.f + c / 12.f;
+			r.gate[c] = 10.f;
+		}
+		r.run(4800);
+		// the best of 50 strums: a busy machine stretches some samples, never shortens one
+		double worstStrum = 1.0, worstPlain = 1.0, strumTotal = 1.0;
+		for (int rep = 0; rep < 50; rep++) {
+			for (int c = 0; c < 16; c++)
+				r.gate[c] = 0.f;
+			r.run(2400);
+			double w = 0.0, sum = 0.0, p = 0.0;
+			for (int i = 0; i < 48; i++) {
+				if (i % 3 == 0)
+					r.gate[i / 3] = 10.f;
+				const auto t = std::chrono::steady_clock::now();
+				r.e.process(r.io);
+				const double d = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+				w = std::max(w, d);
+				sum += d;
+			}
+			for (int i = 0; i < 96; i++) {   // held: plain control steps every 32 samples
+				const auto t = std::chrono::steady_clock::now();
+				r.e.process(r.io);
+				p = std::max(p, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+			}
+			worstStrum = std::min(worstStrum, w);
+			strumTotal = std::min(strumTotal, sum);
+			worstPlain = std::min(worstPlain, p);
+		}
+		std::printf("strum of 16 edges: worst sample %.1f us, %.1f us per strum (a held chord's worst: %.1f us)\n",
+			1e6 * worstStrum, 1e6 * strumTotal, 1e6 * worstPlain);
+	}
+	{
 		// the drawing: a brush stroke sets the bars it crosses, a wide one moves the neighbours less, a line is exact
 		float p[kBars] = {};
 		strokeBars(p, 10.f, 0.5f, 20.f, 0.5f, 1.f);

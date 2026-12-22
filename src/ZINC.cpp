@@ -40,6 +40,34 @@ struct ZBiquadState {
 	}
 };
 
+// BEGIN ZincEnvelope (tools: the F-1081 check extracts this block)
+// The bands' envelope followers, four bands per float_4: a one-pole whose coefficient is the attack's while the
+// band's level is over the envelope, the decay's otherwise. "Smooth bass envelopes" (right-click, on by default;
+// a saved patch keeps its choice) gives each band a time constant of at least one period of its centre (10 ms at 100 Hz), and a
+// second one-pole of one period after it: at the default 1.5 ms the follower tracks each half period of a bass band
+// (a ripple at twice its frequency that grains the carrier). From about 700 Hz up the bands keep the knobs' times
+// (the second stage under 1.5 ms there: 0.1 ms at 10 kHz).
+struct ZincEnvelope {
+	float_4 env = 0.f, smooth = 0.f;
+	// a one-pole's coefficient for a time constant of one period of the band's centre
+	static float_4 periodCoef(float_4 freq, float sampleRate) {
+		return 1.f - simd::exp(-freq / sampleRate);
+	}
+	// the default follower; returns the envelope
+	inline float_4 step(float_4 peak, float cAttack, float cDecay) {
+		float_4 c = simd::ifelse(peak > env, float_4(cAttack), float_4(cDecay));
+		env += c * (peak - env);
+		return env;
+	}
+	inline float_4 stepSmooth(float_4 peak, float cAttack, float cDecay, float_4 cBand) {
+		float_4 c = simd::ifelse(peak > env, float_4(cAttack), float_4(cDecay));
+		env += simd::fmin(c, cBand) * (peak - env);
+		smooth += cBand * (env - smooth);
+		return smooth;
+	}
+};
+// END ZincEnvelope
+
 struct ZINC : BidooModule {
 	enum ParamIds {
 		BG_PARAM,
@@ -88,6 +116,11 @@ struct ZINC : BidooModule {
 	// envelope follower: one-pole coefficients for the attack and decay knobs
 	float tunedAttack = -1.f, tunedDecay = -1.f, envRate = 0.f;
 	float cAttack = 1.f, cDecay = 1.f;
+	// right-click "Smooth bass envelopes" (ZincEnvelope), saved as "smoothBassEnvelopes"; on when the key is missing
+	std::atomic<bool> smoothBass{true};
+	bool smoothRunning = false;
+	ZincEnvelope envelopes[BANDS4];
+	float_4 cBand[BANDS4];
 	// the gain knobs glide: they move in steps, one per frame of the UI
 	KnobGlide modGlide, carrGlide, outGlide;
 	float_4 bandNow[BANDS4] = {};   // the band gains' glide, four lanes at a time (KnobGlide's arithmetic)
@@ -137,6 +170,20 @@ struct ZINC : BidooModule {
 		envRate = sampleRate;
 		cAttack = 1.f - std::exp(-1.f / (knobToSeconds(a) * sampleRate));
 		cDecay = 1.f - std::exp(-1.f / (knobToSeconds(d) * sampleRate));
+		for (int i = 0; i < BANDS4; i++)
+			cBand[i] = ZincEnvelope::periodCoef(freq[i], sampleRate);
+	}
+
+	json_t *dataToJson() override {
+		json_t *rootJ = BidooModule::dataToJson();
+		json_object_set_new(rootJ, "smoothBassEnvelopes", json_boolean(smoothBass.load()));
+		return rootJ;
+	}
+
+	void dataFromJson(json_t *rootJ) override {
+		BidooModule::dataFromJson(rootJ);
+		if (json_t *sbJ = json_object_get(rootJ, "smoothBassEnvelopes"))
+			smoothBass = json_is_true(sbJ);
 	}
 
 	ZINC() {
@@ -169,8 +216,10 @@ struct ZINC : BidooModule {
 	void process(const ProcessArgs &args) override {
 		if (!inputs[IN_MOD].isConnected() && !inputs[IN_CARR].isConnected()) {
 			// idle: where the envelopes would have decayed to
-			for (int i = 0; i < BANDS4; i++)
+			for (int i = 0; i < BANDS4; i++) {
 				mem[i] = 0.f;
+				envelopes[i] = ZincEnvelope();
+			}
 			outputs[OUT].setVoltage(0.f);
 			outputs[OUT].setChannels(1);
 			return;
@@ -191,14 +240,18 @@ struct ZINC : BidooModule {
 		float gCarr = carrGlide.step(params[GCARR_PARAM].getValue(), k) * carNorm;
 		float gOut = outGlide.step(params[G_PARAM].getValue(), k);
 
+		// switching the option: the follower goes on from where the envelope shows
+		const bool smooth = smoothBass.load(std::memory_order_relaxed);
+		if (smooth != smoothRunning) {
+			for (int i = 0; i < BANDS4; i++)
+				envelopes[i].env = envelopes[i].smooth = mem[i];
+			smoothRunning = smooth;
+		}
 		float_4 bgs[BANDS4];
 		for (int i = 0; i < BANDS4; i++) {
-			float_4 coeff = mem[i];
 			float_4 peak = abs(iState[i + BANDS4].process(iFilter[i + BANDS4], iState[i].process(iFilter[i], inM * gMod)));
 			// the envelope: a one-pole, its attack or its decay
-			float_4 c = simd::ifelse(peak > coeff, float_4(cAttack), float_4(cDecay));
-			coeff += c * (peak - coeff);
-			mem[i] = coeff;
+			mem[i] = smooth ? envelopes[i].stepSmooth(peak, cAttack, cDecay, cBand[i]) : envelopes[i].step(peak, cAttack, cDecay);
 			const float_4 target = {params[BG_PARAM + i*4].getValue(), params[BG_PARAM + i*4+1].getValue(), params[BG_PARAM + i*4+2].getValue(), params[BG_PARAM + i*4+3].getValue()};
 			const float_4 d = target - bandNow[i];
 			bandNow[i] = bandStarted ? simd::ifelse(simd::fabs(d) < 1e-5f, target, bandNow[i] + k * d) : target;
@@ -323,6 +376,16 @@ struct BidooziNCColoredKnob : RoundKnob {
 };
 
 struct ZINCWidget : BidooWidget {
+	void appendContextMenu(Menu *menu) override {
+		BidooWidget::appendContextMenu(menu);
+		ZINC *m = dynamic_cast<ZINC*>(this->module);
+		if (!m)
+			return;
+		menu->addChild(new MenuSeparator());
+		menu->addChild(createBoolMenuItem("Smooth bass envelopes", "less grain under 300 Hz",
+			[=]() { return m->smoothBass.load(); },
+			[=](bool on) { m->smoothBass = on; }));
+	}
 
 	ZINCWidget(ZINC *module) {
 		setModule(module);

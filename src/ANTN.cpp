@@ -4,12 +4,13 @@
 #include "dsp/digital.hpp"
 #include "dsp/resampler.hpp"
 #include "BidooComponents.hpp"
-#include "dsp/ringbuffer.hpp"
+#include "dep/bidoo-dsp/bidoo/dsp/delay/FractionalReads.h"
 #include <algorithm>
 #include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -24,8 +25,139 @@
 
 using namespace std;
 
-// Decoded audio waiting to be played: 2 MB, about 5 s at 48 kHz.
+// Decoded audio waiting to be played: 3 MB, about 5 s at 48 kHz.
 const size_t AUDIOSIZE = 1 << 18;
+
+// ---- AntnRing begin (tools: a standalone check extracts this part)
+// Decoded frames, tagged with the stream generation that made them. Single producer (the worker pushes),
+// single consumer (the audio thread reads and drops: a station change bumps the generation and the audio
+// thread drops the older frames when it sees them; the worker never resets the ring). The counters only grow.
+struct AntnFrame {
+  float l, r;
+  uint32_t gen;
+};
+
+template <size_t N>
+struct AntnRing {
+  static_assert((N & (N - 1)) == 0, "a power of two");
+  std::unique_ptr<AntnFrame[]> buf{new AntnFrame[N]};
+  std::atomic<size_t> w{0}, r{0};
+
+  // any thread: the frames held (r first, so w is never older than it)
+  size_t size() const {
+    const size_t rr = r.load(std::memory_order_acquire);
+    return w.load(std::memory_order_acquire) - rr;
+  }
+  bool empty() const {
+    return size() == 0;
+  }
+  // producer
+  size_t space() const {
+    return N - (w.load(std::memory_order_relaxed) - r.load(std::memory_order_acquire));
+  }
+  void push(const float *l, const float *rt, int n, uint32_t gen) {
+    const size_t at = w.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; i++)
+      buf[(at + i) & (N - 1)] = {l[i], rt[i], gen};
+    w.store(at + n, std::memory_order_release);
+  }
+  // consumer
+  const AntnFrame &front() const {
+    return buf[r.load(std::memory_order_relaxed) & (N - 1)];
+  }
+  void pop() {
+    r.store(r.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  }
+  void dropAll() {
+    r.store(w.load(std::memory_order_acquire), std::memory_order_release);
+  }
+  // drops up to `most` frames of another generation from the front; true when the front is a frame of `gen`:
+  // then every frame behind it is too (the worker's generations only grow, and `gen` is the newest). Empty
+  // gives false: what the worker pushes next may still be of the old stream.
+  bool dropStale(uint32_t gen, int most) {
+    size_t rr = r.load(std::memory_order_relaxed);
+    const size_t ww = w.load(std::memory_order_acquire);
+    while (rr != ww && buf[rr & (N - 1)].gen != gen && most-- > 0)
+      rr++;
+    r.store(rr, std::memory_order_release);
+    return rr != ww && buf[rr & (N - 1)].gen == gen;
+  }
+};
+
+// The audio thread's read of the ring at a ratio a hair off 1, so the fill stays near its target whatever the
+// drift between the station's clock and the audio interface's: a slow PI loop on the fill (critically damped,
+// about 1000 s; within +-0.5 %), the frames read through bidoo-dsp's 16-tap windowed sinc (flat to about 18 kHz
+// at 44.1 kHz, the same at every fraction) 9 frames behind the newest. At a ratio of exactly 1 it gives the
+// frames as they are. Above twice the target (a burst, a file: the worker is held back) the loop lets go and
+// its integral relaxes to 0, so a file plays at its speed.
+struct AntnReader {
+  static constexpr int H = 64;
+  float hl[H] = {}, hr[H] = {};
+  int hpos = 0;
+  double phase = 0.0;
+  double integ = 0.0;
+  double ratio = 1.0;
+
+  struct Tap {
+    const float *h;
+    int pos;
+    float at(int age) const {
+      return h[(pos - 1 - age) & (H - 1)];
+    }
+    int maxDelay() const {
+      return H;
+    }
+  };
+
+  void reset() {
+    std::fill(hl, hl + H, 0.f);
+    std::fill(hr, hr + H, 0.f);
+    hpos = 0;
+    phase = 0.0;
+    integ = 0.0;
+    ratio = 1.0;
+  }
+  // once a sample, while it plays: the fill and its target in frames
+  void track(size_t fill, size_t target, double sampleRate) {
+    const double t = (double)std::max<size_t>(target, 1);
+    const double f = (double)fill;
+    const double dt = 1.0 / std::max(sampleRate, 1.0);
+    if (f > 2.0 * t) {
+      integ -= integ * dt / 20.0;   // let go, the integral back to 0 in about 20 s
+    }
+    else {
+      const double e = (f - t) / t;   // -1..1
+      integ = std::clamp(integ + 1e-6 * e * dt, -0.005, 0.005);
+      ratio = 1.0 + std::clamp(0.002 * e + integ, -0.005, 0.005);
+      return;
+    }
+    ratio = 1.0 + std::clamp(integ, -0.005, 0.005);
+  }
+  // the next output frame; false (nothing taken) when the ring has too few frames of `gen`
+  template <typename Ring>
+  bool next(Ring &ring, float &l, float &r) {
+    double p = phase + ratio;
+    const int need = (int)p;
+    if (need > 0) {
+      if (ring.size() < (size_t)need)
+        return false;
+      for (int k = 0; k < need; k++) {
+        const AntnFrame &fr = ring.front();
+        hl[hpos & (H - 1)] = fr.l;
+        hr[hpos & (H - 1)] = fr.r;
+        hpos++;
+        ring.pop();
+      }
+      p -= need;
+    }
+    phase = p;
+    const float d = 8.f + (float)(1.0 - p);
+    l = bidoo::dsp::readSinc(Tap{hl, hpos}, d);
+    r = bidoo::dsp::readSinc(Tap{hr, hpos}, d);
+    return true;
+  }
+};
+// ---- AntnRing end
 // Compressed bytes needed before decoding, so minimp3 and FAAD2 always see whole frames.
 const size_t DECODE_MIN_BYTES = 16384;
 // Bytes looked at to tell the format (and a playlist or web page from audio).
@@ -253,8 +385,9 @@ struct ANTN : BidooModule {
   // Worker -> panel
   std::atomic<size_t> pendingBytes{0};
 
-  // Single producer (worker), single consumer (audio thread).
-  dsp::RingBuffer<dsp::Frame<2>, AUDIOSIZE> audio;
+  // Single producer (worker), single consumer (audio thread): only the audio thread reads or drops.
+  AntnRing<AUDIOSIZE> audio;
+  AntnReader reader;   // audio thread only
 
   // Audio thread only
 	dsp::SchmittTrigger trigTrigger;
@@ -378,8 +511,10 @@ struct ANTN : BidooModule {
 	void process(const ProcessArgs &args) override;
 
   void onSampleRateChange(const SampleRateChangeEvent &e) override {
-    // What is buffered was resampled for the old rate.
-    audio.clear();
+    // What is buffered was resampled for the old rate. The engine does not run process() meanwhile: this
+    // stands in for the consumer.
+    audio.dropAll();
+    reader.reset();
     buffered = false;
   }
 
@@ -488,14 +623,23 @@ CURL *ANTN::createCurl(StreamCtx &ctx, const std::string &u) {
 void ANTN::pushFrames(StreamCtx &ctx, const dsp::Frame<2> *frames, int n) {
   // Back-pressure: wait for the audio thread to make room. Not reading from
   // the socket meanwhile lets TCP slow the server down.
-  while (audio.capacity() < (size_t)n) {
+  while (audio.space() < (size_t)n) {
     if (shouldAbort(ctx.gen)) {
       ctx.aborted = true;
       return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  audio.pushBuffer(frames, n);
+  float l[64], r[64];
+  for (int i = 0; i < n;) {
+    const int k = std::min(n - i, 64);
+    for (int j = 0; j < k; j++) {
+      l[j] = frames[i + j].samples[0];
+      r[j] = frames[i + j].samples[1];
+    }
+    audio.push(l, r, k, ctx.gen);
+    i += k;
+  }
   // Waiting for room is not a stalled connection.
   ctx.lastData = std::chrono::steady_clock::now();
 }
@@ -920,9 +1064,7 @@ void ANTN::workerLoop() {
       continue;
     }
     handled = g;
-    // the previous stream (this thread) has stopped pushing: drop the frames it pushed after the audio
-    // thread's clear. Safe: the audio thread reads nothing while it prebuffers the new stream
-    audio.clear();
+    // the frames the previous stream pushed are tagged with its generation: the audio thread drops them
     failed = false;
     bool ok = runStream(getUrl(), g);
     if (startCount != g)
@@ -950,49 +1092,55 @@ void ANTN::process(const ProcessArgs &args) {
   if (startRequest.load(std::memory_order_relaxed) && startRequest.exchange(false))
     start = true;
   if (start) {
-    // nothing of the previous stream may play in the new one
-    audio.clear();
+    // nothing of the previous stream may play in the new one: dropped here, and what its worker still
+    // pushes (tagged with the old generation) is dropped below
+    audio.dropAll();
     gen = ++startCount;
+    reader.reset();
     buffered = false;
     playing = true;
   }
 
   bool haveFrame = false;
-  dsp::Frame<2> frame = {};
+  float fl = 0.f, fr = 0.f;
+  // frames of an older stream: dropped (a few thousand a sample at most). `fresh`: the ring holds frames of this
+  // stream, and only those (while false, nothing is read: an empty ring may still get the old stream's last frames)
+  const bool fresh = audio.dropStale(gen, 4096);
   if (playing) {
     bool done = (doneGen == gen);
     if (!buffered) {
-      if (audio.size() >= prebufferFrames() || (done && !audio.empty()))
+      if (fresh && (audio.size() >= prebufferFrames() || done))
         buffered = true;
-      else if (done)
+      else if (done && audio.empty())
         playing = false;
     }
     if (buffered) {
-      if (audio.empty()) {
+      if (fresh)
+        reader.track(audio.size(), prebufferFrames(), args.sampleRate);
+      if (!fresh || !reader.next(audio, fl, fr)) {
         // Underrun: wait for the buffer to fill again, or stop if the stream is over.
         buffered = false;
+        reader.phase = 0.0;
         if (done)
           playing = false;
       }
       else {
-        frame = audio.shift();
         haveFrame = true;
       }
     }
   }
-  else if (env > 0.f && !audio.empty()) {
+  else if (env > 0.f && fresh && reader.next(audio, fl, fr)) {
     // Stopped: the fade out plays on the frames already buffered.
-    frame = audio.shift();
     haveFrame = true;
   }
   else {
-    audio.clear();
+    audio.dropAll();
     buffered = false;
   }
 
   if (haveFrame) {
-    lastL = frame.samples[0];
-    lastR = frame.samples[1];
+    lastL = fl;
+    lastR = fr;
   }
   const float fadeStep = args.sampleTime / 0.005f;
   if (playing && haveFrame)

@@ -317,6 +317,13 @@ public:
 	void process(const float *inL, const float *inR, const double *ppq, bool running, double bpm, bool resampleOut,
 	             const Controls &ctl, float *outL, float *outR, float *wetL, float *wetR) {
 		const int n = kBlock;
+		// a NaN or an infinity at the input would be recorded into the loop (and the history) for good
+		for (int i = 0; i < n; i++) {
+			cleanL[i] = std::isfinite(inL[i]) ? inL[i] : 0.f;
+			cleanR[i] = std::isfinite(inR[i]) ? inR[i] : 0.f;
+		}
+		inL = cleanL;
+		inR = cleanR;
 		if (clearRequest.exchange(false)) {
 			if (capState == 2)
 				capState = 0;
@@ -509,8 +516,10 @@ public:
 				outPeaks[b] = std::max(outPeaks[b], std::max(std::fabs(wetL[i]), std::fabs(wetR[i])));
 			}
 		}
-		std::copy(outL, outL + n, lastOutL);
-		std::copy(outR, outR + n, lastOutR);
+		for (int i = 0; i < n; i++) {
+			lastOutL[i] = std::isfinite(outL[i]) ? outL[i] : 0.f;
+			lastOutR[i] = std::isfinite(outR[i]) ? outR[i] : 0.f;
+		}
 	}
 
 	// for the display: the loop a capture records into
@@ -547,8 +556,10 @@ public:
 		if (f < 0)
 			lp.allocate(std::min<int64_t>(total, kLoopFrames));
 		total = std::min<int64_t>(total, lp.capacity());
-		std::copy(l, l + total, lp.l.begin());
-		std::copy(r, r + total, lp.r.begin());
+		for (int64_t i = 0; i < total; i++) {
+			lp.l[(size_t)i] = std::isfinite(l[i]) ? l[i] : 0.f;
+			lp.r[(size_t)i] = std::isfinite(r[i]) ? r[i] : 0.f;
+		}
 		lp.pre = std::clamp(pre, 0, (int)std::max<int64_t>(0, total - 1));
 		lp.frames = total - lp.pre;
 		lp.beats = beats;
@@ -761,6 +772,7 @@ private:
 	const g::Pattern *pattern = &scenes[0].pattern;
 	float engL[kBlock] = {}, engR[kBlock] = {};
 	float lastOutL[kBlock] = {}, lastOutR[kBlock] = {};
+	float cleanL[kBlock] = {}, cleanR[kBlock] = {};   // the input, NaN and infinity to 0
 
 	// capture
 	float preRing[2][kPreMax] = {};

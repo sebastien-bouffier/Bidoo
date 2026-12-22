@@ -9,6 +9,19 @@ Fixes
 - TIARE: while DIST moves, only the waves patched and the voices playing get their offset worked out again (less CPU); no change of sound.
 - TIARE: the waves' DC offset is worked out once per wave instead of once per voice when DIST comes from the knob, and its fixed parts are cached (less CPU); no change of sound.
 - cOPIA: installing a loop while the engine reads it now waits 50 ms at most, as meant (it could wait about 0.8 s on Windows).
+Improvements
+- BAFIS: polyphonic patches run four channels at once in SIMD, through the same 4x folder as one channel (below): about 10 % less CPU than 2.7.19 at 8 channels, where 4x one channel at a time would cost about 1.4x
+- pErCO, lIMbO: a cutoff modulated by an audio-rate CV costs about three times less CPU on 16 channels (pErCO now filters four channels at once), no audible change (the cutoff's prewarp is within 4e-7 of the old one)
+- fLAME: no more CPU peaks each time a history row is analysed (one FFT per sample at most, about half the worst-case cost in stereo), and nothing is recomputed while the box is empty. No change of sound
+- PRiSME: a strummed chord no longer makes CPU spikes: on each new note only the voices whose settings moved are worked out again (about half the CPU at the peak), no change of sound
+- SPORE: a NaN at the input no longer comes out again for 4 s, and moving the window shape (Tukey, Blackman) costs about ten times less CPU. No change of sound
+- cOPIA, SOUNAIRE: a NaN at the input is no longer recorded into the loop or the recording (a float WAV holding a NaN loads it as silence)
+- SOUNAIRE: changing the pool preset or rate no longer takes a lock on the audio thread
+- antN: no more periodic dropouts or bits of the old station after a change: only the audio thread empties the buffer, and a tiny speed correction (within 0.5 %) keeps it filled against clock drift; the output is 9 samples later
+- liMonADe: new right-click option "High-quality anti-aliasing": the treble stays steady during a pitch sweep (no breathing at each octave), and soft and hard sync alias far less in the treble (soft sync about 50 dB cleaner at high notes). The output is 0.25 ms late while it is on. On by default (turn it off in the right-click menu); a patch that saved the option keeps it
+- ziNC: new right-click option "Smooth bass envelopes": the bands under about 300 Hz no longer follow each half period of the bass, so the grain in the low end goes away (ripple of a 100 Hz band from 5.8 dB to 0.07 dB), at the cost of a slower attack there. On by default (turn it off in the right-click menu); a patch that saved the option keeps it
+- cANARd: in samples longer than about 5.8 min (48 kHz), the loop and slice points fall exactly on the frames set, and playing faster than 1x no longer aliases (the band-limited copies are built for any length). Saved patches load as before
+- pARtiCuLeS: when the buffer is taken to a new sample rate, high content no longer folds back as aliasing (band-limited resampling from the DSP library instead of Hermite)
 Changes of sound
 - BAFIS: the folder now runs at 4x (it was 2x), for all three types: the sin fold at full drive no longer folds back (aliases about -78 dB instead of -17 dB), tanh and clip are cleaner too (about -64 and -61 dB instead of -40 and -38). A very slight change of phase in the highs; about 1.4x the CPU.
 - fiLTRe: Ladder 24 and the Potion phaser use a faster tanh (a very slight change at high drive) and now run whole at 2x, driven or not: a hot input no longer folds the filter's harmonics back (aliases about -44 dB instead of -28 dB at full drive). Their dry goes through the same half-band filters, so MIX below 100 % does not comb; the dry of these two types is now very slightly phase-shifted in the highs. Their cutoff and phaser notches are prewarped at the new rate, so near 20 kHz they sit slightly differently. About 1.8x their CPU.

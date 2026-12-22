@@ -26,6 +26,43 @@ inline float canardSoftLimit(float x) {
 	return std::copysign(8.0f + 1.95f * std::tanh((a - 8.0f) * 0.5f), x);
 }
 
+// The region played, in frames: the START, LENGTH and FADE knobs plus CV (0..10) over the slice [sliceStart, sliceEnd].
+// In double: a float holds whole frames only up to 2^24 (5.8 min at 48 kHz), past that the loop points were rounded.
+struct CanardRegion {
+	double start = 0.0, length = 0.0, fade = 0.0;
+};
+inline CanardRegion canardRegion(float startCv, float lengthCv, float fadeCv, int sliceStart, int sliceEnd) {
+	CanardRegion r;
+	r.start = sliceStart + (double)startCv * 0.1 * (double)(sliceEnd - sliceStart);
+	r.length = std::max(std::min((double)lengthCv * 0.1 * (double)(sliceEnd - sliceStart + 1), std::max(sliceEnd - r.start, 1.0)), 1.0);
+	r.fade = (double)fadeCv * 0.1 * std::floor(r.length / 2);
+	return r;
+}
+
+// The band-limited copies, for a sample of any length (sampleread::Mip::build stops at 2^24 frames, so a long sample
+// pitched up aliased). On the worker. They cost about 1.9 times the sample's memory: without that memory the sample
+// plays without them rather than failing to load.
+inline std::shared_ptr<const sampleread::Mip<2>> canardMip(const float *src, int frames) {
+	auto m = std::make_shared<sampleread::Mip<2>>();
+	if (frames < 2)
+		return m;
+	try {
+		for (int k = 0; k < sampleread::Mip<2>::LEVELS; k++) {
+			if (k == 0)
+				sampleread::lowpass<2>(src, frames, 1, m->lv[0]);
+			else
+				sampleread::lowpass<2>(m->lv[k - 1].data(), m->n[k - 1], 2, m->lv[k]);
+			m->n[k] = (int)(m->lv[k].size() / 2);
+			if (m->n[k] < 2)
+				break;
+		}
+	}
+	catch (const std::bad_alloc &) {
+		m->clear();
+	}
+	return m;
+}
+
 // A sample and its slice markers (the first is always 0), with an overview
 // for the display. Never changed once handed to the audio thread: an edit
 // builds a new one on the worker. The display and the patch storage share it
@@ -50,11 +87,8 @@ struct CanardSample {
 	}
 
 	void finish() {
-		if (!mip && size() > 0) {
-			auto m = std::make_shared<sampleread::Mip<2>>();
-			m->build((const float *)frames.data(), size());
-			mip = m;
-		}
+		if (!mip && size() > 0)
+			mip = canardMip((const float *)frames.data(), size());
 		std::sort(slices.begin(), slices.end());
 		slices.erase(std::unique(slices.begin(), slices.end()), slices.end());
 		slices.erase(std::remove_if(slices.begin(), slices.end(), [&](int s) { return s < 0 || (s > 0 && s >= size()); }), slices.end());
@@ -81,7 +115,7 @@ struct CanardChunk {
 struct CanardVoice {
 	bool play = false;
 	double samplePos = 0.0;  // double: a float loses the pitch far into long samples
-	float sampleStart = 0.0f, loopLength = 0.0f, fadeLenght = 0.0f;
+	double sampleStart = 0.0, loopLength = 0.0, fadeLenght = 0.0;  // double: past 2^24 frames a float rounds them
 	float direction = 1.0f;  // ping-pong flips it
 	float speed = 1.0f;
 	float speedOct = 0.f;    // speed = 2^speedOct, exp2 only when it moves
@@ -165,7 +199,7 @@ struct CANARD : BidooModule {
 	int nVoices = 1;
 	// for the display: the first voice's region, and every playing head
 	double samplePos = 0.0;
-	float sampleStart = 0.0f, loopLength = 0.0f, fadeLenght = 0.0f;
+	double sampleStart = 0.0, loopLength = 0.0, fadeLenght = 0.0;  // double: past 2^24 frames a float rounds them
 	float heads[16] = {};
 	std::atomic<int> headCount{0};
 	// A sample replaced while it plays: the old one stays alive until its heads have faded out (then it is retired)
@@ -729,9 +763,12 @@ struct CANARD : BidooModule {
 			sliceEnd = (slice < n - 1) ? (smp->slices[slice + 1] - 1) : (totalSampleCount - 1);
 		}
 		if (totalSampleCount > 0) {
-			v.sampleStart = rescale(clamp(inputs[SAMPLE_START_INPUT].getPolyVoltage(c) + params[SAMPLE_START_PARAM].getValue(), 0.0f, 10.0f), 0.0f, 10.0f, sliceStart, sliceEnd);
-			v.loopLength = clamp(rescale(clamp(inputs[LOOP_LENGTH_INPUT].getPolyVoltage(c) + params[LOOP_LENGTH_PARAM].getValue(), 0.0f, 10.0f), 0.0f, 10.0f, 0.0f, sliceEnd - sliceStart + 1), 1.0f, std::max(sliceEnd - v.sampleStart, 1.0f));
-			v.fadeLenght = rescale(clamp(inputs[FADE_INPUT].getPolyVoltage(c) + params[FADE_PARAM].getValue(), 0.0f, 10.0f), 0.0f, 10.0f, 0.0f, std::floor(v.loopLength / 2));
+			const CanardRegion r = canardRegion(clamp(inputs[SAMPLE_START_INPUT].getPolyVoltage(c) + params[SAMPLE_START_PARAM].getValue(), 0.0f, 10.0f),
+				clamp(inputs[LOOP_LENGTH_INPUT].getPolyVoltage(c) + params[LOOP_LENGTH_PARAM].getValue(), 0.0f, 10.0f),
+				clamp(inputs[FADE_INPUT].getPolyVoltage(c) + params[FADE_PARAM].getValue(), 0.0f, 10.0f), sliceStart, sliceEnd);
+			v.sampleStart = r.start;
+			v.loopLength = r.length;
+			v.fadeLenght = r.fade;
 		}
 		else {
 			v.loopLength = 0;
@@ -867,7 +904,7 @@ void CANARD::playVoice(int c, CanardVoice &v, int trigMode, int readMode, int fa
 	bool trig = v.trigTrigger.process(inputs[TRIG_INPUT].getPolyVoltage(c), 0.1f, 1.f);
 	bool gateRise = v.gateTrigger.process(inputs[GATE_INPUT].getPolyVoltage(c), 0.1f, 1.f);
 	bool gateHigh = v.gateTrigger.isHigh();
-	float end = v.sampleStart + v.loopLength;
+	const double end = v.sampleStart + v.loopLength;
 	bool advance = false;
 
 	bool scrub = false;
@@ -913,7 +950,7 @@ void CANARD::playVoice(int c, CanardVoice &v, int trigMode, int readMode, int fa
 	const double behind = forward ? v.sampleStart - v.samplePos : v.samplePos - end;
 	if (advance && behind > 8.0 && v.dc.in >= 1.f) {
 		v.jumpTail(v.samplePos + v.lastStep, v.lastStep, v.lastGain, fadeLen);
-		v.samplePos = std::min(std::max(v.samplePos, (double)v.sampleStart), (double)end);
+		v.samplePos = std::min(std::max(v.samplePos, v.sampleStart), end);
 		v.dc.fadeIn(fadeLen);
 		v.regionJump = true;
 	}
@@ -937,10 +974,10 @@ void CANARD::playVoice(int c, CanardVoice &v, int trigMode, int readMode, int fa
 			}
 			else {
 				v.direction = -v.direction;
-				v.samplePos = std::min(std::max(v.samplePos, (double)v.sampleStart), (double)end);
+				v.samplePos = std::min(std::max(v.samplePos, v.sampleStart), end);
 			}
 		}
-		v.samplePos = std::min(std::max(v.samplePos, (double)v.sampleStart), (double)end);
+		v.samplePos = std::min(std::max(v.samplePos, v.sampleStart), end);
 	}
 	else if (scrub)
 		step = (float)(v.samplePos - v.lastPos);
@@ -951,9 +988,9 @@ void CANARD::playVoice(int c, CanardVoice &v, int trigMode, int readMode, int fa
 		float rg = 1.f;
 		if (v.fadeLenght >= 1.0f) {
 			if ((v.samplePos - v.sampleStart) < v.fadeLenght)
-				rg = (float)(v.samplePos - v.sampleStart) / v.fadeLenght;
+				rg = (float)((v.samplePos - v.sampleStart) / v.fadeLenght);
 			else if ((end - v.samplePos) < v.fadeLenght)
-				rg = (float)(end - v.samplePos) / v.fadeLenght;
+				rg = (float)((end - v.samplePos) / v.fadeLenght);
 		}
 		if (v.regionJump)
 			v.regionGain = rg;

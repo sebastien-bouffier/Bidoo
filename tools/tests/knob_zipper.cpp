@@ -10,7 +10,7 @@
 //   knob_zipper.exe <user folder holding plugins-win-x64/Bidoo (or its .vcvplugin)> [model slug ...]
 // with C:/Program Files/VCV/Rack2Pro on PATH. Prints one line per knob whose move reads over the threshold
 // (ZIPPER_DB, 10 dB: knobs that glide read about 0 dB, the steps found on 2026-11-30 +14 to +39 dB). ZIPPER_ALL=1
-// prints every knob, NAN_ONLY=1 only the NaN check, CPU=1 only each module's cost (ns a sample at its defaults:
+// prints every knob, NAN_ONLY=1 only the NaN check, CPU=1 only each module's cost (CPU_CHANNELS=n: n channels in) (ns a sample at its defaults:
 // alternate runs of two builds, each in its own user folder, and keep the minimum). SOUND=1 only the sound checks
 // below: aliasing of BAFIS's folds and fiLTRe's driven Ladder 24 and Phaser (a 7919 Hz sine, the power off its
 // harmonics in dB under the total; run two builds to compare), and fiLTRe's audio FM on CUTOFF set up every 16
@@ -83,6 +83,7 @@ struct Runner {
 	double phase = 0.0;
 	bool nan = false;
 	float bad = NAN;   // the value injected once: NaN, then inf
+	int chans = 1;     // the input cables' channels (CPU_CHANNELS), the same sine on each
 
 	float step() {
 		const float x = nan ? bad : (float)(5.0 * std::sin(phase));
@@ -91,8 +92,9 @@ struct Runner {
 		if (phase > 2.0 * M_PI)
 			phase -= 2.0 * M_PI;
 		for (int i : ins) {
-			m->inputs[i].channels = 1;
-			m->inputs[i].setVoltage(x);
+			m->inputs[i].channels = chans;
+			for (int c = 0; c < chans; c++)
+				m->inputs[i].setVoltage(x, c);
 		}
 		engine::Module::ProcessArgs args;
 		args.sampleRate = kRate;
@@ -151,15 +153,16 @@ static double aliasDb(const std::vector<float> &y, int f0) {
 // A module with a sine of f0 Hz at `volts` on input `in`, params set, CV inputs given a sine each; output `out`
 static std::vector<float> runSine(engine::Module *m, int in, int out, int f0, float volts, int n,
                                   const std::vector<std::pair<int, float>> &params,
-                                  const std::vector<std::pair<int, float>> &cvs = {}, int cvHz = 0) {
+                                  const std::vector<std::pair<int, float>> &cvs = {}, int cvHz = 0, int chans = 1) {
 	for (auto &p : params)
 		m->params[p.first].setValue(p.second);
-	m->inputs[in].channels = 1;
+	m->inputs[in].channels = chans;
 	for (auto &c : cvs)
 		m->inputs[c.first].channels = 1;
 	std::vector<float> y;
 	for (int i = 0; i < 48000 + n; i++) {
-		m->inputs[in].setVoltage(volts * (float)std::sin(2.0 * M_PI * f0 * (double)i / kRate));
+		for (int c = 0; c < chans; c++)
+			m->inputs[in].setVoltage(volts * (float)std::sin(2.0 * M_PI * f0 * (double)i / kRate), c);
 		for (auto &c : cvs)
 			m->inputs[c.first].setVoltage(c.second * (float)std::sin(2.0 * M_PI * cvHz * (double)i / kRate));
 		engine::Module::ProcessArgs args;
@@ -185,19 +188,22 @@ static int soundChecks(plugin::Plugin *bidoo) {
 		return nullptr;
 	};
 	if (plugin::Model *md = model("BAFIS")) {
-		// band 4 (above 5 kHz, where the sine is), each fold type at full drive (GAIN 10), a 7919 Hz sine at 5 V
+		// band 4 (above 5 kHz, where the sine is), each fold type at full drive (GAIN 10), a 7919 Hz sine at 5 V;
+		// on one channel, and on four (the SIMD path, its own shaper)
 		const char *names[] = {"tanh", "sin", "clip"};
-		for (int type = 0; type < 3; type++) {
-			engine::Module *m = fresh(md);
-			std::vector<std::pair<int, float>> p = {{7 + 3, 10.f}, {11 + 3, (float)type}};
-			const double db = aliasDb(runSine(m, 0, 0, 7919, 5.f, 48000, p), 7919);
-			// sin(10 x) folded at -17 dB through 2x (F-1065): it must stay under -60 dB
-			const bool bad = type == 1 && db > -60.0;
-			std::printf("BAFIS     %s fold, drive 10: aliases %.1f dB%s\n", names[type], db, bad ? "  ALIASES" : "");
-			if (bad)
-				flagged++;
-			drop(m);
-		}
+		for (int chans : {1, 4})
+			for (int type = 0; type < 3; type++) {
+				engine::Module *m = fresh(md);
+				std::vector<std::pair<int, float>> p = {{7 + 3, 10.f}, {11 + 3, (float)type}};
+				const double db = aliasDb(runSine(m, 0, 0, 7919, 5.f, 48000, p, {}, 0, chans), 7919);
+				// sin(10 x) folded at -17 dB through 2x (F-1065): it must stay under -60 dB
+				const bool bad = type == 1 && db > -60.0;
+				std::printf("BAFIS     %s fold, drive 10, %d channel%s: aliases %.1f dB%s\n", names[type], chans, chans > 1 ? "s" : "",
+				            db, bad ? "  ALIASES" : "");
+				if (bad)
+					flagged++;
+				drop(m);
+			}
 	}
 	if (plugin::Model *md = model("FILTRE")) {
 		// TYPE 4 Ladder 24, 58 Phaser; CUTOFF 0.9 (10.5 kHz); DRIVE full; RES 0.3
@@ -410,6 +416,8 @@ int main(int argc, char **argv) {
 				}
 			}
 			Runner r{m, fx->second.first, fx->second.second};
+			if (const char *c = std::getenv("CPU_CHANNELS"))
+				r.chans = std::clamp(std::atoi(c), 1, 16);
 			r.run(48000);
 			double best = 1e30;
 			for (int k = 0; k < 7; k++) {
