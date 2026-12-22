@@ -50,6 +50,7 @@ public:
 	void reset();
 	void setup(int id, float cutoffHz, float res, float drive, float morph);
 	void process(float &l, float &r);
+	float dry(int ch) const;  // the last input, delayed as the filtered signal is (VoiceFilter::dry)
 	size_t memoryBytes() const;
 private:
 	struct Impl;
@@ -100,6 +101,11 @@ public:
 			f[1 - active].setup(oldId, cutoffHz, res, drive, morph);
 	}
 	void process(float &l, float &r) {
+		float dl, dr;
+		process(l, r, dl, dr);
+	}
+	// dl, dr: the input, delayed as the filtered signal is, for the dry of a mix (crossfaded with the type)
+	void process(float &l, float &r, float &dl, float &dr) {
 		if (fade > 0) {
 			float ol = l, or_ = r;
 			f[1 - active].process(ol, or_);
@@ -107,10 +113,14 @@ public:
 			const float a = (float)fade / (float)fadeLength;  // 1 -> 0: how much of the old type
 			l += a * (ol - l);
 			r += a * (or_ - r);
+			dl = f[active].dry(0) + a * (f[1 - active].dry(0) - f[active].dry(0));
+			dr = f[active].dry(1) + a * (f[1 - active].dry(1) - f[active].dry(1));
 			fade--;
 		}
 		else {
 			f[active].process(l, r);
+			dl = f[active].dry(0);
+			dr = f[active].dry(1);
 		}
 	}
 	size_t memoryBytes() const {

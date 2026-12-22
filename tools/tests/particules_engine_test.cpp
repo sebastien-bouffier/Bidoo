@@ -471,7 +471,7 @@ static double grainRms(double cyclesPerSample, double step) {
 	for (int64_t i = 0; i < n; i++)
 		s[(size_t)i] = (float)std::sin(2.0 * M_PI * cyclesPerSample * (double)i);
 	b.fill(s.data(), s.data(), n, 48000.0);
-	double sq = 0.0, pos = 100.37;
+	double sq = 0.0, pos = 2000.37;   // away from the file's start (silence before it: an edge, not an alias)
 	const int count = 4000;
 	for (int k = 0; k < count; k++, pos += step) {
 		float l, r;
@@ -493,7 +493,46 @@ static void grainsBandLimited() {
 	            20.0 * std::log10(fold16 / M_SQRT1_2 + 1e-12));
 }
 
+// a ring that has wrapped (written 2.5 times over), whose length is or is not a power of two: a read anywhere in it,
+// across its index 0 too (one stretch of time once it has wrapped), gives what was recorded there; the oldest and the
+// newest frames are read too (the kernel's reach older than the ring is history the copy still holds)
+static void ringReads() {
+	for (int64_t cap : {3000, 4096}) {
+		Buffer b;
+		b.allocate(cap, SR);
+		const double f = 0.01;   // cycles a frame
+		const int64_t total = cap * 5 / 2;
+		for (int64_t i = 0; i < total; i++) {
+			const float x = (float)std::sin(2.0 * M_PI * f * (double)i);
+			b.record(x, -x, 1.f);
+		}
+		double worst = 0.0, worstAt = 0.0;
+		for (double step : {1.0, 4.0, 16.0}) {
+			const int margin = step > 4.0 ? 600 : step > 1.0 ? 140 : 40;   // the newest frames: the kernel's reach ahead is not written yet
+			for (double p = 0.25; p < (double)cap; p += 7.5) {
+				double back = (double)(b.write - 1) - p;
+				back -= std::floor(back / (double)cap) * (double)cap;
+				if (back < margin)
+					continue;
+				float l, r;
+				b.read(p, step, l, r);
+				const double want = std::sin(2.0 * M_PI * f * ((double)(total - 1) - back));
+				const double err = std::max(std::fabs(l - want), std::fabs(r + want));
+				if (err > worst) {
+					worst = err;
+					worstAt = back;
+				}
+			}
+		}
+		CHECK(b.length == cap && b.write == total % cap, "ring of %lld: length %lld, write %lld", (long long)cap, (long long)b.length,
+		      (long long)b.write);
+		CHECK(worst < 0.01, "ring of %lld after a wrap: error %.4f at %.1f frames back", (long long)cap, worst, worstAt);
+		std::printf("ring of %lld, wrapped: worst read error %.5f\n", (long long)cap, worst);
+	}
+}
+
 int main() {
+	ringReads();
 	grainsBandLimited();
 	envelopes();
 	clockTiming();

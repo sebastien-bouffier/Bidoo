@@ -60,7 +60,9 @@ struct Buffer {
 		cap = std::max<int64_t>(64, frames);
 		l.assign((size_t)cap, 0.f);
 		r.assign((size_t)cap, 0.f);
-		hist.prepare((double)cap, 1.0, 3);
+		// room for the ring and the reach of a read of its oldest frame, older still (the eighth-rate copy's 64 taps
+		// and its half-bands' lag, under 600 frames): a ring of a power of two read garbage there
+		hist.prepare((double)(cap + 1024), 1.0, 3);
 		length = 0;
 		write = 0;
 		rate = sampleRate;

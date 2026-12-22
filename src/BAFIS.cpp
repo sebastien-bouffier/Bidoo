@@ -3,6 +3,7 @@
 #include "Svf.hpp"
 #include "dep/bidoo-dsp/bidoo/dsp/shaping/TanhPade.h"
 #include "dep/bidoo-dsp/bidoo/dsp/core/Trig.h"
+#include "dep/bidoo-dsp/bidoo/dsp/oversampling/IirHalfBand.h"
 #include <cstring>
 
 // Four bands split at three Linkwitz-Riley crossovers (24 dB/oct), each band
@@ -55,18 +56,19 @@ struct BafisSvf {
 	}
 };
 
-// The distortions, at twice the rate (a polyphase IIR halfband each way): the
-// harmonics up to 1.5 x Nyquist are filtered out instead of folding back. Past
+// The distortions, at four times the rate (bidoo-dsp's two polyphase IIR halfband
+// stages each way): the harmonics up to 3.5 x Nyquist are filtered out instead of
+// folding back (2x was not enough for sin(10 x), F-1065: -17 dB of aliasing). Past
 // a drive of about 2, tanh, sin and the hard clip also use first-order antiderivative
 // anti-aliasing (ADAA) at that rate, which takes the rest of the folding down
 // by another 10-15 dB (blended in between, as ADAA's two-sample average would
-// otherwise dull the top of a clean band by 1.6 dB at 18 kHz). The drive knob
+// otherwise dull the top of a clean band). The drive knob
 // (1 to 10) sets d from 0.1 (near linear) to 10, and each curve is scaled so a
 // full-scale input (5 V) still reaches full scale: tanh(d x) / tanh(d),
 // sin(d x) / sin(d) up to d = pi / 2, clamp(d x) / min(d, 1).
 struct BafisShaper {
-	Halfband2x over;
-	float u0 = 0.f;            // ADAA: the previous (2x) sample
+	bidoo::dsp::IirShaperOversampler<> over;
+	float u0 = 0.f;            // ADAA: the previous (4x) sample
 	double F0 = 0.0;           // and its antiderivative (double: F1 - F0 cancels)
 	bool primed = true;        // F0 belongs to u0 (the previous sample took the ADAA path)
 
@@ -139,11 +141,7 @@ struct BafisShaper {
 	float process(int type, float d, float norm, float x) {
 		// ADAA from d = 1 (fully from d = 2)
 		float w = clamp(d - 1.f, 0.f, 1.f);
-		float a, b;
-		over.up(x, a, b);
-		a = shape(type, d * a, w);
-		b = shape(type, d * b, w);
-		return over.down(a, b) * norm;
+		return over.process(x, 4, [&](float u) { return shape(type, d * u, w); }) * norm;
 	}
 
 	static float driveToD(float drive) {

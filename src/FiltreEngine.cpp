@@ -170,6 +170,9 @@ void FilterCore::setup(int id, float cutoffHz, float res, float drive, float mor
 void FilterCore::process(float &l, float &r) {
 	impl->f.process(l, r);
 }
+float FilterCore::dry(int ch) const {
+	return impl->f.dry(ch);
+}
 size_t FilterCore::memoryBytes() const {
 	return impl->bytes;
 }

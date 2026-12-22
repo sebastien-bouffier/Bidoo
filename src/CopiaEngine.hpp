@@ -534,7 +534,7 @@ public:
 		// the audio may still be fading out of loop k (5 ms): wait for it, at most 50 ms (F-1067). In Rack's onAdd
 		// the engine is held and the module fresh, so this never waits there.
 		// (a deadline, not 50 sleeps of 1 ms: on Windows each sleep lasts a timer tick, up to 16 ms, so 50 came to 0.8 s)
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+		const auto deadline = std::chrono::steady_clock::now() + installWaitMax;
 		while ((reading.load(std::memory_order_acquire) & (1 << k)) && std::chrono::steady_clock::now() < deadline)
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		// still read after 50 ms (the module bypassed with a fade frozen): leave the loop alone rather than write into it
@@ -616,7 +616,8 @@ private:
 		const int64_t n = lp.frames;
 		const int64_t i = (int64_t)std::floor(at);
 		const float *L = lp.l.data() + lp.pre, *R = lp.r.data() + lp.pre;
-		if (i >= 32 && i + 33 < n) {   // the 64 taps inside the loop: no wrap
+		const int reach = bidoo::stepReach(step);
+		if (i >= reach && i + reach < n) {   // the taps inside the loop: no wrap
 			bidoo::stepRead2(at, step, [&](int64_t j, float &a, float &b) { a = L[j]; b = R[j]; }, l, r);
 			return;
 		}
@@ -770,6 +771,7 @@ private:
 	double lastPpq = -1.0;
 	int oldFront = -1, srcFade = 0;
 	std::atomic<int> reading {0};    // bit k: the audio thread reads loop k (played, or faded out of)
+	std::chrono::milliseconds installWaitMax {50};   // installLoop's wait for a loop still read (a test sets it)
 	int heard = -1;                  // the loop the audio thread plays (front, once it has crossfaded to it)
 	double prevPos = 0.0, jumpFrom = 0.0;
 	double beatStep = 0.0;            // how far the position moved in the last sample that did not jump

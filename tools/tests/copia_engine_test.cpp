@@ -42,25 +42,44 @@ static void memory() {
 	std::printf("memory: %.1f MB of loops at 44.1 kHz\n", 2.0 * 2.0 * want * sizeof(float) / 1048576.0);
 }
 
-// installLoop waits while the audio reads the loop it would write, gives up after 50 ms, installs once it is free
+// installLoop waits while the audio reads the loop it would write: it never gives up before its deadline, it leaves a
+// loop still read at the deadline alone, it installs as soon as the loop is freed during the wait, and at once when
+// free. Only lower bounds on the time (a busy machine makes every wait longer, never shorter).
 static void installWait() {
-	auto e = std::make_unique<Engine>();
-	e->prepare(48000.0);
 	std::vector<float> l(48000, 0.25f), r(48000, -0.25f);
-	e->reading.store(1);   // no loop plays yet (front -1): loop 0 is the one written, and the audio still reads it
-	auto t0 = std::chrono::steady_clock::now();
-	e->installLoop(l.data(), r.data(), 48000, 0, 4.0, 0.0, 120.f, 48000.f);
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-	CHECK(ms >= 45.0 && ms < 100.0, "a loop still read: waited %.1f ms (about 50 wanted)", ms);
-	CHECK(e->front.load() == -1 && !e->loops[0].valid.load(), "a loop still read was written into");
-	CHECK(e->loops[0].l[100] == 0.f, "a loop still read was changed");
-	e->reading.store(0);
-	t0 = std::chrono::steady_clock::now();
-	e->installLoop(l.data(), r.data(), 48000, 0, 4.0, 0.0, 120.f, 48000.f);
-	const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-	CHECK(e->front.load() == 0 && e->loops[0].valid.load() && e->loops[0].l[100] == 0.25f, "a free loop was not installed");
-	CHECK(ms2 < 40.0, "a free loop: waited %.1f ms", ms2);
-	std::printf("install: %.1f ms while read (gave up), %.1f ms free\n", ms, ms2);
+	auto install = [&](Engine &e) { e.installLoop(l.data(), r.data(), 48000, 0, 4.0, 0.0, 120.f, 48000.f); };
+	auto installed = [](Engine &e) { return e.front.load() == 0 && e.loops[0].valid.load() && e.loops[0].l[100] == 0.25f; };
+	{
+		auto e = std::make_unique<Engine>();
+		e->prepare(48000.0);
+		e->reading.store(1);   // no loop plays yet (front -1): loop 0 is the one written, and the audio still reads it
+		const auto t0 = std::chrono::steady_clock::now();
+		install(*e);
+		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		CHECK(ms >= 50.0, "a loop still read: gave up after %.1f ms, before its 50 ms deadline", ms);
+		CHECK(e->front.load() == -1 && !e->loops[0].valid.load() && e->loops[0].l[100] == 0.f, "a loop still read was written into");
+		std::printf("install: gave up after %.1f ms (deadline 50)\n", ms);
+	}
+	{
+		auto e = std::make_unique<Engine>();
+		e->prepare(48000.0);
+		e->installWaitMax = std::chrono::milliseconds(60000);   // a deadline no busy machine reaches
+		e->reading.store(1);
+		std::thread audio([&] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			e->reading.store(0);   // the fade out ends during the wait
+		});
+		install(*e);
+		audio.join();
+		CHECK(installed(*e), "a loop freed during the wait was not installed");
+	}
+	{
+		auto e = std::make_unique<Engine>();
+		e->prepare(48000.0);
+		e->installWaitMax = std::chrono::milliseconds(0);   // free: no wait needed, even with no time allowed
+		install(*e);
+		CHECK(installed(*e), "a free loop was not installed");
+	}
 }
 
 // a loop holding a sine read at `step`: the RMS of what comes out (after the read's own delay)
@@ -93,6 +112,15 @@ static void bandLimitedRead() {
 	CHECK(fold15 < 0.01 && fold2 < 0.01, "a tone above Nyquist folds back: rms %.4f at 1.5x, %.4f at 2x (Hermite: ~0.7)", fold15, fold2);
 	std::printf("read: passband %.3f %.3f, folded %.1f dB at 1.5x, %.1f dB at 2x\n", pass1, pass2,
 	            20.0 * std::log10(fold15 / M_SQRT1_2 + 1e-12), 20.0 * std::log10(fold2 / M_SQRT1_2 + 1e-12));
+	// past 2x (the stretched step-2 kernel): the top octave of the loop, above the output's Nyquist, is stopped up to
+	// 4x, and what lies under it passes (its flat band reaches about 0.3 / step)
+	for (double step : {2.5, 3.0, 4.0}) {
+		const double pass = readRms(0.15 / step, step), fold = readRms(0.6 / step, step), top = readRms(0.45, step);
+		CHECK(std::fabs(pass - M_SQRT1_2) < 0.02, "passband at %.1fx: rms %.3f", step, pass);
+		CHECK(fold < 0.01 && top < 0.01, "a tone above Nyquist folds back at %.1fx: rms %.4f (0.6 / step), %.4f (0.45)", step, fold, top);
+		std::printf("read %.1fx: passband %.3f, folded %.1f dB (0.6 / step), %.1f dB (0.45)\n", step, pass,
+		            20.0 * std::log10(fold / M_SQRT1_2 + 1e-12), 20.0 * std::log10(top / M_SQRT1_2 + 1e-12));
+	}
 }
 
 // a loop of whole sine cycles read across its end: the wrap reads the start again, no jump
@@ -106,7 +134,7 @@ static void wrapRead() {
 	for (int64_t i = 0; i < n; i++)
 		lp.l[(size_t)i] = lp.r[(size_t)i] = (float)std::sin(2.0 * M_PI * f * (double)i);
 	double worst = 0.0;
-	for (double step : {1.0, 1.5}) {
+	for (double step : {1.0, 1.5, 3.0}) {
 		for (double at = (double)n - 80.0; at < (double)n + 80.0; at += step) {
 			float l, r;
 			Engine::readLoop(lp, std::fmod(at, (double)n), step, l, r);

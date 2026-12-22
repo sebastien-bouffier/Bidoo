@@ -53,6 +53,7 @@
 #include <bidoo/dsp/filters/VoiceFilters.h>
 #include <bidoo/dsp/shaping/AdaaTanhTable.h>
 #include <bidoo/dsp/shaping/TanhPade.h>
+#include <bidoo/dsp/oversampling/IirHalfBand.h>
 
 #include <algorithm>
 #include <array>
@@ -190,6 +191,8 @@ public:
             for (auto& p : c)
                 p.reset();
         phaserLast[0] = phaserLast[1] = 0.0f;
+        os.reset();
+        dryOut[0] = dryOut[1] = 0.0f;
         resetAdded();
         resetLib (type);
     }
@@ -213,6 +216,7 @@ public:
         res = std::clamp (res, 0.0f, 1.0f);
         drive = 1.0f + driveAmount * 8.0f;
         driveOut = 1.0f / std::sqrt (drive);
+        driveMix = std::clamp ((driveAmount - 0.001f) * 20.0f, 0.0f, 1.0f); // fades in from the switch-on threshold over 5 %
         const bool wasDriven = useDrive;
         useDrive = driveAmount > 0.001f;
         if (useDrive && ! wasDriven) // the drive's memory starts from silence, not from an old note
@@ -251,7 +255,7 @@ public:
             {
                 const float hz = std::clamp (cutoffHz * std::exp2 (morph * 4.0f * ((float) i / (kPhaserStages - 1) - 0.5f)), 15.0f,
                                              (float) (fs * 0.45));
-                const float gi = std::tan (3.14159265f * hz / (float) fs);
+                const float gi = std::tan (3.14159265f * hz / (float) (2.0 * fs)); // the phaser runs at 2x
                 apG[i] = gi / (1.0f + gi);
             }
             phaserFb = res * 0.9f;
@@ -261,7 +265,8 @@ public:
         g = std::tan (3.14159265f * cutoffHz / (float) fs);
         if (type == FilterType::Ladder24)
         {
-            G = g / (1.0f + g);
+            const float g2 = std::tan (3.14159265f * cutoffHz / (float) (2.0 * fs)); // the ladder runs at 2x
+            G = g2 / (1.0f + g2);
             G4 = G * G * G * G;
             // 3.9 x res as before up to res 0.9, then up to 4.15 at full resonance: the zero-delay loop
             // self-oscillates from k = 4 at every cutoff (the old one-sample-late loop did above ~200 Hz
@@ -293,12 +298,33 @@ public:
     // a loop made for the type and drive (chosen in setup): no branching on the type per sample.
     void processMix (float* l, float* r, int n, float mix) { (this->*mixKernel) (l, r, n, mix); }
 
+    // What went in at the last process(), delayed as the filtered signal is: the oversampled types (Ladder 24,
+    // Phaser) come out through two IIR half-bands, so their dry goes through the same pair, and a mix below
+    // 100 % does not comb. The other types: the input itself.
+    float dry (int ch) const { return dryOut[ch]; }
+
 private:
     template <FilterType T, bool Drive>
     void pair (float& l, float& r)
     {
-        l = processChannel<T, Drive> (0, l);
-        r = processChannel<T, Drive> (1, r);
+        if constexpr (oversampled (T))
+        {
+            // lanes: left, right, then their dry through the same half-bands (one SIMD bank for the four)
+            alignas (16) const float in[4] = { l, r, l, r };
+            alignas (16) float out[4];
+            os.process (in, out, 2, [&] (int j, float a) { return j < 2 ? processChannel1x<T, Drive> (j, a) : a; });
+            l = out[0];
+            r = out[1];
+            dryOut[0] = out[2];
+            dryOut[1] = out[3];
+        }
+        else
+        {
+            dryOut[0] = l;
+            dryOut[1] = r;
+            l = processChannel1x<T, Drive> (0, l);
+            r = processChannel1x<T, Drive> (1, r);
+        }
     }
 
     template <bool Drive>
@@ -415,10 +441,10 @@ private:
     {
         for (int i = 0; i < n; ++i)
         {
-            const float yl = processChannel<T, Drive> (0, l[i]);
-            const float yr = processChannel<T, Drive> (1, r[i]);
-            l[i] += mix * (yl - l[i]);
-            r[i] += mix * (yr - r[i]);
+            float yl = l[i], yr = r[i];
+            pair<T, Drive> (yl, yr);
+            l[i] = dryOut[0] + mix * (yl - dryOut[0]);
+            r[i] = dryOut[1] + mix * (yr - dryOut[1]);
         }
     }
 
@@ -464,11 +490,21 @@ private:
         return ((a * t - b) * t + c) * t + x0;
     }
 
+    // Ladder 24 and Phaser run whole (drive, loop and its tanh) at twice the rate, driven or not: a hot input
+    // folded the loop's harmonics back at 1x (F-1070), and one path at every drive means no jump when DRIVE
+    // crosses 0. Their dry goes through the same half-bands (dry()).
+    static constexpr bool oversampled (FilterType T) { return T == FilterType::Ladder24 || T == FilterType::Phaser; }
+
+
     template <FilterType T, bool Drive>
-    float processChannel (int ch, float x)
+    float processChannel1x (int ch, float x)
     {
         if constexpr (Drive && T != FilterType::DistComb) // tanh with first-order ADAA (half a sample late, far less aliasing)
-            x = (float) bidoo::dsp::adaa<1> (driveState[ch], (double) (x * drive), bidoo::dsp::AdaaTanhTable<64> {}) * driveOut;
+        {
+            // faded in from DRIVE 0 to 5 %: switching it on at once (tanh (x) against x) clicked (F-1070)
+            const float s = (float) bidoo::dsp::adaa<1> (driveState[ch], (double) (x * drive), bidoo::dsp::AdaaTanhTable<64> {}) * driveOut;
+            x += driveMix * (s - x);
+        }
 
         if constexpr ((int) T >= vfl::kFirst)
         {
@@ -982,13 +1018,15 @@ private:
     float setCut = 0.0f, setRes = 0.0f, setDrive = 0.0f, setMorph = 0.0f;
     float g = 0.1f, k = 1.0f, a1 = 0, a2 = 0, a3 = 0, b1 = 0, b2 = 0, b3 = 0;
     float G = 0.1f, G4 = 1.0e-4f, ladderK = 0.0f;
-    float drive = 1.0f, driveOut = 1.0f;
+    float drive = 1.0f, driveOut = 1.0f, driveMix = 0.0f;
     bool useDrive = false;
     MixKernel mixKernel = &VoiceFilter::mixRun<FilterType::Low24, false>;
     float svf[2][2][2] {};
     bidoo::dsp::TptOnePole<float> ladder[2][4];
     float ladderSlope[2] { 1.0f, 1.0f }; // the loop tanh's secant u / v at the last sample
     bidoo::dsp::AdaaState driveState[2];
+    bidoo::dsp::IirShaperOversamplerBank<4> os; // Ladder 24 and Phaser at 2x (left, right) and their dry
+    float dryOut[2] {};
     std::vector<float> comb[2];
     int combPos = 0;
     float combDelay = 100.0f, combFb = 0.0f;

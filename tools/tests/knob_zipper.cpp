@@ -40,10 +40,13 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <complex>
 
 using namespace rack;
 
 static const float kRate = 48000.f;
+// driven Ladder 24 and Phaser (DRIVE full, 7919 Hz at 5 V): at 2x the folded part stays under this
+static const double kFiltreAliasDb = -40.0;
 static int64_t frame = 0;
 
 // slug -> audio inputs fed with the sine, the output read (as tools/vcv-rack-states.py in bidoo-doctor)
@@ -113,6 +116,16 @@ static double maxD3(const std::vector<float> &y, size_t from, size_t to) {
 	return m;
 }
 
+// the complex amplitude of the f0 Hz tone in y (y's length a whole number of seconds)
+static std::complex<double> toneAt(const std::vector<float> &y, int f0) {
+	const int n = (int)y.size();
+	const double w = 2.0 * M_PI * (double)f0 / kRate;
+	std::complex<double> s = 0.0;
+	for (int i = 0; i < n; i++)
+		s += (double)y[i] * std::polar(1.0, -w * i);
+	return s;
+}
+
 // The power that is not a harmonic of f0 (Hz, an integer: with 1 s at 48 kHz every harmonic and every alias falls
 // on a bin), in dB under the total: what a non-linearity folded back.
 static double aliasDb(const std::vector<float> &y, int f0) {
@@ -178,7 +191,11 @@ static int soundChecks(plugin::Plugin *bidoo) {
 			engine::Module *m = fresh(md);
 			std::vector<std::pair<int, float>> p = {{7 + 3, 10.f}, {11 + 3, (float)type}};
 			const double db = aliasDb(runSine(m, 0, 0, 7919, 5.f, 48000, p), 7919);
-			std::printf("BAFIS     %s fold, drive 10: aliases %.1f dB\n", names[type], db);
+			// sin(10 x) folded at -17 dB through 2x (F-1065): it must stay under -60 dB
+			const bool bad = type == 1 && db > -60.0;
+			std::printf("BAFIS     %s fold, drive 10: aliases %.1f dB%s\n", names[type], db, bad ? "  ALIASES" : "");
+			if (bad)
+				flagged++;
 			drop(m);
 		}
 	}
@@ -189,8 +206,61 @@ static int soundChecks(plugin::Plugin *bidoo) {
 			engine::Module *m = fresh(md);
 			std::vector<std::pair<int, float>> p = {{0, (float)t.first}, {1, 0.9f}, {2, 0.3f}, {3, 1.f}};
 			const double db = aliasDb(runSine(m, 0, 0, 7919, 5.f, 48000, p), 7919);
-			std::printf("FILTRE    %s, drive full: aliases %.1f dB\n", t.second, db);
+			const bool bad = db > kFiltreAliasDb;
+			std::printf("FILTRE    %s, drive full: aliases %.1f dB%s\n", t.second, db, bad ? "  ALIASES" : "");
+			if (bad)
+				flagged++;
 			drop(m);
+		}
+		// MIX below 100 %: the dry must come out in time with the filtered signal, or the mix combs. Ladder 24
+		// (res 0, cutoff 20 kHz) and Phaser (res 0, morph 0, cutoff 1262 Hz), small signal: the phase of
+		// wet (MIX 1) against dry (MIX 0) at 3001 Hz must be the filter's own, the TPT stages' prewarped
+		// phase at the rate they run at, 1x or 2x (Ladder: 4 one-poles; Phaser: (1 + 6 allpasses) / 2). A dry
+		// two samples early or late is 45 degrees off at 3 kHz.
+		{
+			const double f = 3001.0;
+			const std::pair<int, double> cases[] = {{4, 20000.0}, {58, 20.0 * std::pow(1000.0, 0.6)}};
+			for (auto &cs : cases) {
+				const bool ladder = cs.first == 4;
+				std::complex<double> h[2];
+				for (int k = 0; k < 2; k++) {
+					engine::Module *m = fresh(md);
+					std::vector<std::pair<int, float>> p = {{0, (float)cs.first}, {1, ladder ? 1.f : 0.6f}, {2, 0.f}, {3, 0.f}, {4, 0.f}, {5, k == 0 ? 1.f : 0.f}};
+					h[k] = toneAt(runSine(m, 0, 0, (int)f, 0.5f, 48000, p), (int)f);
+					drop(m);
+				}
+				double err = 1e9;
+				for (double fs : {(double)kRate, 2.0 * kRate}) {
+					const double om = std::tan(M_PI * f / fs), gc = std::tan(M_PI * cs.second / fs);
+					const std::complex<double> want = ladder ? std::polar(1.0, -4.0 * std::atan(om / gc))
+					                                         : 0.5 * (1.0 + std::polar(1.0, -12.0 * std::atan(om / gc)));
+					err = std::min(err, std::abs(std::arg((h[0] / h[1]) / want)) * 180.0 / M_PI);
+				}
+				const bool bad = err > 3.0;
+				std::printf("FILTRE    %s, wet against dry at 3 kHz: %.1f deg off the filter's own phase%s\n", ladder ? "Ladder 24" : "Phaser", err,
+				            bad ? "  COMBS" : "");
+				if (bad)
+					flagged++;
+			}
+		}
+		// DRIVE crossing 0 (a 0.2 V CV at 3 Hz around DRIVE 0, Ladder 24, a 200 Hz sine at 2 V): the drive
+		// must come in without a step. Its largest second difference against the same with DRIVE held at 0.
+		{
+			double peak[2];
+			for (int k = 0; k < 2; k++) {
+				engine::Module *m = fresh(md);
+				std::vector<std::pair<int, float>> p = {{0, 4.f}, {1, 0.6f}, {2, 0.3f}, {3, 0.f}, {5, 1.f}, {9, 1.f}};
+				std::vector<float> y = k == 0 ? runSine(m, 0, 0, 200, 2.f, 48000, p, {{5, 0.2f}}, 3) : runSine(m, 0, 0, 200, 2.f, 48000, p);
+				peak[k] = 0.0;
+				for (size_t i = 2; i < y.size(); i++)
+					peak[k] = std::max(peak[k], (double)std::fabs(y[i] - 2.f * y[i - 1] + y[i - 2]));
+				drop(m);
+			}
+			const double ratio = peak[0] / std::max(1e-12, peak[1]);
+			const bool bad = ratio > 1.5;
+			std::printf("FILTRE    DRIVE crossing 0: second difference %.2f x the steady one%s\n", ratio, bad ? "  CLICKS" : "");
+			if (bad)
+				flagged++;
 		}
 		// audio FM: CUTOFF CV a 2 V sine at 997 Hz, Low 24 (TYPE 3), RES 0.5; set up every 16 samples (rate 0)
 		// against every sample (rate 2)
@@ -326,7 +396,19 @@ int main(int argc, char **argv) {
 		}
 		if (std::getenv("CPU")) {
 			// ns a sample at the defaults with the sine in, the best of 7 runs of 1 s (compare two builds run alternately)
+			// CPU_SET="id:value,id:value" sets those params first (a filter type, a drive)
 			engine::Module *m = fresh(model);
+			if (const char *set = std::getenv("CPU_SET")) {
+				int id = 0, n = 0;
+				float v = 0.f;
+				for (const char *s = set; std::sscanf(s, "%d:%f%n", &id, &v, &n) == 2;) {
+					m->params[id].setValue(v);
+					s += n;
+					if (*s != ',')
+						break;
+					s++;
+				}
+			}
 			Runner r{m, fx->second.first, fx->second.second};
 			r.run(48000);
 			double best = 1e30;

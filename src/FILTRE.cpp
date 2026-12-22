@@ -224,15 +224,16 @@ struct FILTRE : BidooModule {
 					voices[c].set(setId[c], cvCutKnob * std::exp2(cvCutAmount * v), setRes[c], setDrive[c], setMorph[c]);
 				}
 			}
-			voices[c].process(l, r);
-			if (!std::isfinite(l) || !std::isfinite(r)) {
+			float dl = xl, dr = xr;  // the dry, delayed as the filtered signal is (Ladder 24, Phaser: 2x)
+			voices[c].process(l, r, dl, dr);
+			if (!std::isfinite(l) || !std::isfinite(r) || !std::isfinite(dl) || !std::isfinite(dr)) {
 				voices[c].reset();
-				l = xl;
-				r = xr;
+				l = dl = xl;
+				r = dr = xr;
 			}
 			const float mix = mixGlide[c].step(mixes[c], knobGlideCoef(args.sampleRate));
-			l = xl + mix * (l - xl);
-			r = xr + mix * (r - xr);
+			l = dl + mix * (l - dl);
+			r = dr + mix * (r - dr);
 			outputs[OUTL_OUTPUT].setVoltage(bidooSoftLimit(l * kVolts), c);
 			outputs[OUTR_OUTPUT].setVoltage(bidooSoftLimit(r * kVolts), c);
 			sumIn += xl + xr;
