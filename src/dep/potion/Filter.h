@@ -493,7 +493,7 @@ private:
             float u = x + phaserFb * phaserLast[ch];
             for (int i = 0; i < kPhaserStages; ++i)
                 u = allpass[ch][i].allPass (u, apG[i]);
-            phaserLast[ch] = std::tanh (u); // soft-limit the feedback
+            phaserLast[ch] = bidoo::dsp::tanhPade (u); // soft-limit the feedback (Pade: std::tanh cost the most here, F-1070)
             return 0.5f * (x + u);
         }
         else if constexpr (T == FilterType::Flanger)
@@ -519,7 +519,7 @@ private:
             const float h = 1.0f - G;
             const float S = h * (((s[0].s * G + s[1].s) * G + s[2].s) * G + s[3].s);
             const float v = (x - ladderK * S) / (1.0f + ladderK * G4 * ladderSlope[ch]);
-            float u = std::tanh (v);
+            float u = bidoo::dsp::tanhPade (v); // as the other loops here: std::tanh per sample cost the most (F-1070)
             ladderSlope[ch] = std::abs (v) > 1.0e-4f ? u / v : 1.0f;
             for (int i = 0; i < 4; ++i)
                 u = s[i].lowPass (u, G);

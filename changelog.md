@@ -1,3 +1,16 @@
+### v2.7.20 (22/12/2026)
+Fixes
+- baR, mINIBar: an infinite value at the input or side chain no longer mutes the lane for good; it is read as 0.
+- fLAME: a NaN or infinite value at the input no longer locks AMP at 10 V.
+- HCTIP: the 16 lanes' FFT frames are now spread over time instead of all falling on the same sample (lower CPU peaks); no change of sound.
+- sOUNAiRe, cOPIA, pARtiCuLeS: recordings louder than 5 V are no longer clipped when saved as FLAC; the file stores a gain and comes back at its level. Older files load as before. Such a file played outside Bidoo (or by an older Bidoo) sounds quieter, by the stored gain.
+- cOPIA: a loop loaded while the other one is still fading out no longer overwrites it.
+- cOPIA: memory per instance is now sized to the sample rate (about 25 MB at 48 kHz instead of 49 MB). The longest capture is now 32 s at every rate (it was 64 s at 48 kHz). Saved patches load as before.
+- TIARE: while DIST moves, only the waves patched and the voices playing get their offset worked out again (less CPU); no change of sound.
+Changes of sound
+- BAFIS: the sin fold is now anti-aliased like the tanh one: cleaner highs at high drive.
+- fiLTRe: Ladder 24 and the Potion phaser use a faster tanh: lower CPU, a very slight change at high drive.
+
 ### v2.7.19 (21/12/2026)
 Improvements
 - cOPIA: Drive gets four new curves (Warm, Tube, Tri fold, Degrade) and Filter five new types (HP+LP 12, HP+LP 24, Comb minus, Formant A, Formant B); the new choices have a fourth knob (Degrade, LP Cut). Saved patches keep their curve and type and sound the same.

@@ -5,6 +5,9 @@
 // for stereo. No LPC, so the files are a little larger than flac -8 would make,
 // but they are plain FLAC that any decoder reads, bit for bit.
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -215,13 +218,15 @@ inline void flacPutUtf8(FlacBits &bw, uint64_t v) {
 }
 
 // Encodes interleaved integer samples (`bps` bits, 16 or 24) to FLAC bytes.
-inline std::vector<uint8_t> flacEncode(const std::vector<int32_t> &interleaved, int channels, int sampleRate, int bps) {
+// `gain` > 1: the samples were divided by it to fit (a recording louder than full scale); a VORBIS_COMMENT block
+// "BIDOO_GAIN=<gain>" says so, and flacStoredGain gives it back to the loader (other players see the sound quieter)
+inline std::vector<uint8_t> flacEncode(const std::vector<int32_t> &interleaved, int channels, int sampleRate, int bps, int gain = 1) {
 	const int BLOCK = 4096;
 	const int64_t frames = channels ? (int64_t)interleaved.size() / channels : 0;
 	FlacBits out;
 	out.put('f', 8); out.put('L', 8); out.put('a', 8); out.put('C', 8);
-	// STREAMINFO, the only metadata block
-	out.put(1, 1);
+	// STREAMINFO, the only metadata block unless a gain follows
+	out.put(gain > 1 ? 0 : 1, 1);
 	out.put(0, 7);
 	out.put(34, 24);
 	out.put(BLOCK, 16);
@@ -234,6 +239,24 @@ inline std::vector<uint8_t> flacEncode(const std::vector<int32_t> &interleaved, 
 	out.put((uint64_t)frames, 36);
 	for (int i = 0; i < 16; i++)
 		out.put(0, 8);  // MD5 left unset (allowed)
+	if (gain > 1) {
+		// VORBIS_COMMENT (type 4): its lengths are little-endian
+		const std::string vendor = "Bidoo", tag = "BIDOO_GAIN=" + std::to_string(gain);
+		auto le32 = [&](uint32_t v) {
+			for (int i = 0; i < 4; i++)
+				out.put((v >> (8 * i)) & 0xff, 8);
+		};
+		out.put(1, 1);
+		out.put(4, 7);
+		out.put(4 + vendor.size() + 4 + 4 + tag.size(), 24);
+		le32((uint32_t)vendor.size());
+		for (char ch : vendor)
+			out.put((uint8_t)ch, 8);
+		le32(1);
+		le32((uint32_t)tag.size());
+		for (char ch : tag)
+			out.put((uint8_t)ch, 8);
+	}
 
 	std::vector<int64_t> ch[2], mid, side;
 	for (int64_t f0 = 0, fi = 0; f0 < frames; f0 += BLOCK, fi++) {
@@ -295,21 +318,67 @@ inline std::vector<uint8_t> flacEncode(const std::vector<int32_t> &interleaved, 
 // float samples (one vector per channel) to a FLAC file of `bps` bits
 inline bool flacWriteFile(const std::string &path, const std::vector<float> *chans, int channels, int64_t frames, int sampleRate, int bps) {
 	bps = bps <= 16 ? 16 : 24;
-	const double scale = (double)(1 << (bps - 1));
+	// a recording louder than full scale (above 5 V) is kept whole: divided by a power of two that fits it, up to
+	// 64 (320 V), the gain written in the file; it used to be clipped and came back distorted (F-1061)
+	float peak = 0.f;
+	for (int c = 0; c < channels; c++)
+		for (int64_t i = 0; i < frames; i++)
+			if (std::isfinite(chans[c][i]))
+				peak = std::max(peak, std::fabs(chans[c][i]));
+	int gain = 1;
+	while (gain < 64 && peak > (float)gain)
+		gain *= 2;
+	const double scale = (double)(1 << (bps - 1)) / gain;
+	const double top = (double)(1 << (bps - 1));
 	std::vector<int32_t> pcm((size_t)frames * channels);
 	for (int64_t i = 0; i < frames; i++) {
 		for (int c = 0; c < channels; c++) {
-			double v = std::round((double)chans[c][i] * scale);
-			pcm[(size_t)i * channels + c] = (int32_t)std::max(-scale, std::min(scale - 1, v));
+			const float x = chans[c][i];
+			double v = std::isfinite(x) ? std::round((double)x * scale) : 0.0;
+			pcm[(size_t)i * channels + c] = (int32_t)std::max(-top, std::min(top - 1, v));
 		}
 	}
-	std::vector<uint8_t> bytes = flacEncode(pcm, channels, sampleRate, bps);
+	std::vector<uint8_t> bytes = flacEncode(pcm, channels, sampleRate, bps, gain);
 	FILE *f = std::fopen(path.c_str(), "wb");
 	if (!f)
 		return false;
 	bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
 	std::fclose(f);
 	return ok;
+}
+
+// the gain a file written by flacWriteFile asks for (BIDOO_GAIN in its VORBIS_COMMENT), 1 when it has none: multiply
+// the decoded samples by it
+inline float flacStoredGain(const std::string &path) {
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (!f)
+		return 1.f;
+	float gain = 1.f;
+	uint8_t h[4];
+	if (std::fread(h, 1, 4, f) == 4 && std::memcmp(h, "fLaC", 4) == 0) {
+		for (int block = 0; block < 64 && std::fread(h, 1, 4, f) == 4; block++) {
+			const bool last = h[0] & 0x80;
+			const int type = h[0] & 0x7f;
+			const uint32_t len = ((uint32_t)h[1] << 16) | ((uint32_t)h[2] << 8) | h[3];
+			if (type == 4 && len < 65536) {
+				std::vector<uint8_t> d(len);
+				if (std::fread(d.data(), 1, len, f) != len)
+					break;
+				const std::string body(d.begin(), d.end());
+				const size_t at = body.find("BIDOO_GAIN=");
+				if (at != std::string::npos) {
+					const float g = std::strtof(body.c_str() + at + 11, nullptr);
+					if (std::isfinite(g) && g >= 1.f && g <= 1024.f)
+						gain = g;
+				}
+				break;
+			}
+			if (last || std::fseek(f, len, SEEK_CUR) != 0)
+				break;
+		}
+	}
+	std::fclose(f);
+	return gain;
 }
 
 }  // namespace sounaire

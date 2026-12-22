@@ -28,6 +28,9 @@ struct HCTIP : BidooModule {
 	PitchShifter *pShifter[16] = {};
 	// paused (nothing patched, or the channel unused): its buffers are cleared before it plays again
 	bool paused[16];
+	// samples since the start: a channel's hops are set from it so the 16 channels do their FFT frames on 16
+	// different samples of each hop, never all on the same one (a CPU peak up to 16x, F-1063)
+	long tick = 0;
 	KnobGlide pitchGlide;   // the knob glides: it moves in steps, one per frame of the UI
 
 	HCTIP() {
@@ -56,6 +59,12 @@ struct HCTIP : BidooModule {
 		}
 	}
 
+	// the hop phase of channel c: its frames land on the samples where (tick + c * stepSize / 16) % stepSize == 0
+	long lanePhase(int c) const {
+		const long step = pShifter[c]->stepSize;
+		return step > 0 ? (tick + (long)c * step / 16) % step : 0;
+	}
+
 	void onSampleRateChange(const SampleRateChangeEvent &e) override {
 		makeShifters(e.sampleRate);
 	}
@@ -79,6 +88,7 @@ struct HCTIP : BidooModule {
 	void process(const ProcessArgs &args) override {
 		if (!pShifter[0])
 			return;
+		tick = (tick + 1) & 0xFFFFF;   // a multiple of every hop size (256 to 1024)
 		if (!outputs[OUTPUT].isConnected() || !inputs[INPUT].isConnected()) {
 			outputs[OUTPUT].setChannels(1);
 			outputs[OUTPUT].setVoltage(0.f);
@@ -94,7 +104,7 @@ struct HCTIP : BidooModule {
 		const float pitchKnob = pitchGlide.step(params[PITCH_PARAM].getValue(), knobGlideCoef(args.sampleRate));
 		for (int c = 0; c < channels; c++) {
 			if (paused[c]) {
-				pShifter[c]->clear();
+				pShifter[c]->clear(lanePhase(c));
 				paused[c] = false;
 			}
 			float semis = pitchKnob + finiteOr0(inputs[PITCH_INPUT].getPolyVoltage(c)) * 12.f;
@@ -104,7 +114,7 @@ struct HCTIP : BidooModule {
 			// a NaN or infinity in comes in as 0 (it would stay in the shifter's buffers for good)
 			float y = pShifter[c]->step(ratio, finiteOr0(inputs[INPUT].getPolyVoltage(c)) * 0.2f);
 			if (!std::isfinite(y)) {
-				pShifter[c]->clear();
+				pShifter[c]->clear(lanePhase(c));
 				y = 0.f;
 			}
 			outputs[OUTPUT].setVoltage(bidooSoftLimit(y * 5.0f * levelFix(semis)), c);

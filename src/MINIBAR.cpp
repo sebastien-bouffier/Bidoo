@@ -116,8 +116,9 @@ void MINIBAR::process(const ProcessArgs &args) {
 	// the gain with no reduction (make-up and mix only): quiet channels skip the dB maths
 	float restGain = barDbToGain(settings.makeupNow) * settings.mixNow + (1.0f - settings.mixNow);
 	for (int c = 0; c < channels; c++) {
-		float in = inputs[IN_L_INPUT].getVoltage(c);
-		float scIn = inputs[SC_L_INPUT].getVoltage(c % scChannels);
+		// a NaN or inf at an input becomes 0 V: the peak hold would keep it forever (F-1060)
+		float in = barFinite(inputs[IN_L_INPUT].getVoltage(c));
+		float scIn = barFinite(inputs[SC_L_INPUT].getVoltage(c % scChannels));
 		float level = hold[c].process(sc ? scIn : in, settings.fall);
 		float reduction, g;
 		if (level < settings.quietBelow && comp[c].reduction > -1e-4f) {

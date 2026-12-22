@@ -29,12 +29,19 @@ inline float barToDbFast(float v) {
 // a time constant of the release (at most 25 ms) on the way down. Continuous:
 // the release works from 1 ms, and a slow release still smooths the ripple
 // of low notes between their peaks.
+// an input voltage that is NaN or inf becomes 0 V before any detector or delay sees it (F-1060)
+inline float barFinite(float v) {
+	return std::isfinite(v) ? v : 0.0f;
+}
+
 struct BarPeakHold {
 	float level = 0.0f;
 
 	float process(float x, float fall) {
 		float a = std::fabs(x);
 		level = a > level ? a : level * fall;
+		if (!std::isfinite(level))   // a held inf would mute the lane forever
+			level = 0.0f;
 		return level;
 	}
 };

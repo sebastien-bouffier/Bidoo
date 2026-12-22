@@ -451,6 +451,7 @@ struct PARTICULES : BidooModule {
 		drflac *f = drflac_open_file(path.c_str(), nullptr);
 		if (!f)
 			return false;
+		gain *= sounaire::flacStoredGain(path);   // a buffer louder than 10 V was stored divided (F-1061)
 		const unsigned ch = f->channels;
 		rate = f->sampleRate;
 		const size_t cap = maxSeconds > 0.0 ? (size_t)(maxSeconds * rate) : SIZE_MAX;
@@ -557,9 +558,10 @@ struct PARTICULES : BidooModule {
 		const int64_t old = b->oldest();
 		for (int64_t i = 0; i < b->length; i++) {
 			const size_t j = (size_t)((old + i) % b->cap);
-			// at half level, so that up to 10 V fits in FLAC's -1..1 (doubled back when read)
-			ch[0][(size_t)i] = clamp(0.5f * b->l[j], -1.f, 1.f);
-			ch[1][(size_t)i] = clamp(0.5f * b->r[j], -1.f, 1.f);
+			// at half level (doubled back when read); louder than 10 V, flacWriteFile divides it further and says so
+			// in the file, instead of the clip it used to get (F-1061)
+			ch[0][(size_t)i] = 0.5f * b->l[j];
+			ch[1][(size_t)i] = 0.5f * b->r[j];
 		}
 		if (sounaire::flacWriteFile(path, ch, 2, b->length, (int)b->rate, 24))
 			dirty = false;

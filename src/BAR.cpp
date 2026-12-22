@@ -151,10 +151,11 @@ void BAR::process(const ProcessArgs &args) {
 	float mL = 0.0f, mR = 0.0f, mSL = 0.0f, mSR = 0.0f, deepest = 0.0f;
 
 	for (int c = 0; c < channels; c++) {
-		float inL = inputs[IN_L_INPUT].getNormalPolyVoltage(0.0f, c);
-		float inR = rConnected ? inputs[IN_R_INPUT].getPolyVoltage(c) : inL;
-		float scL = inputs[SC_L_INPUT].getNormalPolyVoltage(0.0f, c);
-		float scR = scRConnected ? inputs[SC_R_INPUT].getPolyVoltage(c) : scL;
+		// a NaN or inf at an input becomes 0 V: the peak hold and the delay would keep it forever (F-1060)
+		float inL = barFinite(inputs[IN_L_INPUT].getNormalPolyVoltage(0.0f, c));
+		float inR = rConnected ? barFinite(inputs[IN_R_INPUT].getPolyVoltage(c)) : inL;
+		float scL = barFinite(inputs[SC_L_INPUT].getNormalPolyVoltage(0.0f, c));
+		float scR = scRConnected ? barFinite(inputs[SC_R_INPUT].getPolyVoltage(c)) : scL;
 
 		// stereo linked: the louder side drives both
 		float detect = sc ? std::max(std::fabs(scL), std::fabs(scR)) : std::max(std::fabs(inL), std::fabs(inR));

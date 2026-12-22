@@ -49,8 +49,26 @@ static const std::map<std::string, std::pair<std::vector<int>, int>> kEffects = 
 	{"BAFIS", {{0}, 0}}, {"FILTRE", {{0, 1}, 0}}, {"baR", {{0, 1}, 0}}, {"mINIBar", {{0}, 0}},
 	{"ziNC", {{0, 1}, 0}}, {"HCTIP", {{0}, 0}}, {"SPORE", {{0}, 0}}, {"FREIN", {{0}, 0}},
 	{"rabBIT", {{0, 1}, 0}}, {"BISTROT", {{0}, 0}}, {"MS", {{0, 1}, 2}}, {"COPIA", {{0, 1}, 0}},
-	{"DOSE", {{0}, 0}},
+	{"DOSE", {{0}, 0}}, {"fLAME", {{0, 1}, 0}},
 };
+
+// set before the NaN / inf check so the path under test runs: a compressor that compresses (ratio 4:1, -20 dB),
+// fLAME's box over the whole display (its AMP outputs, a CV, are what the check reads)
+static void nanSetup(const std::string &slug, engine::Module *m) {
+	if (slug == "baR" || slug == "mINIBar") {
+		m->params[0].setValue(-20.0f);
+		m->params[1].setValue(4.0f);
+	}
+	if (slug == "fLAME") {
+		json_t *j = m->dataToJson();
+		json_object_set_new(j, "xBox", json_real(0.0));
+		json_object_set_new(j, "yBox", json_real(0.0));
+		json_object_set_new(j, "wBox", json_real(10000.0));
+		json_object_set_new(j, "hBox", json_real(10000.0));
+		m->dataFromJson(j);
+		json_decref(j);
+	}
+}
 
 struct Runner {
 	engine::Module *m;
@@ -58,9 +76,10 @@ struct Runner {
 	int out;
 	double phase = 0.0;
 	bool nan = false;
+	float bad = NAN;   // the value injected once: NaN, then inf
 
 	float step() {
-		const float x = nan ? NAN : (float)(5.0 * std::sin(phase));
+		const float x = nan ? bad : (float)(5.0 * std::sin(phase));
 		nan = false;
 		phase += 2.0 * M_PI * 1000.0 / kRate;
 		if (phase > 2.0 * M_PI)
@@ -159,11 +178,17 @@ int main(int argc, char **argv) {
 		if (fx == kEffects.end() || (!only.empty() && !only.count(model->slug)))
 			continue;
 		const char *slug = model->slug.c_str();
-		// one NaN sample: finite after, and back to sound
-		{
+		// one NaN (then one inf) sample: finite after, and back to the level it had before (a CV output clamped
+		// to a rail counts as stuck too)
+		for (float badValue : {NAN, INFINITY}) {
 			engine::Module *m = fresh(model);
 			Runner r{m, fx->second.first, fx->second.second};
-			r.run(24000);
+			r.bad = badValue;
+			nanSetup(model->slug, m);
+			auto before = r.run(24000);
+			double pre = 0.0;
+			for (size_t i = 12000; i < before.size(); i++)
+				pre = std::max(pre, (double)std::fabs(before[i]));
 			r.nan = true;
 			auto y = r.run(48000);
 			// the NaN sample itself may pass a dry path once; what counts is what is left after 0.25 s
@@ -178,9 +203,9 @@ int main(int argc, char **argv) {
 						tail = std::max(tail, (double)std::fabs(y[i]));
 				}
 			}
-			const bool stuck = badLate > 0 || tail < 0.01;
-			std::printf("%-9s NaN in: %d non-finite samples, %d in the last 0.25 s, its peak %.2f V%s\n", slug, bad, badLate,
-			            tail, stuck ? "  STUCK" : "");
+			const bool stuck = badLate > 0 || tail < 0.01 || (pre > 0.01 && (tail > 2.0 * pre || tail < 0.5 * pre));
+			std::printf("%-9s %s in: %d non-finite samples, %d in the last 0.25 s, its peak %.2f V (%.2f V before)%s\n", slug,
+			            std::isnan(badValue) ? "NaN" : "inf", bad, badLate, tail, pre, stuck ? "  STUCK" : "");
 			if (stuck)
 				flagged++;
 			drop(m);

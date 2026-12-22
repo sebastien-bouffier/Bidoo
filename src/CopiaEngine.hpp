@@ -12,8 +12,10 @@
 #include "dep/bidoo-dsp/bidoo/dsp/time/PulseClock.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace copia {
@@ -25,7 +27,7 @@ constexpr int kChance = g::Pattern::kChanceLane;
 constexpr int kScenes = 8;
 constexpr int kBlock = 32;
 constexpr int kPeaks = 1536;                 // the loop's waveform for the display (finer than the screen up to a 400 % zoom)
-constexpr double kLoopSeconds = 32.0;        // each loop's room at 96 kHz (16 s at 192 kHz)
+constexpr double kLoopSeconds = 32.0;        // each loop's room at any rate up to 96 kHz (16 s at 192 kHz)
 constexpr int kLoopFrames = (int)(kLoopSeconds * 96000.0);
 
 // The effects a slot can play: Mangle's in the lite build. A slot's knob is saved as its place here: append only.
@@ -136,9 +138,13 @@ struct Loop {
 	float peaks[kPeaks] = {};
 	float rms[kPeaks] = {};   // the RMS of each bin, the display's core inside the peaks
 
-	void allocate() {
-		l.assign((size_t)kLoopFrames, 0.f);
-		r.assign((size_t)kLoopFrames, 0.f);
+	// room for `frames` (it only grows: what it holds stays); made for the engine's rate, not for 96 kHz
+	// whatever the rate (49 MB an instance before F-1069, 23 MB at 44.1 kHz now)
+	void allocate(int64_t frames) {
+		if (frames > capacity()) {
+			l.resize((size_t)frames, 0.f);
+			r.resize((size_t)frames, 0.f);
+		}
 	}
 	int64_t capacity() const {
 		return (int64_t)l.size();
@@ -251,8 +257,6 @@ public:
 	std::atomic<float> inPhase {-1.f};
 
 	Engine() {
-		for (auto &lp : loops)
-			lp.allocate();
 		for (auto &gt : laneGate)
 			gt.store(false);
 		for (auto &sc : scenes)
@@ -264,8 +268,11 @@ public:
 		prepare(44100.0);
 	}
 
+	// the module calls it while the audio thread is held (its constructor, onSampleRateChange): the loops may grow
 	void prepare(double sampleRate) {
 		sr = sampleRate;
+		for (auto &lp : loops)
+			lp.allocate(std::min<int64_t>(kLoopFrames, (int64_t)std::ceil(kLoopSeconds * sr)));
 		glitch.prepare(sr, kBlock);
 		live.prepare(sr, 12.0, 2);
 		xf = std::clamp((int)(0.005 * sr), 64, kPreMax);
@@ -404,6 +411,9 @@ public:
 			prevPos = pos;
 			const float wantPlay = running && stalled < xf / 2 ? 1.f : 0.f;
 			playGain += std::clamp(wantPlay - playGain, -1.f / (float)xf, 1.f / (float)xf);
+			// the loops the audio reads now: installLoop does not write into one of them (F-1067)
+			reading.store((f >= 0 ? 1 << f : 0) | (srcFade > 0 && oldFront >= 0 ? 1 << oldFront : 0),
+			              std::memory_order_release);
 			float l, r;
 			source(f, pos, running, inL[i], inR[i], l, r);
 			if (srcFade > 0) {
@@ -520,8 +530,19 @@ public:
 	void installLoop(const float *l, const float *r, int64_t total, int pre, double beats, double startPpq, float bpm, float rate) {
 		const int f = front.load();
 		const int k = f == 0 ? 1 : 0;
+		// the audio may still be fading out of loop k (5 ms): wait for it, at most 50 ms (F-1067). In Rack's onAdd
+		// the engine is held and the module fresh, so this never waits there.
+		for (int t = 0; t < 50 && (reading.load(std::memory_order_acquire) & (1 << k)); t++)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		// still read after 50 ms (the module bypassed with a fade frozen): leave the loop alone rather than write into it
+		if (reading.load(std::memory_order_acquire) & (1 << k))
+			return;
 		Loop &lp = loops[k];
 		lp.valid = false;
+		// a loop saved at a lower rate may be longer than 32 s (made in the 96 kHz room before F-1069): room for it,
+		// only while nothing plays (onAdd), since growing moves the buffer the audio may read
+		if (f < 0)
+			lp.allocate(std::min<int64_t>(total, kLoopFrames));
 		total = std::min<int64_t>(total, lp.capacity());
 		std::copy(l, l + total, lp.l.begin());
 		std::copy(r, r + total, lp.r.begin());
@@ -741,6 +762,7 @@ private:
 	double capBeats = 4.0, capStartPpq = 0.0, capFirstPpq = 0.0, capExpected = 1.0;
 	double lastPpq = -1.0;
 	int oldFront = -1, srcFade = 0;
+	std::atomic<int> reading {0};    // bit k: the audio thread reads loop k (played, or faded out of)
 	int heard = -1;                  // the loop the audio thread plays (front, once it has crossfaded to it)
 	double prevPos = 0.0, jumpFrom = 0.0;
 	double beatStep = 0.0;            // how far the position moved in the last sample that did not jump

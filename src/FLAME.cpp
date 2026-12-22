@@ -497,12 +497,14 @@ struct FLAME : BidooModule {
 		}
 
 		// IN R is normalled to IN L
-		const float inL = inputs[IN_L_INPUT].getVoltageSum();
+		// a NaN or inf at an input becomes 0 V: it would stay in the spectrum and lock AMP at 10 V (F-1062)
+		auto finite = [](float v) { return std::isfinite(v) ? v : 0.f; };
+		const float inL = finite(inputs[IN_L_INPUT].getVoltageSum());
 		const bool wasStereo = stereo;
 		stereo = inputs[IN_R_INPUT].isConnected();
 		if (stereo && !wasStereo)   // the right side's filters were not running: no old state
 			band.resetSide(1);
-		const float inR = stereo ? inputs[IN_R_INPUT].getVoltageSum() : inL;
+		const float inR = stereo ? finite(inputs[IN_R_INPUT].getVoltageSum()) : inL;
 		input[0][inPos] = inL * 0.1f;
 		input[1][inPos] = inR * 0.1f;
 		inPos = (inPos + 1) % N;
@@ -529,7 +531,11 @@ struct FLAME : BidooModule {
 		}
 		const float a = std::min(1.f, 1.f / (0.005f * args.sampleRate));
 		for (int c = 0; c < 2; c++) {
+			if (!std::isfinite(out[c]))
+				out[c] = 0.f;
 			outSmooth[c] += (out[c] - outSmooth[c]) * a;
+			if (!std::isfinite(outSmooth[c]))
+				outSmooth[c] = 0.f;
 			outputs[AMP_L_OUTPUT + c].setVoltage(clamp(outSmooth[c], 0.f, 10.f));   // a CV: 0 to 10 V
 		}
 

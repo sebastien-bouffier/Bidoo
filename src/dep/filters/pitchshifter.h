@@ -116,14 +116,16 @@ struct PitchShifter {
 		gSynMagn = new float[fftFrameSize] {0.f};
 	}
 
-	// silence in every buffer (after a pause, so nothing old plays out)
-	void clear() {
+	// silence in every buffer (after a pause, so nothing old plays out). `phase` (0 to stepSize - 1) moves the
+	// hops: a shifter cleared with phase p does its FFT frames p samples before one cleared with 0 at the same
+	// time, so shifters run side by side can spread their frames over the hop (the latency does not change)
+	void clear(long phase = 0) {
 		memset(gInFIFO, 0, fftFrameSize * sizeof(float));
 		memset(gOutFIFO, 0, fftFrameSize * sizeof(float));
 		memset(gLastPhase, 0, (fftFrameSize2 + 1) * sizeof(float));
 		memset(gSumPhase, 0, (fftFrameSize2 + 1) * sizeof(float));
 		memset(gOutputAccum, 0, 2 * fftFrameSize * sizeof(float));
-		gRover = 0;
+		gRover = stepSize > 0 ? ((phase % stepSize) + stepSize) % stepSize : 0;
 	}
 
 	~PitchShifter() {

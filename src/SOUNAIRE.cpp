@@ -39,6 +39,11 @@ std::shared_ptr<Sample> loadSampleFile(const std::string &path, std::string &err
 		count = n;
 		if (frames && bits)
 			bits = bits <= 16 ? 16 : 24;
+		// a recording louder than 5 V was stored divided by a gain the file gives back (F-1061)
+		const float gain = flacStoredGain(path);
+		if (frames && gain != 1.f)
+			for (uint64_t i = 0; i < count * channels; i++)
+				frames[i] *= gain;
 	}
 	else {
 		drwav wav;

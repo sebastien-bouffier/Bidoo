@@ -345,6 +345,13 @@ struct COPIA : BidooModule {
 			r[(size_t)i] = data[i * channels + (channels > 1 ? 1 : 0)];
 		}
 		drflac_free(data, nullptr);
+		// a loop louder than 5 V was stored divided by a gain the file gives back (F-1061)
+		const float gain = sounaire::flacStoredGain(path);
+		if (gain != 1.f)
+			for (size_t i = 0; i < l.size(); i++) {
+				l[i] *= gain;
+				r[i] *= gain;
+			}
 		engine.blockCapture = true;
 		engine.installLoop(l.data(), r.data(), (int64_t)frames, savedPre, savedBeats, savedStart, savedBpm, (float)rate);
 		engine.blockCapture = false;

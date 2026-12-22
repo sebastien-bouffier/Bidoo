@@ -179,8 +179,11 @@ struct TiareOscillator {
 	// the waves as they are.
 	T dcOffset[TIARE_WAVES] = {};
 	T dcScale[TIARE_WAVES] = {1.f, 1.f, 1.f, 1.f};
-	T dcX = -1.f, dcY = -1.f;
-	bool dcAnalog = false;
+	// the DIST and mode each wave's correction was worked out for (per lane): only the waves in use and the
+	// lanes playing are worked out again when DIST moves (F-1066)
+	T dcX[TIARE_WAVES], dcY[TIARE_WAVES];
+	bool dcAnalog[TIARE_WAVES][4] = {};
+	bool dcValid[TIARE_WAVES][4] = {};
 	// the waves in use at the last audio-rate step: one that comes back starts from silence
 	int prevWaves = 0;
 
@@ -214,21 +217,24 @@ struct TiareOscillator {
 		return tiareWave<double>(wave, d, analog, (double)pulseWidth[i]);
 	}
 
-	void updateDc() {
-		bool same = analog == dcAnalog;
-		for (int i = 0; i < 4; i++)
-			same = same && distX[i] == dcX[i] && distY[i] == dcY[i];
-		if (same)
-			return;
-		dcAnalog = analog;
-		dcX = distX;
-		dcY = distY;
-		for (int w = 0; w < TIARE_WAVES; w++)
-			for (int i = 0; i < 4; i++) {
-				const double m = w == TIARE_SQR ? 0.0 : tiareWaveMean(w, analog, distX[i], distY[i]);
+	// the DC of each wave in use (bit mask `waves`) at each playing lane's DIST; the square has none
+	void updateDc(int waves) {
+		const int lanes = std::max(1, std::min(channels, 4));
+		for (int w = 0; w < TIARE_WAVES; w++) {
+			if (w == TIARE_SQR || !(waves & (1 << w)))
+				continue;
+			for (int i = 0; i < lanes; i++) {
+				if (dcValid[w][i] && dcAnalog[w][i] == analog && distX[i] == dcX[w][i] && distY[i] == dcY[w][i])
+					continue;
+				dcValid[w][i] = true;
+				dcAnalog[w][i] = analog;
+				dcX[w][i] = distX[i];
+				dcY[w][i] = distY[i];
+				const double m = tiareWaveMean(w, analog, distX[i], distY[i]);
 				dcOffset[w][i] = (float)m;
 				dcScale[w][i] = (float)(1.0 / (1.0 + std::fabs(m)));
 			}
+		}
 	}
 
 	// How far from phase th, towards side (+1 above, -1 below), the next event of wave w of lane i
@@ -487,7 +493,7 @@ struct TiareOscillator {
 			if (w == TIARE_SQR)
 				sqrFilter.reset();
 		}
-		updateDc();
+		updateDc(waves);
 		float dt = sampleTime * 0.5f;
 		T sub[TIARE_WAVES][2];
 		T syncStart = lastSync;

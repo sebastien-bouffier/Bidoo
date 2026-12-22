@@ -57,7 +57,7 @@ struct BafisSvf {
 
 // The distortions, at twice the rate (a polyphase IIR halfband each way): the
 // harmonics up to 1.5 x Nyquist are filtered out instead of folding back. Past
-// a drive of about 2, tanh and the hard clip also use first-order antiderivative
+// a drive of about 2, tanh, sin and the hard clip also use first-order antiderivative
 // anti-aliasing (ADAA) at that rate, which takes the rest of the folding down
 // by another 10-15 dB (blended in between, as ADAA's two-sample average would
 // otherwise dull the top of a clean band by 1.6 dB at 18 kHz). The drive knob
@@ -100,22 +100,33 @@ struct BafisShaper {
 		return (float)((n & 2) ? -v : v);
 	}
 
+	// -cos u, sin's antiderivative, in double (F1 - F0 cancels)
+	static double negCos(float u) {
+		if (!(std::fabs(u) <= 64.f))
+			return -std::cos((double)u);
+		int n;
+		double r = bidoo::dsp::trig_detail::reduce((double)u, n);
+		// cos(r + n pi / 2): cos r, -sin r, -cos r, sin r
+		double v = (n & 1) ? bidoo::dsp::trig_detail::sinPoly(r) : bidoo::dsp::trig_detail::cosPoly(r);
+		return ((n + 1) & 2) ? v : -v;
+	}
+
+	// the sin fold also takes ADAA since F-1065 (it went up to sin(10 x) at 2x with nothing else, and aliased)
 	inline float shape(int type, float u, float w) {
-		if (type == 1)
-			return sinPoly(u);
-		float plain = type == 0 ? bidoo::dsp::tanhPade(u) : clamp(u, -1.f, 1.f);
+		float plain = type == 0 ? bidoo::dsp::tanhPade(u) : type == 1 ? sinPoly(u) : clamp(u, -1.f, 1.f);
 		if (w <= 0.f) {
 			primed = false;
 			return plain;
 		}
-		double F1 = type == 0 ? logCosh(u) : clipF(u);
+		double F1 = type == 0 ? logCosh(u) : type == 1 ? negCos(u) : clipF(u);
 		float du = u - u0;
 		float adaa;
 		if (!primed)
 			adaa = plain;
 		else if (std::fabs(du) < 2e-3f)
-			adaa = type == 0 ? bidoo::dsp::tanhPade(0.5f * (u + u0)) : clamp(0.5f * (u + u0), -1.f, 1.f);
-		else if (type == 0)
+			adaa = type == 0 ? bidoo::dsp::tanhPade(0.5f * (u + u0))
+				: type == 1 ? sinPoly(0.5f * (u + u0)) : clamp(0.5f * (u + u0), -1.f, 1.f);
+		else if (type != 2)
 			adaa = (float)((F1 - F0) / du);
 		else
 			adaa = ((float)F1 - (float)F0) / du;   // the clip's own float quotient, as before
@@ -127,7 +138,7 @@ struct BafisShaper {
 
 	float process(int type, float d, float norm, float x) {
 		// ADAA from d = 1 (fully from d = 2)
-		float w = type == 1 ? 0.f : clamp(d - 1.f, 0.f, 1.f);
+		float w = clamp(d - 1.f, 0.f, 1.f);
 		float a, b;
 		over.up(x, a, b);
 		a = shape(type, d * a, w);
