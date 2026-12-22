@@ -3,6 +3,7 @@
 #include "plugin.hpp"
 #include "BidooComponents.hpp"
 #include "Svf.hpp"
+#include "TanPrewarp.hpp"
 
 using namespace std;
 using simd::float_4;
@@ -124,6 +125,7 @@ struct LIMBO : BidooModule {
 	struct Group {
 		Side<T> l, r;
 		LadderCoefs<T> coefs, oldCoefs;
+		SvfGainCacheT<T> gain;   // the cutoffs' gains (a tan each), worked out again only when one moves
 	};
 	Group<float_4> groups[4];
 	Group<float> mono;
@@ -142,7 +144,6 @@ struct LIMBO : BidooModule {
 		}
 	}
 
-	SvfGainCache gainCache[16];
 	// the saturation's drive and output gain, worked out when the boost moves
 	float lastBoost[16], pre[16], post[16];
 	// the boost glides (about 3 ms): its gain jumped with a CV or a knob; its exp2, worked out when it moves
@@ -268,11 +269,11 @@ struct LIMBO : BidooModule {
 		constexpr int W = sizeof(T) / sizeof(float);
 		const int lanes = std::min(W, f.channels - c0);
 		// each channel's controls (lanes past the last channel are worked out too, and play silence)
-		alignas(16) float gA[4], kA[4], dA[4], inA[4], outA[4], ogA[4], oInA[4], oOutA[4];
+		alignas(16) float fcA[4], kA[4], dA[4], inA[4], outA[4], oInA[4], oOutA[4];
 		for (int j = 0; j < W; j++) {
 			const int c = c0 + j;
 			float fc = clamp(dsp::exp2_taylor5(clamp(f.knobOct + f.cmod * inputs[CUTOFF_INPUT].getPolyVoltage(c), 3.0f, 15.0f)), 10.0f, f.fMax);
-			gA[j] = gainCache[c].get(fc, f.rate);
+			fcA[j] = fc;
 			kA[j] = 3.5f * clamp(f.qKnob + inputs[Q_INPUT].getPolyVoltage(c) * 0.2f, 0.0f, 1.0f);
 			const float boostTarget = clamp(f.boostKnob + inputs[MUG_INPUT].getPolyVoltage(c) * 0.2f, 0.0f, 1.0f);
 			if (boostNow[c] < 0.f || std::fabs(boostTarget - boostNow[c]) < 1e-5f)
@@ -301,21 +302,21 @@ struct LIMBO : BidooModule {
 			outA[j] = 5.0f * (f.nonLinear ? post[c] : boost);
 			if (f.fading) {
 				// the old mode, at its own rate and gains
-				ogA[j] = svfGain(fc, f.oldRate);
 				oInA[j] = oldNonLinear ? 0.2f * pre[c] : 0.2f;
 				oOutA[j] = 5.0f * (oldNonLinear ? post[c] : boost);
 			}
 		}
 		const T k = loadT(kA, T()), d = loadT(dA, T());
 		const T inGain = loadT(inA, T()), outGain = loadT(outA, T());
-		grp.coefs.set(loadT(gA, T()), k, d, f.nonLinear);
+		const T fcs = loadT(fcA, T());
+		grp.coefs.set(grp.gain.get(fcs, f.rate), k, d, f.nonLinear);
 
 		const T xL = voltsT(inputs[IN_L], c0, T());
 		T yL = run(grp.l.filter, grp.l.over, xL * inGain, grp.coefs) * outGain;
 		const T xR = f.rightIn ? voltsT(inputs[IN_R], c0, T()) : T(0.f);
 		T yR = f.rightIn ? run(grp.r.filter, grp.r.over, xR * inGain, grp.coefs) * outGain : T(0.f);
 		if (f.fading) {
-			grp.oldCoefs.set(loadT(ogA, T()), k, d, oldNonLinear);
+			grp.oldCoefs.set(svfGainT<T>(fcs, f.oldRate), k, d, oldNonLinear);
 			const T oIn = loadT(oInA, T()), oOut = loadT(oOutA, T());
 			const T oL = run(grp.l.old, grp.l.over, xL * oIn, grp.oldCoefs) * oOut;
 			yL = oL + f.fadeNew * (yL - oL);

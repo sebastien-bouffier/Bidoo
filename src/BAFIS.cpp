@@ -12,10 +12,18 @@
 // HP(f3), every LP / HP a pair of Butterworth stages. A band's resonance
 // raises the Q of the second stage at its own edges: at its minimum the bands
 // sum flat.
+//
+// The channels run four at a time, one per lane of a float_4 (the filters, the
+// halfbands and the shapers): each lane does the arithmetic the one-channel
+// code did. The glides, ducks and switches stay per channel.
 
-// coefficients of a TPT state-variable stage
-struct BafisSvfCoef {
-	float g = 0.f, r2g = 1.f, h = 1.f, fourR = 2.828427f;
+using simd::float_4;
+#define BAFIS_INLINE inline __attribute__((always_inline))
+
+// coefficients of a TPT state-variable stage (T: float, or float_4 for four channels, one per lane)
+template <typename T>
+struct BafisSvfCoefT {
+	T g = 0.f, r2g = 1.f, h = 1.f, fourR = 2.828427f;
 	void set(float gain, float q) {
 		float R = 0.5f / q;
 		g = gain;
@@ -23,37 +31,52 @@ struct BafisSvfCoef {
 		h = 1.f / (1.f + 2.f * R * g + g * g);
 		fourR = 4.f * R;
 	}
+	void setLane(int l, const BafisSvfCoefT<float> &c) {
+		g[l] = c.g;
+		r2g[l] = c.r2g;
+		h[l] = c.h;
+		fourR[l] = c.fourR;
+	}
 };
+using BafisSvfCoef = BafisSvfCoefT<float>;
+using BafisSvfCoef4 = BafisSvfCoefT<float_4>;
 
 // one stage's state
-struct BafisSvf {
-	float m1 = 0.f, m2 = 0.f;
-	inline float lp(float x, const BafisSvfCoef &c) {
-		float hp = (x - c.r2g * m1 - m2) * c.h;
-		float bp = c.g * hp + m1;
-		float lo = c.g * bp + m2;
+template <typename T>
+struct BafisSvfT {
+	T m1 = 0.f, m2 = 0.f;
+	BAFIS_INLINE T lp(T x, const BafisSvfCoefT<T> &c) {
+		T hp = (x - c.r2g * m1 - m2) * c.h;
+		T bp = c.g * hp + m1;
+		T lo = c.g * bp + m2;
 		m1 = c.g * hp + bp;
 		m2 = c.g * bp + lo;
 		return lo;
 	}
-	inline float hp(float x, const BafisSvfCoef &c) {
-		float hi = (x - c.r2g * m1 - m2) * c.h;
-		float bp = c.g * hi + m1;
-		float lo = c.g * bp + m2;
+	BAFIS_INLINE T hp(T x, const BafisSvfCoefT<T> &c) {
+		T hi = (x - c.r2g * m1 - m2) * c.h;
+		T bp = c.g * hi + m1;
+		T lo = c.g * bp + m2;
 		m1 = c.g * hi + bp;
 		m2 = c.g * bp + lo;
 		return hi;
 	}
 	// allpass: lp + hp - 2R bp = x - 4R bp
-	inline float ap(float x, const BafisSvfCoef &c) {
-		float hi = (x - c.r2g * m1 - m2) * c.h;
-		float bp = c.g * hi + m1;
-		float lo = c.g * bp + m2;
+	BAFIS_INLINE T ap(T x, const BafisSvfCoefT<T> &c) {
+		T hi = (x - c.r2g * m1 - m2) * c.h;
+		T bp = c.g * hi + m1;
+		T lo = c.g * bp + m2;
 		m1 = c.g * hi + bp;
 		m2 = c.g * bp + lo;
 		return x - c.fourR * bp;
 	}
+	void clearLane(int l) {
+		m1[l] = 0.f;
+		m2[l] = 0.f;
+	}
 };
+using BafisSvf = BafisSvfT<float>;
+using BafisSvf4 = BafisSvfT<float_4>;
 
 // The distortions, at twice the rate (a polyphase IIR halfband each way): the
 // harmonics up to 1.5 x Nyquist are filtered out instead of folding back. Past
@@ -147,6 +170,174 @@ struct BafisShaper {
 	}
 };
 
+// which curve each lane plays (bits: lane l is bit l)
+struct BafisLanes {
+	int sin = 0, tanh = 0;
+	float_4 sinM, tanhM;
+};
+
+// the shapers of one band, four channels
+struct BafisShaper4 {
+	Halfband2xT<float_4> over;
+	float_4 u0 = 0.f;                                  // ADAA: the previous (2x) sample
+	alignas(16) double F0[4] = {0.0, 0.0, 0.0, 0.0};   // and its antiderivative (double: F1 - F0 cancels)
+	int primed = 0xF;                                  // lanes whose F0 belongs to u0 (the previous sample took the ADAA path)
+
+	static inline __m128d mad(__m128d a, __m128d b, double c) {
+		return _mm_add_pd(_mm_set1_pd(c), _mm_mul_pd(a, b));
+	}
+	// two lanes of log cosh u = |u| - ln 2 + log1p(t), t = e^-2|u| (2^k times a Taylor e^r),
+	// log1p(t) = 2 atanh(t / (2 + t)); in double, without MinGW's slow exp / log1p
+	static inline __m128d logCosh2(__m128d u) {
+		__m128d a = _mm_andnot_pd(_mm_set1_pd(-0.0), u);
+		__m128d x = _mm_max_pd(_mm_mul_pd(_mm_set1_pd(-2.0), a), _mm_set1_pd(-60.0));
+		__m128i k = _mm_cvttpd_epi32(_mm_sub_pd(_mm_mul_pd(x, _mm_set1_pd(1.4426950408889634)), _mm_set1_pd(0.5)));
+		__m128d r = _mm_sub_pd(x, _mm_mul_pd(_mm_cvtepi32_pd(k), _mm_set1_pd(0.6931471805599453)));
+		__m128d e = _mm_set1_pd(1.0 / 40320);
+		e = mad(r, e, 1.0 / 5040);
+		e = mad(r, e, 1.0 / 720);
+		e = mad(r, e, 1.0 / 120);
+		e = mad(r, e, 1.0 / 24);
+		e = mad(r, e, 1.0 / 6);
+		e = mad(r, e, 1.0 / 2);
+		e = mad(r, e, 1.0);
+		e = mad(r, e, 1.0);
+		__m128i bits = _mm_slli_epi64(_mm_unpacklo_epi32(_mm_add_epi32(k, _mm_set1_epi32(1023)), _mm_setzero_si128()), 52);
+		__m128d t = _mm_mul_pd(e, _mm_castsi128_pd(bits));
+		__m128d s = _mm_div_pd(t, _mm_add_pd(_mm_set1_pd(2.0), t));
+		__m128d s2 = _mm_mul_pd(s, s);
+		__m128d q = _mm_set1_pd(1.0 / 15);
+		q = mad(s2, q, 1.0 / 13);
+		q = mad(s2, q, 1.0 / 11);
+		q = mad(s2, q, 1.0 / 9);
+		q = mad(s2, q, 1.0 / 7);
+		q = mad(s2, q, 1.0 / 5);
+		q = mad(s2, q, 1.0 / 3);
+		q = mad(s2, q, 1.0);
+		__m128d l = _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(2.0), s), q);
+		return _mm_add_pd(_mm_sub_pd(a, _mm_set1_pd(0.6931471805599453)), l);
+	}
+	static inline __m128d lo(float_4 v) { return _mm_cvtps_pd(v.v); }
+	static inline __m128d hi(float_4 v) { return _mm_cvtps_pd(_mm_movehl_ps(v.v, v.v)); }
+	static inline float_4 toFloat(__m128d a, __m128d b) { return float_4(_mm_movelh_ps(_mm_cvtpd_ps(a), _mm_cvtpd_ps(b))); }
+	static inline __m128d maskLo(float_4 m) { return _mm_castps_pd(_mm_unpacklo_ps(m.v, m.v)); }
+	static inline __m128d maskHi(float_4 m) { return _mm_castps_pd(_mm_unpackhi_ps(m.v, m.v)); }
+	static inline __m128d sel(__m128d m, __m128d a, __m128d b) { return _mm_or_pd(_mm_and_pd(m, a), _mm_andnot_pd(m, b)); }
+
+	static inline float_4 tanhPade4(float_4 x) {   // bidoo::dsp::tanhPade per lane
+		x = simd::fmin(simd::fmax(x, -4.97f), 4.97f);
+		float_4 x2 = x * x;
+		float_4 n = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+		float_4 d = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + 28.0f * x2));
+		return simd::fmin(simd::fmax(n / d, -1.0f), 1.0f);
+	}
+	static inline float_4 clip4(float_4 u) {   // clamp(u, -1, 1) per lane
+		return simd::fmax(simd::fmin(u, 1.f), -1.f);
+	}
+	static inline float_4 clipF4(float_4 u) {
+		float_4 a = simd::fabs(u);
+		return simd::ifelse(a <= 1.f, 0.5f * u * u, a - 0.5f);
+	}
+
+	// on: lanes on the ADAA path (w > 0), off: tanh / clip lanes off it
+	BAFIS_INLINE float_4 shape(const BafisLanes &t, float_4 u, float_4 w, int on, int off) {
+		const bool anyTanh = t.tanh != 0, anyClip = (t.tanh | t.sin) != 0xF;
+		float_4 th = 0.f, cl = 0.f;
+		if (anyTanh)
+			th = tanhPade4(u);
+		if (anyClip)
+			cl = clip4(u);
+		float_4 plain = !anyClip ? th : !anyTanh ? cl : simd::ifelse(t.tanhM, th, cl);
+		float_4 res = plain;
+		if (on) {
+			float_4 onM = simd::movemaskInverse<float_4>(on);
+			float_4 du = u - u0;
+			float_4 mid = 0.5f * (u + u0);
+			__m128d F0lo = _mm_load_pd(F0), F0hi = _mm_load_pd(F0 + 2);
+			__m128d F1lo = _mm_setzero_pd(), F1hi = _mm_setzero_pd();
+			float_4 qt = 0.f, qc = 0.f, midT = 0.f, midC = 0.f, clF = 0.f;
+			if (anyTanh) {
+				if (on & 3)
+					F1lo = logCosh2(lo(u));
+				if (on & 0xC)
+					F1hi = logCosh2(hi(u));
+				qt = toFloat(_mm_div_pd(_mm_sub_pd(F1lo, F0lo), lo(du)), _mm_div_pd(_mm_sub_pd(F1hi, F0hi), hi(du)));
+				midT = tanhPade4(mid);
+			}
+			if (anyClip) {
+				clF = clipF4(u);
+				qc = (clF - toFloat(F0lo, F0hi)) / du;   // the clip's own float quotient, as before
+				midC = clip4(mid);
+				if (anyTanh) {
+					F1lo = sel(maskLo(t.tanhM), F1lo, lo(clF));
+					F1hi = sel(maskHi(t.tanhM), F1hi, hi(clF));
+				}
+				else {
+					F1lo = lo(clF);
+					F1hi = hi(clF);
+				}
+			}
+			float_4 q = !anyClip ? qt : !anyTanh ? qc : simd::ifelse(t.tanhM, qt, qc);
+			float_4 midV = !anyClip ? midT : !anyTanh ? midC : simd::ifelse(t.tanhM, midT, midC);
+			float_4 adaa = simd::ifelse(simd::fabs(du) < 2e-3f, midV, q);
+			adaa = simd::ifelse(simd::movemaskInverse<float_4>(primed), adaa, plain);
+			res = simd::ifelse(onM, plain + (adaa - plain) * w, plain);
+			u0 = simd::ifelse(onM, u, u0);
+			_mm_store_pd(F0, sel(maskLo(onM), F1lo, F0lo));
+			_mm_store_pd(F0 + 2, sel(maskHi(onM), F1hi, F0hi));
+			primed |= on;
+		}
+		primed &= ~off;
+		if (t.sin) {
+			for (int l = 0; l < 4; l++)
+				if (t.sin & (1 << l))
+					res[l] = BafisShaper::sinPoly(u[l]);
+		}
+		return res;
+	}
+
+	// active: the lanes that play (the others are not shaped by ADAA or sin)
+	BAFIS_INLINE float_4 process(const BafisLanes &t, int active, float_4 d, float_4 norm, float_4 x) {
+		// ADAA from d = 1 (fully from d = 2)
+		float_4 w = simd::ifelse(t.sinM, float_4(0.f), simd::clamp(d - 1.f, 0.f, 1.f));
+		int on = simd::movemask(w > 0.f) & active;
+		int off = ~on & ~t.sin & 0xF;
+		float_4 a, b;
+		over.up(x, a, b);
+		a = shape(t, d * a, w, on, off);
+		b = shape(t, d * b, w, on, off);
+		return over.down(a, b) * norm;
+	}
+
+	void resetLane(int l) {
+		Halfband2xT<float_4>::Chain *chains[4] = {&over.upA, &over.upB, &over.downA, &over.downB};
+		for (auto *c : chains)
+			for (int i = 0; i < 3; i++) {
+				c->x[i][l] = 0.f;
+				c->y[i][l] = 0.f;
+			}
+		u0[l] = 0.f;
+		F0[l] = 0.0;
+		primed |= 1 << l;
+	}
+	// the lanes in bits take o's state back
+	void restoreLanes(const BafisShaper4 &o, int bits) {
+		float_4 m = simd::movemaskInverse<float_4>(bits);
+		Halfband2xT<float_4>::Chain *chains[4] = {&over.upA, &over.upB, &over.downA, &over.downB};
+		const Halfband2xT<float_4>::Chain *from[4] = {&o.over.upA, &o.over.upB, &o.over.downA, &o.over.downB};
+		for (int j = 0; j < 4; j++)
+			for (int i = 0; i < 3; i++) {
+				chains[j]->x[i] = simd::ifelse(m, from[j]->x[i], chains[j]->x[i]);
+				chains[j]->y[i] = simd::ifelse(m, from[j]->y[i], chains[j]->y[i]);
+			}
+		u0 = simd::ifelse(m, o.u0, u0);
+		for (int l = 0; l < 4; l++)
+			if (bits & (1 << l))
+				F0[l] = o.F0[l];
+		primed = (primed & ~bits) | (o.primed & bits);
+	}
+};
+
 struct BAFIS : BidooModule {
 	enum ParamIds {
 		FREQ_PARAM,
@@ -178,8 +369,8 @@ struct BAFIS : BidooModule {
 	static constexpr int CONTROL = 16;
 	static constexpr float BUTTERWORTH = 0.70710678f;
 
+	// a band's controls, per channel (and its filters and shaper when only one channel plays)
 	struct Band {
-		// the filter stages, in the order of the chain described above
 		BafisSvf s[6];
 		BafisShaper shaper;
 		// what is playing, and what the knobs / CVs ask for
@@ -206,6 +397,44 @@ struct BAFIS : BidooModule {
 			norm = normEnd = BafisShaper::normFor(type, d);
 			normLeft = 0;
 		}
+
+		// one sample of the duck and the glides; true when the type or pre/post
+		// switches (the band's shaper then starts again from rest)
+		bool step(bool tick, float glideLeft, float smooth, float duckStep) {
+			bool reset = false;
+			bool change = wantType != type || wantPost != post;
+			if (change) {
+				duck -= duckStep;
+				if (duck <= 0.f) {
+					duck = 0.f;
+					type = wantType;
+					post = wantPost;
+					reset = true;
+					setNorm();
+				}
+			}
+			else if (duck < 1.f)
+				duck = std::min(1.f, duck + duckStep);
+			// once a control block: aim norm at the drive the glide reaches by the block's end
+			if (tick && (d != dTarget || norm != normEnd)) {
+				float dEnd = dTarget + (d - dTarget) * glideLeft;
+				if (std::fabs(dTarget - dEnd) < 1e-4f)
+					dEnd = dTarget;
+				normEnd = BafisShaper::normFor(type, dEnd);
+				normStep = (normEnd - norm) * (1.f / CONTROL);
+				normLeft = CONTROL;
+			}
+			if (d != dTarget) {
+				d += (dTarget - d) * smooth;
+				if (std::fabs(dTarget - d) < 1e-4f)
+					d = dTarget;
+			}
+			if (normLeft > 0) {
+				norm = --normLeft > 0 ? norm + normStep : normEnd;
+			}
+			volume += (volumeTarget - volume) * smooth;
+			return reset;
+		}
 	};
 
 	struct Channel {
@@ -216,7 +445,26 @@ struct BAFIS : BidooModule {
 		SvfGainCache gain[3];
 	};
 
+	// four channels' filters and shapers, one per lane (from two channels on; one channel
+	// runs on its bands' own, without the lanes' overhead)
+	struct Group {
+		// per band, the filter stages in the order of the chain described above
+		BafisSvf4 s[4][6];
+		BafisShaper4 shaper[4];
+		BafisSvfCoef4 bw[3], lpRes[4], hpRes[4];
+
+		// a lane back to rest: its filters and shapers emptied
+		void clearLane(int l) {
+			for (int b = 0; b < 4; b++) {
+				for (BafisSvf4 &f : s[b])
+					f.clearLane(l);
+				shaper[b].resetLane(l);
+			}
+		}
+	};
+
 	Channel ch[PORT_MAX_CHANNELS];
+	Group grp[PORT_MAX_CHANNELS / 4];
 	dsp::ClockDivider control;
 	int lastChannels = 0;
 	KnobGlide xoverGlide[3];
@@ -287,12 +535,21 @@ struct BAFIS : BidooModule {
 					? inputs[PREPOST_INPUT + b].getPolyVoltage(c) >= 1.f
 					: params[PREPOST_PARAM + b].getValue() > 0.5f;
 			}
+			// into the channel's lane
+			Group &G = grp[c >> 2];
+			const int l = c & 3;
+			for (int i = 0; i < 3; i++)
+				G.bw[i].setLane(l, k.bw[i]);
+			for (int b = 0; b < 4; b++) {
+				G.lpRes[b].setLane(l, k.lpRes[b]);
+				G.hpRes[b].setLane(l, k.hpRes[b]);
+			}
 		}
 	}
 
 	// the band's filters (s: its stages, see the top)
-	static float filterBand(int b, Band &band, const Channel &k, float x) {
-		BafisSvf *s = band.s;
+	template <typename T, typename K>
+	static BAFIS_INLINE T filterBand(int b, BafisSvfT<T> *s, const K &k, T x) {
 		switch (b) {
 			case 0:
 				x = s[1].lp(s[0].lp(x, k.bw[0]), k.lpRes[0]);
@@ -313,6 +570,52 @@ struct BAFIS : BidooModule {
 		}
 	}
 
+	// channel 0's state between its bands (one channel) and lane 0 (more)
+	void monoToLane() {
+		Group &G = grp[0];
+		for (int b = 0; b < 4; b++) {
+			Band &band = ch[0].band[b];
+			for (int i = 0; i < 6; i++) {
+				G.s[b][i].m1[0] = band.s[i].m1;
+				G.s[b][i].m2[0] = band.s[i].m2;
+			}
+			BafisShaper4 &v = G.shaper[b];
+			const BafisShaper &m = band.shaper;
+			Halfband2xT<float_4>::Chain *to[4] = {&v.over.upA, &v.over.upB, &v.over.downA, &v.over.downB};
+			const Halfband2x::Chain *from[4] = {&m.over.upA, &m.over.upB, &m.over.downA, &m.over.downB};
+			for (int j = 0; j < 4; j++)
+				for (int i = 0; i < 3; i++) {
+					to[j]->x[i][0] = from[j]->x[i];
+					to[j]->y[i][0] = from[j]->y[i];
+				}
+			v.u0[0] = m.u0;
+			v.F0[0] = m.F0;
+			v.primed = (v.primed & ~1) | (m.primed ? 1 : 0);
+		}
+	}
+	void laneToMono() {
+		Group &G = grp[0];
+		for (int b = 0; b < 4; b++) {
+			Band &band = ch[0].band[b];
+			for (int i = 0; i < 6; i++) {
+				band.s[i].m1 = G.s[b][i].m1[0];
+				band.s[i].m2 = G.s[b][i].m2[0];
+			}
+			const BafisShaper4 &v = G.shaper[b];
+			BafisShaper &m = band.shaper;
+			const Halfband2xT<float_4>::Chain *from[4] = {&v.over.upA, &v.over.upB, &v.over.downA, &v.over.downB};
+			Halfband2x::Chain *to[4] = {&m.over.upA, &m.over.upB, &m.over.downA, &m.over.downB};
+			for (int j = 0; j < 4; j++)
+				for (int i = 0; i < 3; i++) {
+					to[j]->x[i] = from[j]->x[i][0];
+					to[j]->y[i] = from[j]->y[i][0];
+				}
+			m.u0 = v.u0[0];
+			m.F0 = v.F0[0];
+			m.primed = v.primed & 1;
+		}
+	}
+
 	void process(const ProcessArgs &args) override {
 		if (!outputs[OUT].isConnected())   // nothing listens: skip the 4 oversampled bands
 			return;
@@ -322,7 +625,7 @@ struct BAFIS : BidooModule {
 			readControls(channels, args.sampleRate);
 			if (channels != lastChannels) {
 				// new channels (or ones coming back) start from rest, at what their knobs say
-				for (int c = lastChannels; c < channels; c++)
+				for (int c = lastChannels; c < channels; c++) {
 					for (Band &band : ch[c].band) {
 						band.type = band.wantType;
 						band.post = band.wantPost;
@@ -330,8 +633,17 @@ struct BAFIS : BidooModule {
 						band.volume = band.volumeTarget;
 						band.duck = 1.f;
 						band.setNorm();
-						band.clearState();
 					}
+					ch[c].band[0].clearState();
+					ch[c].band[1].clearState();
+					ch[c].band[2].clearState();
+					ch[c].band[3].clearState();
+					grp[c >> 2].clearLane(c & 3);
+				}
+				if (lastChannels == 1 && channels > 1)
+					monoToLane();
+				else if (lastChannels > 1 && channels == 1)
+					laneToMono();
 				lastChannels = channels;
 			}
 		}
@@ -341,64 +653,110 @@ struct BAFIS : BidooModule {
 		// what is left of a drive glide after one control block
 		const float glideLeft = tick ? std::pow(1.f - smooth, (float)CONTROL) : 0.f;
 
-		for (int c = 0; c < channels; c++) {
-			Channel &k = ch[c];
-			float in = inputs[IN].getVoltage(c) * 0.2f;
-			// a NaN or infinity at the input would stay in the filters and the halfbands for good
-			if (!std::isfinite(in))
-				in = 0.f;
-			float out = 0.f;
+		if (channels == 1) {
+			processMono(smooth, duckStep, glideLeft, tick);
+			outputs[OUT].setChannels(1);
+			return;
+		}
+		for (int c0 = 0; c0 < channels; c0 += 4) {
+			Group &G = grp[c0 >> 2];
+			const int n = std::min(4, channels - c0);
+			const int active = (1 << n) - 1;
+			float_4 in = 0.f;
+			for (int l = 0; l < n; l++) {
+				float v = inputs[IN].getVoltage(c0 + l) * 0.2f;
+				// a NaN or infinity at the input would stay in the filters and the halfbands for good
+				in[l] = std::isfinite(v) ? v : 0.f;
+			}
+			float_4 out = 0.f;
 			for (int b = 0; b < 4; b++) {
-				Band &band = k.band[b];
-				bool change = band.wantType != band.type || band.wantPost != band.post;
-				if (change) {
-					band.duck -= duckStep;
-					if (band.duck <= 0.f) {
-						band.duck = 0.f;
-						band.type = band.wantType;
-						band.post = band.wantPost;
-						band.shaper = BafisShaper();
-						band.setNorm();
-					}
+				BafisShaper4 &sh = G.shaper[b];
+				float_4 d, norm, volume, duck;
+				BafisLanes t;
+				int post = 0;
+				for (int l = 0; l < 4; l++) {
+					// the lanes past the last channel copy the first one's controls (one path for all lanes)
+					Band &band = ch[c0 + (l < n ? l : 0)].band[b];
+					if (l < n && band.step(tick, glideLeft, smooth, duckStep))
+						sh.resetLane(l);
+					d[l] = band.d;
+					norm[l] = band.norm;
+					volume[l] = band.volume;
+					duck[l] = band.duck;
+					if (band.type == 0)
+						t.tanh |= 1 << l;
+					else if (band.type == 1 && l < n)
+						t.sin |= 1 << l;
+					if (band.post)
+						post |= 1 << l;
 				}
-				else if (band.duck < 1.f)
-					band.duck = std::min(1.f, band.duck + duckStep);
-				// once a control block: aim norm at the drive the glide reaches by the block's end
-				if (tick && (band.d != band.dTarget || band.norm != band.normEnd)) {
-					float dEnd = band.dTarget + (band.d - band.dTarget) * glideLeft;
-					if (std::fabs(band.dTarget - dEnd) < 1e-4f)
-						dEnd = band.dTarget;
-					band.normEnd = BafisShaper::normFor(band.type, dEnd);
-					band.normStep = (band.normEnd - band.norm) * (1.f / CONTROL);
-					band.normLeft = CONTROL;
-				}
-				if (band.d != band.dTarget) {
-					band.d += (band.dTarget - band.d) * smooth;
-					if (std::fabs(band.dTarget - band.d) < 1e-4f)
-						band.d = band.dTarget;
-				}
-				if (band.normLeft > 0) {
-					band.norm = --band.normLeft > 0 ? band.norm + band.normStep : band.normEnd;
-				}
-				band.volume += (band.volumeTarget - band.volume) * smooth;
+				t.sinM = simd::movemaskInverse<float_4>(t.sin);
+				t.tanhM = simd::movemaskInverse<float_4>(t.tanh);
 
-				float x = band.post ? in : band.shaper.process(band.type, band.d, band.norm, in);
-				x = filterBand(b, band, k, x);
-				if (band.post)
-					x = band.shaper.process(band.type, band.d, band.norm, x);
-				out += x * band.volume * band.duck;
+				float_4 x;
+				if (post == 0) {
+					x = sh.process(t, active, d, norm, in);
+					x = filterBand(b, G.s[b], G, x);
+				}
+				else if (post == 0xF) {
+					x = filterBand(b, G.s[b], G, in);
+					x = sh.process(t, active, d, norm, x);
+				}
+				else {
+					// some lanes before the filters, some after: each lane's shaper moves once
+					float_4 postM = simd::movemaskInverse<float_4>(post);
+					BafisShaper4 keep = sh;
+					float_4 pre = sh.process(t, active, d, norm, in);
+					sh.restoreLanes(keep, post);
+					x = filterBand(b, G.s[b], G, simd::ifelse(postM, in, pre));
+					keep = sh;
+					float_4 after = sh.process(t, active, d, norm, x);
+					sh.restoreLanes(keep, ~post & 0xF);
+					x = simd::ifelse(postM, after, x);
+				}
+				out += x * volume * duck;
 			}
-			// blown up anyway (a NaN from inside): the channel starts again from rest
-			if (!std::isfinite(out)) {
-				for (Band &band : k.band)
-					band.clearState();
-				out = 0.f;
+			for (int l = 0; l < n; l++) {
+				float o = out[l];
+				// blown up anyway (a NaN from inside): the channel starts again from rest
+				if (!std::isfinite(o)) {
+					G.clearLane(l);
+					o = 0.f;
+				}
+				outputs[OUT].setVoltage(bidooSoftLimit(o * 5.0f), c0 + l);
 			}
-			outputs[OUT].setVoltage(bidooSoftLimit(out * 5.0f), c);
 		}
 		outputs[OUT].setChannels(channels);
 	}
+
+	// one channel: the bands one after the other
+	void processMono(float smooth, float duckStep, float glideLeft, bool tick) {
+		Channel &k = ch[0];
+		float in = inputs[IN].getVoltage(0) * 0.2f;
+		// a NaN or infinity at the input would stay in the filters and the halfbands for good
+		if (!std::isfinite(in))
+			in = 0.f;
+		float out = 0.f;
+		for (int b = 0; b < 4; b++) {
+			Band &band = k.band[b];
+			if (band.step(tick, glideLeft, smooth, duckStep))
+				band.shaper = BafisShaper();
+			float x = band.post ? in : band.shaper.process(band.type, band.d, band.norm, in);
+			x = filterBand(b, band.s, k, x);
+			if (band.post)
+				x = band.shaper.process(band.type, band.d, band.norm, x);
+			out += x * band.volume * band.duck;
+		}
+		// blown up anyway (a NaN from inside): the channel starts again from rest
+		if (!std::isfinite(out)) {
+			for (Band &band : k.band)
+				band.clearState();
+			out = 0.f;
+		}
+		outputs[OUT].setVoltage(bidooSoftLimit(out * 5.0f), 0);
+	}
 };
+
 
 struct BAFISWidget : BidooWidget {
 	BAFISWidget(BAFIS *module) {

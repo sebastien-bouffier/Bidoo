@@ -4,6 +4,7 @@
 #include "osdialog.h"
 #include "dep/dr_wav/dr_wav.h"
 #include "dep/osc/wtOsc.h"
+#include "dep/bidoo-dsp/bidoo/dsp/synth/KaiserBlep.h"
 #include "dep/lodepng/lodepng.h"
 #include <atomic>
 #include <condition_variable>
@@ -211,6 +212,89 @@ static void writePng(const std::vector<float> &samples, const std::string &path)
 		writeBytes(path, bytes);
 }
 
+// BEGIN LimonadeHQ (tools: the F-1080 check extracts this block)
+// "High-quality anti-aliasing" (right-click menu, off by default and in old patches: their sound is kept).
+// - The mipmap level: the lowest whose top harmonic is under Nyquist, crossfaded into the next one over the whole
+//   octave at a constant treble power. The default keeps the level whole over the lower half of the octave and fades over the upper half, so
+//   the band from about sr/4 up comes and goes once an octave: the brightness breathes during a sweep.
+// - Sync: bidoo-dsp's Kaiser BLEP / BLAMP. Soft sync reverses the phase: a change of slope, which the default
+//   leaves uncorrected (aliased in the treble); here the reversal lands between samples and gets a BLAMP. Hard sync
+//   gets the BLEP of its jump and the BLAMP of its change of slope.
+// The output comes kKaiserBlepHalf (12) samples late.
+struct LimonadeHQ {
+	typedef wtOscillator<float_4> Osc;
+	typedef bidoo::dsp::KaiserBlepCorrectorLanes<4> Blep;
+
+	// lv = log2(f * FS / sampleRate): level k0 + 1 is the lowest with no harmonic over Nyquist
+	static void levels(float_4 lv, float_4 &level, float_4 &w) {
+		float_4 k0 = simd::floor(lv);
+		level = simd::clamp(k0 + 1.f, 0.f, (float)(WT_LEVELS - 1));
+		// the next level drops the top octave of harmonics; their weight 1 - w = sqrt(2 - 2^frac) keeps the power
+		// above sr / 8 steady on a 1 / n spectrum (a saw's): the octave from sr / 8 up loses what the octave at the
+		// top gains as it rises
+		const float_4 x = dsp::exp2_taylor5(lv - k0);
+		w = 1.f - simd::sqrt(simd::fmax(2.f - x, 0.f));
+		w = simd::ifelse(k0 + 1.f < 0.f, float_4(0.f), w);
+	}
+
+	static float_4 wrap(float_4 x) {
+		return x - simd::floor(x);
+	}
+
+	// the wave's change over one sample of travel dp (signed) centred on phase p
+	static float_4 slope(const wtPlayTable *t, float_4 p, float_4 dp, float_4 pos, float_4 level, float_4 w, int lanes) {
+		return Osc::readMip(t, wrap(p + 0.5f * dp), pos, level, w, lanes) - Osc::readMip(t, wrap(p - 0.5f * dp), pos, level, w, lanes);
+	}
+
+	// One sample of o (phase and sync state, as wtOscillator::process), its corrections into blep (lane = SIMD lane;
+	// blep.advance() done here). Returns the naive wave: push it (with anything else) into blep, then pull.
+	static float_4 process(Osc &o, Blep &blep, const wtPlayTable *t, float deltaTime, float_4 freq, float_4 pos, float_4 level, float_4 w, float_4 syncValue, int lanes) {
+		blep.advance();
+		float_4 dp = simd::clamp(freq * deltaTime, 1e-6f, 0.35f);
+		if (o.soft)
+			dp *= o.syncDirection;
+		else
+			o.syncDirection = 1.f;
+		const float_4 before = o.phase;
+		o.phase = wrap(o.phase + dp);
+
+		if (o.syncEnabled) {
+			float_4 deltaSync = syncValue - o.lastSyncValue;
+			float_4 syncCrossing = -o.lastSyncValue / deltaSync;
+			o.lastSyncValue = syncValue;
+			float_4 sync = (0.f < syncCrossing) & (syncCrossing <= 1.f) & (syncValue >= 0.f);
+			int syncMask = simd::movemask(sync) & ((1 << lanes) - 1);
+			if (syncMask) {
+				syncCrossing = simd::ifelse(sync, syncCrossing, float_4(1.f));
+				// where the crossing came, in phase, and the slope there (per sample, in the direction of travel)
+				const float_4 pc = wrap(before + syncCrossing * dp);
+				const float_4 rest = 1.f - syncCrossing;
+				const float_4 sBefore = slope(t, pc, dp, pos, level, w, lanes);
+				if (o.soft) {
+					o.syncDirection = simd::ifelse(sync, -o.syncDirection, o.syncDirection);
+					o.phase = simd::ifelse(sync, wrap(pc - rest * dp), o.phase);
+					for (int i = 0; i < lanes; i++)
+						if (syncMask & (1 << i))
+							blep.ramp(i, -2.f * sBefore[i], rest[i]);
+				}
+				else {
+					const float_4 jump = Osc::readMip(t, float_4(0.f), pos, level, w, lanes) - Osc::readMip(t, pc, pos, level, w, lanes);
+					const float_4 sAfter = slope(t, float_4(0.f), dp, pos, level, w, lanes);
+					for (int i = 0; i < lanes; i++) {
+						if (syncMask & (1 << i)) {
+							blep.step(i, jump[i], rest[i]);
+							blep.ramp(i, sAfter[i] - sBefore[i], rest[i]);
+						}
+					}
+					o.phase = simd::ifelse(sync, rest * dp, o.phase);
+				}
+			}
+		}
+		return Osc::readMip(t, o.phase, pos, level, w, lanes);
+	}
+};
+// END LimonadeHQ
+
 struct LIMONADE : BidooModule {
 	enum ParamIds {
 		RESET_PARAM,
@@ -352,6 +436,10 @@ struct LIMONADE : BidooModule {
 	int laneVoice[MAX_GROUPS * 4];
 	float levelBase = 0.f;
 	float levelSampleRate = 0.f;
+	// right-click "High-quality anti-aliasing" (LimonadeHQ), saved as "hqAntiAliasing"; off when the key is missing
+	std::atomic<bool> hqAntiAliasing{false};
+	bool hqRunning = false;
+	LimonadeHQ::Blep hqBlep[MAX_GROUPS];
 
 	LIMONADE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -608,6 +696,7 @@ struct LIMONADE : BidooModule {
 		json_object_set_new(rootJ, "displayEditedFrame", json_integer(displayEditedFrame));
 		json_object_set_new(rootJ, "displayPlayedFrame", json_integer(displayPlayedFrame));
 		json_object_set_new(rootJ, "frameSize", json_integer(frameSize));
+		json_object_set_new(rootJ, "hqAntiAliasing", json_boolean(hqAntiAliasing.load()));
 		// the folder the file dialogs open in
 		json_object_set_new(rootJ, "lastPath", json_string(lastPath.c_str()));
 		return rootJ;
@@ -626,6 +715,8 @@ struct LIMONADE : BidooModule {
 		if (lastPathJ && json_string_value(lastPathJ)) lastPath = json_string_value(lastPathJ);
 		json_t *frameSizeJ = json_object_get(rootJ, "frameSize");
 		if (frameSizeJ) frameSize = std::max((size_t)1, std::min((size_t)json_integer_value(frameSizeJ), MAX_FRAME_SIZE));
+		json_t *hqJ = json_object_get(rootJ, "hqAntiAliasing");
+		hqAntiAliasing = json_is_true(hqJ);
 
 		size_t nFrames = 0;
 		json_t *nFramesJ = json_object_get(rootJ, "nFrames");
@@ -802,6 +893,15 @@ void LIMONADE::process(const ProcessArgs &args) {
 	// the switch, or a positive voltage at its jack, selects hard sync
 	bool soft = params[SYNC_PARAM].getValue() + inputs[SYNCMODE_INPUT].getVoltage() <= 0.f;
 	bool syncConnected = inputs[SYNC_INPUT].isConnected();
+	// switching the option: each way starts its corrections from silence
+	const bool hq = hqAntiAliasing.load(std::memory_order_relaxed);
+	if (hq != hqRunning) {
+		for (int g = 0; g < MAX_GROUPS; g++) {
+			hqBlep[g].reset();
+			oscillators[g].minBLEP = dsp::MinBlepGenerator<16, 16, float_4>();
+		}
+		hqRunning = hq;
+	}
 	float sum[16] = {};
 
 	for (int g = 0; g < groups; g++) {
@@ -816,17 +916,27 @@ void LIMONADE::process(const ProcessArgs &args) {
 		}
 		float_4 freq = dsp::FREQ_C4 * dsp::exp2_taylor5(p + 30.f) / 1073741824.f;
 		float_4 lv = p + levelBase;
-		float_4 k0 = simd::floor(lv);
-		float_4 level = simd::clamp(k0 + 1.f, 0.f, (float)(WT_LEVELS - 1));
-		float_4 w = simd::clamp(2.f * (lv - k0) - 1.f, 0.f, 1.f);
-		w = simd::ifelse(k0 + 1.f < 0.f, float_4(0.f), w);
-
 		wtOscillator<float_4> &osc = oscillators[g];
 		osc.soft = soft;
 		osc.syncEnabled = syncConnected;
-		float_4 out = osc.process(current, args.sampleTime, freq, ps, level, w, sy, n);
-		if (previous)
-			out += (osc.readNow(previous, ps, level, w, n) - out) * previousGain;
+		float_4 level, w, out;
+		if (hq) {
+			LimonadeHQ::levels(lv, level, w);
+			out = LimonadeHQ::process(osc, hqBlep[g], current, args.sampleTime, freq, ps, level, w, sy, n);
+			if (previous)
+				out += (osc.readNow(previous, ps, level, w, n) - out) * previousGain;
+			hqBlep[g].push(out.s);
+			hqBlep[g].pull(out.s);
+		}
+		else {
+			float_4 k0 = simd::floor(lv);
+			level = simd::clamp(k0 + 1.f, 0.f, (float)(WT_LEVELS - 1));
+			w = simd::clamp(2.f * (lv - k0) - 1.f, 0.f, 1.f);
+			w = simd::ifelse(k0 + 1.f < 0.f, float_4(0.f), w);
+			out = osc.process(current, args.sampleTime, freq, ps, level, w, sy, n);
+			if (previous)
+				out += (osc.readNow(previous, ps, level, w, n) - out) * previousGain;
+		}
 		for (int j = 0; j < n; j++)
 			sum[laneChannel[4 * g + j]] += out[j];
 	}
@@ -1582,6 +1692,9 @@ struct LIMONADEWidget : BidooWidget {
 		playedFrameItem->rightText = (m->displayPlayedFrame == 0) ? "ON✔ OFF" : "ON  OFF✔";
 		playedFrameItem->module = m;
 		menu->addChild(playedFrameItem);
+		menu->addChild(createBoolMenuItem("High-quality anti-aliasing", "steady treble, clean sync",
+			[=]() { return m->hqAntiAliasing.load(); },
+			[=](bool on) { m->hqAntiAliasing = on; }));
 		// the worker may hold the table through a long morph or FFT: don't wait for it, show the exports as busy
 		size_t nFrames = 0, editedFrame = 0;
 		bool busy = false;

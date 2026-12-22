@@ -65,7 +65,7 @@ std::shared_ptr<Sample> loadSampleFile(const std::string &path, std::string &err
 	for (int c = 0; c < s->channels; c++) {
 		s->ch[c].resize(count);
 		for (uint64_t i = 0; i < count; i++)
-			s->ch[c][i] = frames[i * channels + c];
+			s->ch[c][i] = finiteOr0(frames[i * channels + c]);   // a float file can hold a NaN
 	}
 	free(frames);
 	s->analyse();
@@ -185,8 +185,10 @@ struct SOUNAIRE : BidooModule {
 	double jobFrom = 0, jobTo = 1;
 	int jobDetect = -1;            // transients to find, at this sensitivity
 	// stretchers: built and warmed up by the worker, swapped in by the audio thread
-	int jobPoolPreset = -1;
-	float jobPoolRate = 0.f;
+	// the audio thread's request for a pool, handed over without a lock: one word, (preset + 1) << 32 | the
+	// rate's bits, 0 for none; the worker takes it (exchange) on its next round (it wakes every 20 ms)
+	std::atomic<uint64_t> poolRequest {0};
+	static_assert(std::atomic<uint64_t>::is_always_lock_free, "the pool request must be lock-free");
 	std::atomic<Stretcher *> pendingPool {nullptr};
 	std::atomic<int> pendingPoolPreset {-1};
 	std::atomic<float> pendingPoolRate {0.f};
@@ -600,13 +602,12 @@ struct SOUNAIRE : BidooModule {
 		jobCv.notify_all();
 	}
 
+	// audio thread: no lock, no notify (a condition variable's notify may lock); a later request replaces
+	// one the worker has not taken yet, as before
 	void requestPool(int preset, float rate) {
-		{
-			std::lock_guard<std::mutex> lock(jobMutex);
-			jobPoolPreset = preset;
-			jobPoolRate = rate;
-		}
-		jobCv.notify_all();
+		uint32_t bits;
+		std::memcpy(&bits, &rate, sizeof bits);
+		poolRequest.store((uint64_t)(uint32_t)(std::max(preset, 0) + 1) << 32 | bits, std::memory_order_release);
 	}
 
 	// ---------------------------------------------------------------- worker
@@ -642,7 +643,7 @@ struct SOUNAIRE : BidooModule {
 			std::string exportDir, exportFile;
 			{
 				std::unique_lock<std::mutex> lock(jobMutex);
-				jobCv.wait_for(lock, std::chrono::milliseconds(20), [&] { return quit || !jobPath.empty() || jobAnalyse || jobPoolPreset >= 0 || jobDetect >= 0 || !jobExportDir.empty() || !jobExportFile.empty() || (shown && playRate != engineRate.load()); });
+				jobCv.wait_for(lock, std::chrono::milliseconds(20), [&] { return quit || !jobPath.empty() || jobAnalyse || poolRequest.load(std::memory_order_relaxed) != 0 || jobDetect >= 0 || !jobExportDir.empty() || !jobExportFile.empty() || (shown && playRate != engineRate.load()); });
 				if (quit)
 					return;
 				std::swap(path, jobPath);
@@ -651,9 +652,11 @@ struct SOUNAIRE : BidooModule {
 				jobAnalyse = false;
 				from = jobFrom;
 				to = jobTo;
-				poolPreset = jobPoolPreset;
-				poolRate = jobPoolRate;
-				jobPoolPreset = -1;
+				if (const uint64_t req = poolRequest.exchange(0, std::memory_order_acquire)) {
+					poolPreset = (int)(req >> 32) - 1;
+					const uint32_t bits = (uint32_t)req;
+					std::memcpy(&poolRate, &bits, sizeof poolRate);
+				}
 				detect = jobDetect;
 				jobDetect = -1;
 				std::swap(exportDir, jobExportDir);
@@ -1308,9 +1311,10 @@ struct SOUNAIRE : BidooModule {
 			finishRecording();
 			return;
 		}
-		float l = inputs[INL_INPUT].getVoltage() * 0.2f;
+		// a NaN at the input would be recorded into the sample for good
+		float l = finiteOr0(inputs[INL_INPUT].getVoltage() * 0.2f);
 		ch->f[0][ch->used] = l;
-		ch->f[1][ch->used] = recStereo ? inputs[INR_INPUT].getVoltage() * 0.2f : l;
+		ch->f[1][ch->used] = recStereo ? finiteOr0(inputs[INR_INPUT].getVoltage() * 0.2f) : l;
 		ch->used++;
 		recFrames++;
 	}

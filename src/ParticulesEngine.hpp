@@ -4,6 +4,7 @@
 #pragma once
 #include <bidoo/dsp/reverb/FdnReverb.h>
 #include <bidoo/dsp/delay/GranularPitchShifter.h>
+#include <bidoo/dsp/synth/StepKernels.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -108,18 +109,57 @@ struct Buffer {
 			length++;
 	}
 	// another buffer's sound, oldest to newest, at a new rate (the grains and the recording then agree on the rate);
-	// room for at least the live buffer's length
+	// room for at least the live buffer's length. On the worker (it allocates). bidoo-dsp's band-limited reading:
+	// the half-band mips of the sound (MipChain) and a kernel whose stop band starts at the new Nyquist
+	// (StepKernels), so nothing folds back when the rate goes down (Hermite did: F-1083)
 	void resampleFrom(const Buffer &src, double sampleRate) {
+		using namespace bidoo::dsp;
 		const double ratio = src.rate / sampleRate;
 		const int64_t frames = (int64_t)((double)src.length / ratio);
 		const int64_t live = (int64_t)(kLiveSeconds * std::max(48000.0, sampleRate));
 		allocate(std::max<int64_t>({(int64_t)((double)src.cap / ratio), live, frames}), sampleRate);
+		const int n = (int)src.length;
+		if (n <= 0)
+			return;
+		std::vector<float> xl((size_t)n), xr((size_t)n);
 		const int64_t old = src.oldest();
+		for (int i = 0; i < n; i++) {
+			const size_t j = (size_t)((old + i) % src.cap);
+			xl[(size_t)i] = src.l[j];
+			xr[(size_t)i] = src.r[j];
+		}
+		const ResampleKernel &good = ResampleKernel::shared(ResampleQuality::Good);
+		MipChain cl, cr;
+		cl.build(xl.data(), n, good, StepKernels::kWideTaps);
+		cr.build(xr.data(), n, good, StepKernels::kWideTaps);
+		// the level where the step is at most 2, then the kernel for that step
+		int level = 0;
+		double step = ratio;
+		while (step > StepKernels::kTop && level + 1 < cl.numLevels()) {
+			step *= 0.5;
+			level++;
+		}
+		const StepKernels::Kernel k = StepKernels::shared().forStep(step, level > 0, StepKernels::levelStop());
+		const int taps = k.taps, phases = StepKernels::kPhases;
+		const float *dl = cl.data(level), *dr = cr.data(level);
+		const int len = cl.length(level);
+		const double scale = 1.0 / (double)(1 << level);
 		for (int64_t i = 0; i < frames; i++) {
 			float a = 0.f, b = 0.f;
-			double pos = (double)old + (double)i * ratio;
-			pos -= std::floor(pos / (double)src.cap) * (double)src.cap;
-			src.read(pos, a, b);
+			const double pos = (double)i * ratio * scale;
+			if (pos >= (double)(-taps / 2) && pos < (double)(len + taps / 2)) {
+				const double fl = std::floor(pos);
+				const int64_t first = (int64_t)fl - (taps / 2 - 1);
+				const double fp = (pos - fl) * phases;
+				int p = std::min((int)fp, phases - 1);
+				const float frac = (float)(fp - (double)p);
+				const float *ka = k.table + (size_t)p * (size_t)taps, *kb = ka + taps;
+				float s0, s1;
+				resampler_detail::dot2(ka, kb, dl + first, taps, s0, s1);
+				a = s0 + (s1 - s0) * frac;
+				resampler_detail::dot2(ka, kb, dr + first, taps, s0, s1);
+				b = s0 + (s1 - s0) * frac;
+			}
 			record(a, b, 1.f);
 		}
 	}

@@ -198,8 +198,8 @@ struct COPIA : BidooModule {
 		if (cap)
 			engine.captureTrigger();
 
-		inL[pos] = inputs[INL_INPUT].getVoltageSum() * 0.2f;
-		inR[pos] = (inputs[INR_INPUT].isConnected() ? inputs[INR_INPUT].getVoltageSum() : inputs[INL_INPUT].getVoltageSum()) * 0.2f;
+		inL[pos] = finiteOr0(inputs[INL_INPUT].getVoltageSum() * 0.2f);
+		inR[pos] = finiteOr0((inputs[INR_INPUT].isConnected() ? inputs[INR_INPUT].getVoltageSum() : inputs[INL_INPUT].getVoltageSum()) * 0.2f);
 		ppqs[pos] = latePpq.process(ppq, inputs[SCENE_INPUT].isConnected());
 		if (pos == 0) {
 			blockRunning = running;

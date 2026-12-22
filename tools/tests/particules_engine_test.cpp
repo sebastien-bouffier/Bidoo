@@ -462,6 +462,52 @@ static void voctTurnBounded() {
 	}
 }
 
+// A change of sample rate (REC on, the buffer recorded at another rate): a sine at 0.9 of the old Nyquist, taken down
+// to a lower rate, leaves nothing above -80 dB but itself where it is still under the new Nyquist (F-1083; Hermite
+// folded it back, at 96 -> 48 kHz near 0 dB)
+static double worstAlias(double fromRate, double toRate) {
+	const double f = 0.45 * fromRate;
+	const int64_t n = (int64_t)(fromRate * 1.0);
+	std::vector<float> l((size_t)n), r((size_t)n);
+	for (int64_t i = 0; i < n; i++)
+		l[(size_t)i] = r[(size_t)i] = (float)std::sin(2.0 * M_PI * f * (double)i / fromRate);
+	Buffer src, dst;
+	src.fill(l.data(), r.data(), n, fromRate);
+	dst.resampleFrom(src, toRate);
+	const int N = 4096;
+	const int64_t at = dst.length / 2 - N / 2;
+	std::vector<double> w(N);
+	double wsum = 0.0;
+	for (int i = 0; i < N; i++) {
+		const double x = 2.0 * M_PI * i / (N - 1);
+		w[i] = 0.35875 - 0.48829 * std::cos(x) + 0.14128 * std::cos(2 * x) - 0.01168 * std::cos(3 * x);   // Blackman-Harris, -92 dB
+		wsum += w[i];
+	}
+	const bool kept = f < 0.5 * toRate;   // the tone itself stays, the rest is what folded
+	double worst = -300.0;
+	for (int k = 1; k < N / 2; k++) {
+		const double hz = k * toRate / N;
+		if (kept && std::fabs(hz - f) < 6.0 * toRate / N)
+			continue;
+		double re = 0.0, im = 0.0;
+		for (int i = 0; i < N; i++) {
+			const double v = w[i] * dst.l[(size_t)(at + i)], ph = 2.0 * M_PI * (double)k * i / N;
+			re += v * std::cos(ph);
+			im -= v * std::sin(ph);
+		}
+		worst = std::max(worst, 20.0 * std::log10(std::sqrt(re * re + im * im) / (0.5 * wsum) + 1e-30));
+	}
+	return worst;
+}
+static void resampleNoAlias() {
+	const double rates[][2] = {{96000.0, 48000.0}, {48000.0, 44100.0}, {96000.0, 44100.0}, {192000.0, 48000.0}};
+	for (auto &rt : rates) {
+		const double a = worstAlias(rt[0], rt[1]);
+		std::printf("resample %.0f -> %.0f: worst alias %.1f dB\n", rt[0], rt[1], a);
+		CHECK(a < -80.0, "resample %.0f -> %.0f: alias %.1f dB", rt[0], rt[1], a);
+	}
+}
+
 int main() {
 	envelopes();
 	clockTiming();
@@ -474,6 +520,7 @@ int main() {
 	polyOutputs();
 	polyCost();
 	voctTurnBounded();
+	resampleNoAlias();
 	std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }

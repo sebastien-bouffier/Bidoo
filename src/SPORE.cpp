@@ -12,15 +12,23 @@ using namespace std;
 const int NbGraines = 200;
 const int TableSize = 1024;
 
-// Tukey window, alpha kept above 0 (alpha 0 divided by zero)
-inline void tukey(float alpha, float* x, int len) {
+// Tukey window, alpha kept above 0 (alpha 0 divided by zero). Its tapers are a raised cosine
+// 0.5 (1 + cos(pi v)), v in [0, 1], read from rc (rcSize + 1 points, linear): no cos per point,
+// within 1e-7 of computing them (rcSize 4096)
+inline float raisedCos(const float* rc, int rcSize, float v) {
+	float p = std::min(std::max(v, 0.f), 1.f) * rcSize;
+	int i = std::min((int)p, rcSize - 1);
+	return rc[i] + (rc[i + 1] - rc[i]) * (p - i);
+}
+
+inline void tukey(float alpha, float* x, int len, const float* rc, int rcSize) {
 	alpha = std::max(alpha, 0.001f);
 	float s = 0.5f*alpha*(len-1);
 	for (int i = 0; i < len; i++) {
 		if (i <= s) {
-			x[i] *= 0.5f*(1+std::cos(M_PI*(i/s - 1)));
+			x[i] *= raisedCos(rc, rcSize, 1 - i/s);         // 0.5 (1 + cos(pi (i/s - 1)))
 		} else if (i >= (len-1)*(1-0.5f*alpha)) {
-			x[i] *= 0.5f*(1+std::cos(M_PI*(i/s - 2/alpha + 1)));
+			x[i] *= raisedCos(rc, rcSize, i/s - 2/alpha + 1);
 		}
 	}
 }
@@ -92,6 +100,11 @@ struct SPORE : BidooModule {
 	int tableType = -1;
 	float tableAlpha = -1.f;
 	int tableCount = 0;
+	// what the shape knob does not change, computed once: Blackman's two cosines
+	// (as rack::dsp::blackman computes them) and Tukey's raised cosine
+	static constexpr int RcSize = 4096;
+	float cos1[TableSize + 1], cos2[TableSize + 1];
+	float rc[RcSize + 1];
 
 	SPORE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -108,6 +121,13 @@ struct SPORE : BidooModule {
 		configInput(HOPSIZESYNTHESIS_INPUT, "Synthesis hop CV (0-10 V: +0-200 ms)");
 		configOutput(OUTPUT, "Audio");
 		configBypass(INPUT, OUTPUT);
+		for (int i = 0; i <= TableSize; i++) {
+			const float p = float(i) / TableSize;
+			cos1[i] = std::cos(2 * float(M_PI) * p);
+			cos2[i] = std::cos(4 * float(M_PI) * p);
+		}
+		for (int i = 0; i <= RcSize; i++)
+			rc[i] = (float)(0.5 * (1.0 + std::cos(M_PI * (double)i / RcSize)));
 		resize(48000.f);
 	}
 
@@ -141,11 +161,12 @@ struct SPORE : BidooModule {
 		if (type == 0)
 			welch(table, TableSize + 1);
 		else if (type == 1)
-			tukey(alpha, table, TableSize + 1);
+			tukey(alpha, table, TableSize + 1, rc, RcSize);
 		else if (type == 2)
 			rack::dsp::hannWindow(table, TableSize + 1);
 		else if (type == 3)
-			rack::dsp::blackmanWindow(alpha, table, TableSize + 1);
+			for (int i = 0; i <= TableSize; i++)   // rack::dsp::blackman, its cosines from the tables
+				table[i] = (1 - alpha) / 2 - 1.f / 2 * cos1[i] + alpha / 2 * cos2[i];
 		else if (type == 4)
 			rack::dsp::blackmanNuttallWindow(table, TableSize + 1);
 		else
@@ -161,7 +182,8 @@ struct SPORE : BidooModule {
 	}
 
 	void process(const ProcessArgs &args) override {
-		history[now & mask] = inputs[INPUT].getVoltage();
+		// a NaN kept out of the history: it would come out again in every grain for 4 s
+		history[now & mask] = finiteOr0(inputs[INPUT].getVoltage());
 		mip.push(history.data(), mask, now);
 		now++;
 		// Nobody listening: the history goes on, the grains wait.
@@ -179,8 +201,8 @@ struct SPORE : BidooModule {
 
 		int type = clamp((int)params[WINDOW_PARAM].getValue(), 0, 5);
 		float alpha = params[ATTACKRELEASE_PARAM].getValue();
-		// a moving shape knob rebuilds the window (1025 points) at most every 512 samples,
-		// and only for the windows it shapes (Tukey, Blackman); once it stops, the last
+		// a moving shape knob rebuilds the window (1025 points, no cos: from the tables)
+		// at most every 512 samples, and only for the windows it shapes (Tukey, Blackman); once it stops, the last
 		// rebuild lands on its exact value
 		const bool shaped = type == 1 || type == 3;
 		if (type != tableType || (shaped && alpha != tableAlpha && ++tableCount >= 512)) {
