@@ -127,7 +127,8 @@ struct BafisShaper {
 	bidoo::dsp::IirHalfBand<BafisStage2::size> up2, down2;
 	float u0 = 0.f;            // ADAA: the previous (4x) sample
 	double F0 = 0.0;           // and its antiderivative (double: F1 - F0 cancels)
-	bool primed = true;        // F0 belongs to u0 (the previous sample took the ADAA path)
+	bool primed = false;       // F0 belongs to u0 (the previous sample took the ADAA path); not at rest, where
+	                           // F0 = 0 is not -cos 0 = -1 (F-1234: -cos(u)/u on the first sample, a click)
 
 	// log cosh u = |u| - ln 2 + log1p(t), t = e^-2|u| (2^k times a Taylor e^r), log1p(t) = 2 atanh(t / (2 + t));
 	// in double, without MinGW's slow exp / log1p
@@ -235,7 +236,7 @@ struct BafisShaper4 {
 	BafisHb4<BafisStage2::size> up2, down2;
 	float_4 u0 = 0.f;                                  // ADAA: the previous (4x) sample
 	alignas(16) double F0[4] = {0.0, 0.0, 0.0, 0.0};   // and its antiderivative (double: F1 - F0 cancels)
-	int primed = 0xF;                                  // lanes whose F0 belongs to u0 (the previous sample took the ADAA path)
+	int primed = 0;                                    // lanes whose F0 belongs to u0 (the previous sample took the ADAA path; none at rest, F-1234)
 
 	static inline __m128d mad(__m128d a, __m128d b, double c) {
 		return _mm_add_pd(_mm_set1_pd(c), _mm_mul_pd(a, b));
@@ -429,7 +430,7 @@ struct BafisShaper4 {
 		forStates([&](float_4 &v, int) { v[l] = 0.f; });
 		u0[l] = 0.f;
 		F0[l] = 0.0;
-		primed |= 1 << l;
+		primed &= ~(1 << l);   // F0 = 0 is no antiderivative of u0 = 0 for sin (F-1234)
 	}
 	// the lanes in bits take o's state back
 	void restoreLanes(const BafisShaper4 &o, int bits) {

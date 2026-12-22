@@ -204,6 +204,56 @@ static int soundChecks(plugin::Plugin *bidoo) {
 					flagged++;
 				drop(m);
 			}
+		// F-1234: a shaper reset (module start, a channel coming in, a switch to sin) must not click. A sin band
+		// (band 4, drive 10) and the 7919 Hz sine at 12 V, the events away from its zero crossings: the first 4x sample
+		// after a reset is about 1e-4 of the input through the empty halfbands, past ADAA's 2e-3 midpoint only with a hot
+		// input at high drive, and the reset left F0 = 0 for -cos, whose F(0) is -1 (about -cos(u)/u). The peak of the
+		// 512 samples after the reset (on a switch, after the 2.5 ms duck down) against the still signal's
+		struct Ev {
+			const char *name;
+			int chA, chB, typeA, watch;   // channels before and after, band 4's type before (then sin), channel watched
+		};
+		const Ev evs[] = {{"start, 1 channel", 1, 1, 1, 0}, {"start, 4 channels", 4, 4, 1, 3},
+		                  {"channel 2 in", 1, 2, 1, 1},     {"channel 3 in", 2, 3, 1, 2},
+		                  {"channel 6 in", 5, 6, 1, 5},     {"tanh to sin, 1 channel", 1, 1, 0, 0},
+		                  {"tanh to sin, 4 channels", 4, 4, 0, 3}};
+		for (const Ev &e : evs) {
+			engine::Module *m = fresh(md);
+			const bool start = e.chA == e.chB && e.typeA == 1;
+			const int at = start ? 0 : 24000;
+			const int from = at + (e.chA == e.chB && !start ? 120 : 0);   // the duck down before a switch
+			m->params[7 + 3].setValue(10.f);
+			m->params[11 + 3].setValue((float)e.typeA);
+			double after = 0.0, still = 0.0;
+			for (int i = 0; i < 72000; i++) {
+				if (i == at) {
+					m->params[11 + 3].setValue(1.f);
+				}
+				const int chans = i < at ? e.chA : e.chB;
+				m->inputs[0].channels = chans;
+				for (int c = 0; c < chans; c++)
+					m->inputs[0].setVoltage(12.f * (float)std::sin(2.0 * M_PI * 7919 * (double)(i + 11) / kRate), c);
+				engine::Module::ProcessArgs args;
+				args.sampleRate = kRate;
+				args.sampleTime = 1.f / kRate;
+				args.frame = frame++;
+				m->process(args);
+				const double y = std::fabs(m->outputs[0].getVoltage(e.watch));
+				if (i >= from && i < from + 512)
+					after = std::max(after, y);
+				if (i >= 48000)
+					still = std::max(still, y);
+			}
+			// the folder's full scale (1 at norm 1) is 5 V out: the reset's spike pinned the soft limit (10 V), while
+			// the 12 V sine cut in through band 4's filters peaks at 1.6 V (0.8 V still). On a switch the duck is at 0
+			// on the reset's sample and hides the spike: checked all the same
+			const bool bad = after > 5.0;
+			std::printf("BAFIS     sin, drive 10, 12 V, %s: peak %.2f V after, %.2f V still%s\n", e.name, after, still,
+			            bad ? "  CLICK" : "");
+			if (bad)
+				flagged++;
+			drop(m);
+		}
 	}
 	if (plugin::Model *md = model("FILTRE")) {
 		// TYPE 4 Ladder 24, 58 Phaser; CUTOFF 0.9 (10.5 kHz); DRIVE full; RES 0.3

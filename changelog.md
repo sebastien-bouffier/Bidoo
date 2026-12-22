@@ -1,5 +1,6 @@
 ### v2.7.20 (22/12/2026)
 Fixes
+- BAFIS: no more click (the output pinned at 10 V for a few samples) in sin mode at high drive with a hot input (about 10 V at drive 10), at start, when a channel comes in, or after a NaN.
 - baR, mINIBar: an infinite value at the input or side chain no longer mutes the lane for good; it is read as 0.
 - fLAME: a NaN or infinite value at the input no longer locks AMP at 10 V.
 - HCTIP: the 16 lanes' FFT frames are now spread over time instead of all falling on the same sample (lower CPU peaks); no change of sound.
