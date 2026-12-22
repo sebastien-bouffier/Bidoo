@@ -42,8 +42,8 @@ struct ZBiquadState {
 
 // BEGIN ZincEnvelope (tools: the F-1081 check extracts this block)
 // The bands' envelope followers, four bands per float_4: a one-pole whose coefficient is the attack's while the
-// band's level is over the envelope, the decay's otherwise. "Smooth bass envelopes" (right-click, off by default and
-// in old patches) gives each band a time constant of at least one period of its centre (10 ms at 100 Hz), and a
+// band's level is over the envelope, the decay's otherwise. "Smooth bass envelopes" (right-click, on by default;
+// a saved patch keeps its choice) gives each band a time constant of at least one period of its centre (10 ms at 100 Hz), and a
 // second one-pole of one period after it: at the default 1.5 ms the follower tracks each half period of a bass band
 // (a ripple at twice its frequency that grains the carrier). From about 700 Hz up the bands keep the knobs' times
 // (the second stage under 1.5 ms there: 0.1 ms at 10 kHz).
@@ -116,8 +116,8 @@ struct ZINC : BidooModule {
 	// envelope follower: one-pole coefficients for the attack and decay knobs
 	float tunedAttack = -1.f, tunedDecay = -1.f, envRate = 0.f;
 	float cAttack = 1.f, cDecay = 1.f;
-	// right-click "Smooth bass envelopes" (ZincEnvelope), saved as "smoothBassEnvelopes"; off when the key is missing
-	std::atomic<bool> smoothBass{false};
+	// right-click "Smooth bass envelopes" (ZincEnvelope), saved as "smoothBassEnvelopes"; on when the key is missing
+	std::atomic<bool> smoothBass{true};
 	bool smoothRunning = false;
 	ZincEnvelope envelopes[BANDS4];
 	float_4 cBand[BANDS4];
@@ -182,7 +182,8 @@ struct ZINC : BidooModule {
 
 	void dataFromJson(json_t *rootJ) override {
 		BidooModule::dataFromJson(rootJ);
-		smoothBass = json_is_true(json_object_get(rootJ, "smoothBassEnvelopes"));
+		if (json_t *sbJ = json_object_get(rootJ, "smoothBassEnvelopes"))
+			smoothBass = json_is_true(sbJ);
 	}
 
 	ZINC() {

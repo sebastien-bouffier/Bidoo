@@ -213,7 +213,7 @@ static void writePng(const std::vector<float> &samples, const std::string &path)
 }
 
 // BEGIN LimonadeHQ (tools: the F-1080 check extracts this block)
-// "High-quality anti-aliasing" (right-click menu, off by default and in old patches: their sound is kept).
+// "High-quality anti-aliasing" (right-click menu, on by default; a saved patch keeps its choice).
 // - The mipmap level: the lowest whose top harmonic is under Nyquist, crossfaded into the next one over the whole
 //   octave at a constant treble power. The default keeps the level whole over the lower half of the octave and fades over the upper half, so
 //   the band from about sr/4 up comes and goes once an octave: the brightness breathes during a sweep.
@@ -436,8 +436,8 @@ struct LIMONADE : BidooModule {
 	int laneVoice[MAX_GROUPS * 4];
 	float levelBase = 0.f;
 	float levelSampleRate = 0.f;
-	// right-click "High-quality anti-aliasing" (LimonadeHQ), saved as "hqAntiAliasing"; off when the key is missing
-	std::atomic<bool> hqAntiAliasing{false};
+	// right-click "High-quality anti-aliasing" (LimonadeHQ), saved as "hqAntiAliasing"; on when the key is missing
+	std::atomic<bool> hqAntiAliasing{true};
 	bool hqRunning = false;
 	LimonadeHQ::Blep hqBlep[MAX_GROUPS];
 
@@ -716,7 +716,8 @@ struct LIMONADE : BidooModule {
 		json_t *frameSizeJ = json_object_get(rootJ, "frameSize");
 		if (frameSizeJ) frameSize = std::max((size_t)1, std::min((size_t)json_integer_value(frameSizeJ), MAX_FRAME_SIZE));
 		json_t *hqJ = json_object_get(rootJ, "hqAntiAliasing");
-		hqAntiAliasing = json_is_true(hqJ);
+		if (hqJ)
+			hqAntiAliasing = json_is_true(hqJ);
 
 		size_t nFrames = 0;
 		json_t *nFramesJ = json_object_get(rootJ, "nFrames");
