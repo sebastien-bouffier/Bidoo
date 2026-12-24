@@ -31,11 +31,16 @@
 //
 // setFeedback's K is Stinchcombe's 18.7 k. What the top of the knob should be is the voice's choice (AcidVoice.h).
 
+#include "../core/IdleGate.h"
 #include "../core/Inline.h"
+#include "../oversampling/IirHalfBand.h"
 #include <cmath>
+#include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp
 {
+// The core: one step at the rate it is prepared at. It is a kernel for oversampled callers (DiodeLadder8x below,
+// AcidVoice): never on host-rate audio, where its diodes' products fold back.
 class DiodeLadder
 {
 public:
@@ -49,6 +54,7 @@ public:
 
     void prepare (double sampleRate) noexcept
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         fs = sampleRate;
         const double c = 2.0 * sampleRate;
         auto set = [c] (Section& q, double zero, double pole)
@@ -197,5 +203,89 @@ private:
     double uLast = 0.0;
     double bend = 1.0, offset = 0.0, fbGain = 1.0;
     Section pre[2], post[3], fb[6];
+};
+// The ladder at the host's rate, its core at 8 x (384 kHz from 48 kHz). The diodes turn whatever reaches them into
+// harmonics of every order: at 1 x, driven (K 3, bend 8, asymmetry 0.3) they fold back to +11 dB against its own output
+// on tones of 12 to 20 kHz (the bare core's contract measure, F-1089), still -1 dB at 4 x (the 8th harmonic of a 12 kHz
+// tone lands near 400 Hz, under the driven low-pass); at 8 x under -60 dB. Use this one wherever the ladder takes audio
+// at the host's rate; AcidVoice runs the core inside its own chain (oscillator and ladder oversampled together). The
+// half-bands: <8, 40> between 1 x and 2 x, <4, 250> between 2 x and 4 x and between 4 x and 8 x.
+// Cost: eight core steps and six half-band passes per sample. g from gainForResonance below (at the core's rate).
+class DiodeLadder8x
+{
+public:
+    static constexpr int kFactor = 8;
+
+    void prepare (double sampleRate) noexcept
+    {
+        ladder.prepare (sampleRate * kFactor);
+        // idle path (F-1277): the slowest state is the coupling capacitors' pole at 4.45 rad/s (0.22 s), 20 time constants;
+        // the ladder's own poles and its loop (K under 17) ring out in milliseconds
+        idleTail = (std::int64_t) (4.5 * sampleRate);
+        reset();
+    }
+    void reset() noexcept
+    {
+        idle.reset();
+        ladder.reset();
+        up2 = {};
+        down2 = {};
+        up4 = {};
+        down4 = {};
+        up8 = {};
+        down8 = {};
+    }
+    void setNonlinearity (double xi, double asym) noexcept { ladder.setNonlinearity (xi, asym); }
+    // The integrators' gain at the core's rate for a peak on hz, sampleRate being the host's.
+    static double gainForResonance (double hz, double sampleRate) noexcept
+    {
+        return DiodeLadder::gainForResonance (hz, sampleRate * kFactor);
+    }
+
+    BIDOO_DSP_INLINE float process (float x, double g, double K) noexcept
+    {
+        float a[2], b[4], u[8];
+        up2.up (C8::c, x, a[0], a[1]);
+        for (int i = 0; i < 2; ++i)
+            up4.up (C4::c, a[i], b[2 * i], b[2 * i + 1]);
+        for (int i = 0; i < 4; ++i)
+            up8.up (C4::c, b[i], u[2 * i], u[2 * i + 1]);
+        for (float& w : u)
+            w = (float) ladder.process (w, g, K);
+        for (int i = 0; i < 4; ++i)
+            b[i] = down8.down (C4::c, u[2 * i], u[2 * i + 1]);
+        for (int i = 0; i < 2; ++i)
+            a[i] = down4.down (C4::c, b[2 * i], b[2 * i + 1]);
+        return down2.down (C8::c, a[0], a[1]);
+    }
+
+    // A block of host samples, `in` and `out` may be the same. Exact zeros in a ladder that has rested (reset, or
+    // after idleTail samples of silent input) give zeros and no work (F-1277: 8 core steps and 6 half-band passes a
+    // sample otherwise); any other block is process() sample by sample, bit for bit. Do not mix with process() on one
+    // instance: the gate only sees the blocks.
+    void processBlock (const float* in, float* out, int n, double g, double K) noexcept
+    {
+        if (idle.skip (in, nullptr, n, idleTail))
+        {
+            for (int i = 0; i < n; ++i)
+                out[i] = 0.0f;
+            return;
+        }
+        for (int i = 0; i < n; ++i)
+            out[i] = process (in[i], g, K);
+    }
+
+    bool idleAsleep() const noexcept { return idle.asleep(); }
+    std::int64_t idleTailSamples() const noexcept { return idleTail; }
+    bool isFinite() const noexcept { return ladder.isFinite(); }
+
+private:
+    IdleGate idle;
+    std::int64_t idleTail = 0;
+    using C8 = IirHalfBandCoefs<8, 40>;
+    using C4 = IirHalfBandCoefs<4, 250>;
+    DiodeLadder ladder;
+    IirHalfBand<8> up2, down2;
+    IirHalfBand<4> up4, down4, up8, down8; // each stage one stream at its rate, in time order
 };
 } // namespace bidoo::dsp

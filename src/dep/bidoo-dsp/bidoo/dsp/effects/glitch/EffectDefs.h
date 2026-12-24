@@ -118,7 +118,7 @@ inline const std::array<std::array<int, 4>, 7>& chordNotes()
 
 inline float rangeValue (const ParamDef& d, float norm)
 {
-    norm = jlimit (0.0f, 1.0f, norm);
+    norm = jmin (1.0f, jmax (0.0f, norm)); // a NaN reads 0 (F-1096)
     return d.logScale ? d.minV * std::pow (d.maxV / d.minV, norm) : d.minV + (d.maxV - d.minV) * norm;
 }
 
@@ -130,7 +130,11 @@ inline float rangeNorm (const ParamDef& d, float v)
 
 // index in a stepped range <-> normalised value
 inline float stepToNorm (int index, int numSteps) { return numSteps > 1 ? (float) index / (float) (numSteps - 1) : 0.0f; }
-inline int normToStep (float norm, int numSteps) { return jlimit (0, numSteps - 1, (int) std::lround (norm * (float) (numSteps - 1))); }
+inline int normToStep (float norm, int numSteps)
+{
+    norm = jmin (1.0f, jmax (0.0f, norm)); // a NaN reads 0: no cast of it (F-1096)
+    return jlimit (0, numSteps - 1, (int) std::lround (norm * (float) (numSteps - 1)));
+}
 
 inline float lengthNorm (const char* label, int lo = 0, int hi = 9)
 {

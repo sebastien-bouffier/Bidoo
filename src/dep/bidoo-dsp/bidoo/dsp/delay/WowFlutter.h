@@ -49,6 +49,7 @@ public:
 
     void prepare (double sampleRate, uint64_t seedValue = 1)
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate > 0.0 ? sampleRate : 48000.0;
         seed = seedValue;
         interval = (int) std::lround (sr / 3000.0);
@@ -88,8 +89,9 @@ public:
     // Depth: nominal peak pitch deviation in cents (0 = none). Rate: the main wow frequency in Hz.
     void setWow (float depthCents, float rateHz = kDefaultWowHz)
     {
-        wowTarget = centsToSpeed (depthCents);
-        wowRateTarget = clampf (rateHz, 0.05f, 20.0f);
+        // A NaN or infinite value is ignored here and below (clampf lets NaN through; it would stay).
+        if (std::isfinite (depthCents)) wowTarget = centsToSpeed (depthCents);
+        if (std::isfinite (rateHz)) wowRateTarget = clampf (rateHz, 0.05f, 20.0f);
         update();
     }
 
@@ -97,16 +99,16 @@ public:
     // the share of the flutter's power that is broadband scrape noise (0..1).
     void setFlutter (float depthCents, float rateHz = kDefaultFlutterHz, float scrapeAmount = kDefaultScrapeShare)
     {
-        flutterTarget = centsToSpeed (depthCents);
-        flutterRateTarget = clampf (rateHz, 0.5f, 60.0f);
-        scrapeShare = clampf (scrapeAmount, 0.0f, 1.0f);
+        if (std::isfinite (depthCents)) flutterTarget = centsToSpeed (depthCents);
+        if (std::isfinite (rateHz)) flutterRateTarget = clampf (rateHz, 0.5f, 60.0f);
+        if (std::isfinite (scrapeAmount)) scrapeShare = clampf (scrapeAmount, 0.0f, 1.0f);
         update();
     }
 
     // How much the rates and depths drift (0 = steady sines, 1 = the full drift described above).
     void setIrregularity (float amount)
     {
-        irregularity = clampf (amount, 0.0f, 1.0f);
+        if (std::isfinite (amount)) irregularity = clampf (amount, 0.0f, 1.0f);
         update();
     }
 

@@ -3,7 +3,9 @@
 // Building blocks for the dynamics plugins: time constants, envelope followers, the static
 // gain curve with a soft knee, a delay line for lookahead and a sliding-window maximum.
 
+#include "../core/Math.h"
 #include <cmath>
+#include <limits>
 #include <vector>
 #include <algorithm>
 
@@ -21,16 +23,25 @@ inline float timeCoeff (float ms, double sampleRate)
 class Ballistics
 {
 public:
+    // A NaN or an infinite time or rate is ignored (the last coefficients hold). A non-finite level
+    // (NaN, or -inf dB for silence) leaves the follower where it is: it would stay in y for good (F-1096).
     void set (float attackMs, float releaseMs, double sr)
     {
+        if (! (std::isfinite (attackMs) && std::isfinite (releaseMs) && std::isfinite (sr)))
+            return;
         a = timeCoeff (attackMs, sr);
         r = timeCoeff (releaseMs, sr);
     }
 
-    void reset (float v = 0.0f) { y = v; }
+    void reset (float v = 0.0f) { y = finiteOrZero (v); } // a NaN or inf start reads as 0 (F-1096)
 
     inline float process (float x)
     {
+        // NaN or +inf: the value holds (F-1096); -inf (20 log10 (0) of digital silence) reads as a very low finite
+        // value, so a dB follower still releases
+        if (std::isnan (x) || x > std::numeric_limits<float>::max())
+            return y;
+        x = std::max (x, -1.0e30f);
         const float c = x > y ? a : r;
         y = x + c * (y - x);
         return y;
@@ -218,9 +229,16 @@ private:
 class PeakFollower
 {
 public:
-    void setRelease (float ms, double sr) { r = timeCoeff (ms, sr); }
+    // A non-finite time or rate is ignored, a non-finite input leaves the level where it is (F-1096).
+    void setRelease (float ms, double sr)
+    {
+        if (std::isfinite (ms) && std::isfinite (sr))
+            r = timeCoeff (ms, sr);
+    }
     inline float process (float x)
     {
+        if (! std::isfinite (x))
+            return y;
         x = std::abs (x);
         y = x > y ? x : x + r * (y - x);
         return y;
@@ -235,9 +253,16 @@ private:
 class RmsFollower
 {
 public:
-    void set (float ms, double sr) { c = timeCoeff (ms, sr); }
+    // A non-finite time or rate is ignored, a non-finite input leaves the level where it is (F-1096).
+    void set (float ms, double sr)
+    {
+        if (std::isfinite (ms) && std::isfinite (sr))
+            c = timeCoeff (ms, sr);
+    }
     inline float process (float x)
     {
+        if (! std::isfinite (x))
+            return y;
         y = x * x + c * (y - x * x);
         return y;
     }

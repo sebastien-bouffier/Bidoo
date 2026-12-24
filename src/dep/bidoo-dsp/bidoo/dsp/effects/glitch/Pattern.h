@@ -240,7 +240,8 @@ private:
         ratchets[lane][step].store (b.ratchets, std::memory_order_relaxed);
         locked[lane][step].store (b.locked ? 1 : 0, std::memory_order_relaxed);
         for (int k = 0; k < kLockValues; ++k)
-            locks[lane][step][k].store (b.lock[k], std::memory_order_relaxed);
+            if (b.lock[k] == b.lock[k]) // a NaN lock is ignored: the last value holds (F-1096)
+                locks[lane][step][k].store (b.lock[k], std::memory_order_relaxed);
     }
 
     static void clampRange (int& from, int& to)

@@ -131,12 +131,16 @@ public:
 
     void setDepth (int slot, int target, int mod, float d)
     {
+        if (d != d)
+            return; // a NaN depth is ignored: the last one holds (F-1096)
         depths[slot][target][mod].store (jlimit (-1.0f, 1.0f, d));
         touch();
     }
 
     void setAmount (int slot, int target, float a)
     {
+        if (a != a)
+            return; // a NaN amount is ignored: the last one holds (F-1096)
         amounts[slot][target].store (jlimit (-1.0f, 1.0f, a));
         touch();
     }
@@ -150,6 +154,8 @@ public:
     // Sets an assignment (None removes it) with its signed depth.
     void setAssignment (int slot, int target, int mod, Polarity p, float d)
     {
+        if (d != d)
+            d = depth (slot, target, mod); // a NaN depth is ignored: the last one holds (F-1096)
         depths[slot][target][mod].store (p == None ? 0.0f : jlimit (-1.0f, 1.0f, d));
         assigns[slot][target][mod].store ((uint8_t) p);
         touch();

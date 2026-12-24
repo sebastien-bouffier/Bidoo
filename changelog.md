@@ -1,3 +1,12 @@
+### v2.7.21 (24/12/2026)
+Improvements
+- All modules: bidoo-dsp brought up to date (62c7555): a NaN or an infinity at the input of the half-band filters, the oversamplers, the dynamics and the delay lines reads as 0 and no longer stays in their states; idle paths cost less CPU on silence.
+Changes of sound
+- REI, pARtiCuLeS: the reverbs' delay-line modulation is smoother, the highs' decay allows for the loss of the Hermite read, and the reverb is worked out less often. A slight change of tail and of high-frequency decay.
+- cOPIA: the glitch and spectral effects, the reverbs and the delay lines inside are updated; the effects may sound slightly different at the same settings.
+- BAFIS, TIARE, ACIDE, RICOCHET, baR, mINIBar: the half-band filters and the dynamics followers are updated, mostly guards against NaN and infinity; not meant to be audible with a normal signal.
+Saved patches and presets load as before.
+
 ### v2.7.20 (22/12/2026)
 Fixes
 - BAFIS: no more click (the output pinned at 10 V for a few samples) in sin mode at high drive with a hot input (about 10 V at drive 10), at start, when a channel comes in, or after a NaN.

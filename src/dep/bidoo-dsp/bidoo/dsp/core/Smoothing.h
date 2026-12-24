@@ -10,6 +10,7 @@
 
 #include "Inline.h"
 #include <cmath>
+#include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp
 {
@@ -25,6 +26,8 @@ public:
     // Ramp length in seconds at this sample rate; jumps to the target.
     void reset (double sampleRate, double rampLengthSeconds) noexcept
     {
+        if (! std::isfinite (rampLengthSeconds * sampleRate))
+            return;
         reset ((int) std::floor (rampLengthSeconds * sampleRate));
     }
 
@@ -35,15 +38,18 @@ public:
         setCurrentAndTargetValue (target);
     }
 
+    // A NaN or an infinite value is ignored everywhere here (it would stay in current, F-1096).
     void setCurrentAndTargetValue (T v) noexcept
     {
+        if (! std::isfinite (v))
+            return;
         target = current = v;
         countdown = 0;
     }
 
     void setTargetValue (T v) noexcept
     {
-        if (v == target)
+        if (v == target || ! std::isfinite (v))
             return;
         if (stepsToTarget <= 0)
         {
@@ -128,24 +134,43 @@ class OnePoleSmoother
 {
 public:
     // Time constant in ms (63 % of the way after that time).
+    // A NaN or an infinite time, rate, target or value is ignored (the last one holds): it would stay
+    // in the value for good (F-1096).
     void prepare (double sampleRate, double timeMs) noexcept
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
+        if (! (std::isfinite (timeMs) && std::isfinite (sampleRate)))
+            return;
         coeff = timeMs <= 0.0 ? (T) 0 : (T) std::exp (-1.0 / (0.001 * timeMs * sampleRate));
     }
 
-    void setCurrentAndTarget (T v) noexcept { value = targetValue = v; }
-    void setTarget (T v) noexcept { targetValue = v; }
+    void setCurrentAndTarget (T v) noexcept
+    {
+        if (std::isfinite (v))
+            value = targetValue = v;
+    }
+    void setTarget (T v) noexcept
+    {
+        if (std::isfinite (v))
+            targetValue = v;
+    }
 
     BIDOO_DSP_INLINE T next() noexcept
     {
         value = targetValue + coeff * (value - targetValue);
+        // The exponential never arrives: within 1e-6 of the target (relative, 1e-9 absolute) it is there
+        const T d = value - targetValue;
+        const T mag = (T) (targetValue < 0 ? -targetValue : targetValue);
+        if ((d < 0 ? -d : d) <= (T) 1.0e-6 * mag + (T) 1.0e-9)
+            value = targetValue;
         return value;
     }
 
     // Moves toward `target` and returns the new value.
     BIDOO_DSP_INLINE T next (T target) noexcept
     {
-        targetValue = target;
+        if (std::isfinite (target))
+            targetValue = target;
         return next();
     }
 
@@ -153,10 +178,18 @@ public:
     T getTargetValue() const noexcept { return targetValue; }
 
     // The value alone (the target is left as it is), for peak followers that write their own state.
-    void setCurrentValue (T v) noexcept { value = v; }
+    void setCurrentValue (T v) noexcept
+    {
+        if (std::isfinite (v))
+            value = v;
+    }
     // The pole: value moves to target + coefficient * (value - target) each step. 0 = no smoothing.
     T getCoefficient() const noexcept { return coeff; }
-    void setCoefficient (T c) noexcept { coeff = c; }
+    void setCoefficient (T c) noexcept
+    {
+        if (std::isfinite (c))
+            coeff = c;
+    }
 
 private:
     T coeff {}, value {}, targetValue {};
@@ -196,19 +229,32 @@ public:
     // Time constant in ms, as OnePoleSmoother::prepare (63 % of the way after that time).
     void prepare (double sampleRate, double timeMs, T snap = (T) 0) noexcept
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         a = coefficientFor (sampleRate, 0.001 * timeMs);
         snapEps = snap;
     }
 
-    void setCoefficient (T c) noexcept { a = c; }
+    // A NaN or an infinite coefficient, value or input is ignored (the last one holds): it would stay in
+    // z for good (F-1096).
+    void setCoefficient (T c) noexcept
+    {
+        if (std::isfinite (c))
+            a = c;
+    }
     T getCoefficient() const noexcept { return a; }
     void setSnap (T eps) noexcept { snapEps = eps; }
 
-    void setCurrentValue (T v) noexcept { z = v; }
+    void setCurrentValue (T v) noexcept
+    {
+        if (std::isfinite (v))
+            z = v;
+    }
     T getCurrentValue() const noexcept { return z; }
 
     BIDOO_DSP_INLINE T next (T x) noexcept
     {
+        if (! std::isfinite (x))
+            return z;
         z += a * (x - z);
         if (snapEps > (T) 0 && std::abs (x - z) < snapEps)
             z = x;
@@ -236,8 +282,11 @@ struct BlockRamp
     }
 
     // Starts the next block at the previous target and spreads the move over n samples.
+    // A NaN or an infinite target is ignored: the ramp holds on the last one.
     void setTarget (float t, int n) noexcept
     {
+        if (! std::isfinite (t))
+            t = target;
         cur = target;
         target = t;
         step = (t - cur) / (float) (n > 1 ? n : 1);
@@ -263,6 +312,7 @@ struct ControlGlide
 
     void prepare (double sampleRate, double tauSeconds, float snapEps = 1.0e-3f) noexcept
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         tauSamples = (float) tauSeconds * (float) sampleRate;
         snap = snapEps;
     }

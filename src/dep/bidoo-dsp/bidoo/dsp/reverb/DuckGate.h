@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp::reverb
 {
@@ -17,6 +18,7 @@ class DuckGate
 public:
     void prepare (float sampleRate)
     {
+        sampleRate = (float) safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate;
         auto pole = [this] (float seconds) { return std::exp (-1.0f / (seconds * sr)); };
         gGlide = 1.0f - pole (0.02f);
@@ -41,29 +43,35 @@ public:
     {
         duckDb = std::clamp (duckDbIn, 0.0f, 30.0f);
         duckFull = std::pow (10.0f, -duckDb / 20.0f);
+        duckExp = -duckDb / 40.0f;
+        duckScale = std::pow (10.0f, -duckDb * 1.25f / 20.0f);
         gateOn = gateIn;
-        holdSamples = (int) (std::max (5.0f, holdMs) * 0.001f * sr);
+        // (a NaN hold reads as 5 ms: (int) NaN is undefined; an inf one as 60 s)
+        holdSamples = (int) (std::clamp (std::isfinite (holdMs) ? holdMs : 5.0f, 5.0f, 60000.0f) * 0.001f * sr);
     }
 
     // the wet gain for this sample, from the dry input's two channels
     float process (float inL, float inR)
     {
-        const float lev = std::max (std::abs (inL), std::abs (inR));
+        float lev = std::max (std::abs (inL), std::abs (inR));
+        // a NaN or inf at the input reads as silence (the envelopes would keep it)
+        if (! (lev <= 3.4e38f))
+            lev = 0.0f;
         duckEnv = lev > duckEnv ? lev + duckA * (duckEnv - lev) : lev + duckR * (duckEnv - lev);
         gateEnv = lev > gateEnv ? lev : lev + envR * (gateEnv - lev);
         gatePeak = lev > gatePeak ? lev : lev * (1.0f - peakR) + peakR * gatePeak;
 
         float duckT = 1.0f;
         // (under -50 dB no dip and from -10 dB the full one: no log or power there)
-        if (duckDb > 0.05f && duckEnv > 0.0031f)
+        if (duckDb > 0.05f && duckEnv > 0.0031623f)
         {
-            if (duckEnv > 0.317f)
+            if (duckEnv > 0.31623f)
                 duckT = duckFull;
             else
             {
-                const float envDb = 20.0f * std::log10 (std::max (1.0e-6f, duckEnv));
-                const float amt = std::clamp ((envDb + 50.0f) / 40.0f, 0.0f, 1.0f);
-                duckT = std::pow (10.0f, -duckDb * amt / 20.0f);
+                // 10^(-duckDb/20 * (20 log10 env + 50) / 40) = env^(-duckDb/40) * 10^(-1.25 duckDb/20): one power
+                // (the thresholds above are -50 and -10 dB, where the amount is 0 and 1)
+                duckT = duckScale * std::pow (duckEnv, duckExp);
             }
         }
         duckGain += gGlide * (duckT - duckGain);
@@ -88,7 +96,7 @@ public:
 private:
     float sr = 48000.0f;
     float gGlide = 0, duckA = 0, duckR = 0, gateA = 0, gateR = 0, envR = 0, peakR = 0;
-    float duckDb = 0, duckFull = 1, duckEnv = 0, duckGain = 1;
+    float duckDb = 0, duckFull = 1, duckExp = 0, duckScale = 1, duckEnv = 0, duckGain = 1;
     bool gateOn = false;
     int holdSamples = 0, gateHold = 0;
     float gateEnv = 0, gatePeak = 0, gateGain = 1;

@@ -45,6 +45,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "../core/IdleGate.h"
 #include "../core/Random.h"
 #include "../core/Trig.h" // sinF: per-sample sines, cheap on MinGW (VCV) too
 #include "../shaping/TanhPade.h"
@@ -266,6 +267,11 @@ private:
     unsigned long long sinceClear = 0;
     void processFinite (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& s);
     void configure (const Settings& s);
+    // A NaN or an infinite setting would poison the coefficients and then the lines: it is ignored, the
+    // last finite value (or the default, before the first configure) holds (F-1096). The check is per
+    // block; the copy is made only when a field is not finite.
+    static bool settingsFinite (const Settings& s) noexcept;
+    Settings finiteSettings (const Settings& s) const noexcept;
     void reconfigure (const Settings& s); // configure()'s work when the settings changed
     // transient: a pre-delay crossfading or the output fading for a change of algorithm (the still loop
     // stays what it always was); with fadingOut, returns as soon as the output has faded out
@@ -295,7 +301,7 @@ private:
     // FDN
     std::array<Line, kLines> lines;
     std::array<Allpass, kLines> lineAp, lineAp2; // two allpasses per line: a denser, smoother tail
-    std::array<float, kLines> baseLen {}, gain {}, dampB {}, dampZ {}, dcZ {}, lfoPhase {}, lfoInc {}, lfoNow {};
+    std::array<float, kLines> baseLen {}, gain {}, dampB {}, dampZ {}, dcZ {}, lfoPhase {}, lfoInc {}, lfoNow {}, lfoStep {};
     std::array<float, kLines> curLen {}; // the lengths read now: baseLen, or gliding towards it (Settings::glideMs)
     std::array<float, kLines> lens16 {}; // dense: the sixteen lengths (ms) of the algorithm
     float apGain = 0.3f, apBase = 0.3f, dampA = 0.5f, modDepth = 0, lenGlide = 0;
@@ -362,9 +368,10 @@ private:
     // the settings last configured: configure() returns at once when they are the same
     Settings lastSettings;
     static constexpr float kModFloorMs = 0.3f; // the lines' least modulation depth (ROOM and PLATE 0.42: their lines are short)
-    static constexpr float kShimGain = 1.4f;   // the shimmer loop's gain at SHIMMER 1 (3.2 before the phase vocoders:
+    static constexpr float kShimGain = 0.7f;   // the shimmer loop's gain at SHIMMER 1 (3.2 before the phase vocoders:
                                                // at SHIMMER 0.5 the octave rang 5.7 dB over the note in the tail;
-                                               // now -3.6 / -10 / -31 dB for the first three octaves, dense -10 / -24 / -35)
+                                               // with the phase vocoder keeping its level at any ratio (F-1032) and 0.7: -3.6 / -5.8 / -38 dB for the first
+                                               // three octaves, dense -7 / -23 / -45)
     static constexpr float kShimLpHz = 6000.0f; // its high cut with DAMP at 0
     bool configured = false;
     // Settings::rampSamples: the values configure () ramps (forRamped's order), where they started, their step per
@@ -402,6 +409,13 @@ private:
     bool snapAlgo = true;
     bool freeze = false;
     unsigned counter = 0;
+    // At rest (F-1277): exact zeros in, the tail gone (2.4 x the longest decay time asked since sound last went
+    // in, x the stretch, + the pre-delay's and the reflections' reach) and no shimmer or freeze holding it up:
+    // the block is silence and the network is left alone, the settings still followed (restBlock).
+    bidoo::dsp::IdleGate idle;
+    double idleTailSeconds = 0.0;
+    double idleTail (const Settings& s) const;
+    void restBlock (const Settings& s, int n);
 };
 
 namespace prism_detail
@@ -579,7 +593,9 @@ inline void PrismReverb::fdn (float inL, float inR, float& outL, float& outR)
             auto& ph = lfoPhase[(size_t) i];
             ph += lfoInc[(size_t) i];
             ph -= std::floor (ph);
-            lfoNow[(size_t) i] = 1.0f + sinF (prism_detail::kTwoPiF * ph); // the read modulation, held for 8 samples
+            // the read modulation: the sine every 8 samples, the read glides to it in between (steps of 8 samples
+            // put side lines at -45 to -55 dB, F-1035)
+            lfoStep[(size_t) i] = (1.0f + sinF (prism_detail::kTwoPiF * ph) - lfoNow[(size_t) i]) * 0.125f;
         }
     std::array<float, N> y {};
     float l = 0, r = 0;
@@ -587,6 +603,7 @@ inline void PrismReverb::fdn (float inL, float inR, float& outL, float& outR)
     {
         if (lenGlide > 0.0f)
             curLen[(size_t) i] += lenGlide * (baseLen[(size_t) i] - curLen[(size_t) i]);
+        lfoNow[(size_t) i] += lfoStep[(size_t) i];
         const float d = curLen[(size_t) i] + modDepth * lfoNow[(size_t) i];
         y[(size_t) i] = lines[(size_t) i].read (d);
         l += signL[i] * y[(size_t) i];
@@ -691,13 +708,68 @@ inline void PrismReverb::burst (float inL, float inR, float& outL, float& outR)
     outR = burstDampZR;
 }
 
-inline void PrismReverb::process (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& s)
+inline bool PrismReverb::settingsFinite (const Settings& s) noexcept
+{
+    float sum = s.preMs + s.decay + s.damp + s.mod + s.shimmer + s.glideMs + s.buildUp + s.shimmerTone + s.size + s.density + s.depth;
+    if (s.stretch)
+        for (float v : s.stretchLog2)
+            sum += v;
+    // each field is far below 1e38 when finite, so a finite sum means every field is finite
+    return std::isfinite (sum);
+}
+
+inline PrismReverb::Settings PrismReverb::finiteSettings (const Settings& s) const noexcept
+{
+    static const Settings defaults {};
+    const Settings& held = configured ? lastSettings : defaults;
+    Settings c = s;
+    const auto fix = [] (float& v, float last) {
+        if (! std::isfinite (v))
+            v = last;
+    };
+    fix (c.preMs, held.preMs);
+    fix (c.decay, held.decay);
+    fix (c.damp, held.damp);
+    fix (c.mod, held.mod);
+    fix (c.shimmer, held.shimmer);
+    fix (c.glideMs, held.glideMs);
+    fix (c.buildUp, held.buildUp);
+    fix (c.shimmerTone, held.shimmerTone);
+    fix (c.size, held.size);
+    fix (c.density, held.density);
+    fix (c.depth, held.depth);
+    for (int k = 0; k < kStretchPoints; ++k)
+        fix (c.stretchLog2[(size_t) k], held.stretchLog2[(size_t) k]);
+    return c;
+}
+
+inline void PrismReverb::process (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& settings)
 {
     if (! prepared) // out of memory at prepare (): silence, decided once per block
     {
         std::fill (outL, outL + n, 0.0f);
         std::fill (outR, outR + n, 0.0f);
         return;
+    }
+    Settings cleaned;
+    const bool settingsOk = settingsFinite (settings);
+    if (! settingsOk)
+        cleaned = finiteSettings (settings);
+    const Settings& s = settingsOk ? settings : cleaned;
+    // At rest (F-1277): a block of exact zeros after the tail is gone is silence, whatever the network would add
+    idleTailSeconds = std::max (idleTailSeconds, idleTail (s));
+    {
+        const int want = std::clamp (s.algo, 0, (int) NumAlgos - 1);
+        const bool held = (prism_detail::isFdn (want) && (s.decay >= kFreezeAt || s.freeze)) || s.shimmer > 0.0f || shimGain > 0.0f;
+        if (held)
+            idle.wake(); // a frozen tail does not decay, a shimmer's loop feeds itself: never at rest
+        else if (idle.skip (inL, inR, n, (std::int64_t) (idleTailSeconds * (double) sr)))
+        {
+            restBlock (s, n);
+            std::fill (outL, outL + n, 0.0f);
+            std::fill (outR, outR + n, 0.0f);
+            return;
+        }
     }
     // A NaN or an infinity would stay in the lines for good: the reverb hears silence in its place. A sum
     // per block, so finite audio goes through untouched (bit for bit) for about one add per sample.
@@ -732,6 +804,100 @@ inline void PrismReverb::process (const float* inL, const float* inR, float* out
         std::fill (outL, outL + n, 0.0f);
         std::fill (outR, outR + n, 0.0f);
     }
+    else if (idle.fellAsleep())
+        idleTailSeconds = 0.0; // the block that tipped it: the tail is over, the next longest decay counts from here
+}
+
+// the seconds a tail can last under these settings, until it is under -120 dB: 2.4 x the decay time (the stretch's
+// longest factor on the network algorithms), the pre-delay, and the reflections' and diffusers' reach (0.6 s)
+inline double PrismReverb::idleTail (const Settings& s) const
+{
+    const int a = std::clamp (s.algo, 0, (int) NumAlgos - 1);
+    double t60 = (double) decaySeconds (a, s.decay);
+    if (s.stretch && prism_detail::isFdn (a))
+    {
+        float top = -2.0f;
+        for (float v : s.stretchLog2)
+            top = std::max (top, v);
+        t60 *= std::exp2 (std::min (2.0, (double) top)); // (held within -2..2)
+    }
+    return 2.4 * t60 + 0.6 + (double) prism_detail::clampf (s.preMs, 0.0f, 300.0f) * 0.001;
+}
+
+// A block at rest: nothing runs, but what the settings would have done to an empty reverb is done, so that the
+// next sound meets what a reference that ran through the silence would have: a new algorithm switched at once
+// (nothing to fade), a ramp, a moved pre-delay and the lines' glide landed, the modulation's phases turned ahead.
+inline void PrismReverb::restBlock (const Settings& s, int n)
+{
+    if (std::clamp (s.algo, 0, (int) NumAlgos - 1) != algo)
+        snapAlgo = true;
+    configure (s);
+    snapAlgo = false; // (as processFinite () does: the next change of algorithm fades, as on a reverb that ran)
+    if (rampLeft > 0)
+    {
+        rampLeft = 1;
+        stepRamp();
+    }
+    switchGain = 1.0f;
+    preFade = 1.0f;
+    preSamples = preTarget;
+    preCur = preMid = (double) preTarget;
+    curLen = baseLen;
+    if (tapGlideLeft > 0)
+    {
+        for (int k = 0; k < kTaps; ++k)
+            tapPos[(size_t) k] = (float) tapTime[(size_t) k];
+        tapGlideLeft = 0;
+    }
+    // the autonomous modulation: the phases as after n more samples (double, one step), the reads at their places
+    const unsigned before = counter;
+    counter += (unsigned) n;
+    if (prism_detail::isFdn (algo))
+    {
+        // (fdn () advances the phases when counter++ & 7 == 0: once per eight calls). The phases take the same float steps
+        // as the running reverb (a closed form drifts after minutes of silence and the modulation would meet the next
+        // sound in another place); the reads' glide (lfoNow) ends where the last of those steps leaves it.
+        const unsigned first = (8u - (before & 7u)) & 7u; // the sample of the first step in this block
+        if ((unsigned) n > first)
+        {
+            const unsigned calls = (((unsigned) n - first) + 7u) >> 3;
+            const unsigned lastAt = first + 8u * (calls - 1u);
+            const float k = (float) ((unsigned) n - lastAt); // glide steps taken since the last one
+            for (int i = 0; i < nLines; ++i)
+            {
+                auto& ph = lfoPhase[(size_t) i];
+                const float inc = lfoInc[(size_t) i];
+                for (unsigned c = 1; c < calls; ++c)
+                {
+                    ph += inc;
+                    ph -= std::floor (ph);
+                }
+                const float prevTarget = 1.0f + sinF (prism_detail::kTwoPiF * ph);
+                ph += inc;
+                ph -= std::floor (ph);
+                const float target = 1.0f + sinF (prism_detail::kTwoPiF * ph);
+                const float step = (target - prevTarget) * 0.125f;
+                lfoNow[(size_t) i] = prevTarget + k * step;
+                lfoStep[(size_t) i] = step;
+            }
+        }
+        else
+            for (int i = 0; i < nLines; ++i)
+                lfoNow[(size_t) i] += (float) n * lfoStep[(size_t) i]; // still gliding to the last target
+    }
+    else if (algo == Spring)
+        for (int t = 0; t < 2; ++t)
+        {
+            auto& k = tanks[(size_t) t];
+            // (the running reverb's own sums, so minutes of rest leave the phase where running through them would)
+            for (int i = 0; i < n; ++i)
+            {
+                k.lfo += (0.6 + 0.23 * t) / sr;
+                if (k.lfo >= 1.0)
+                    k.lfo -= 1.0; // (what floor () takes off: the step is far under 1)
+            }
+            k.apPos = (int) ((unsigned long long) k.apPos + (unsigned long long) n) % k.stretch; // the dispersion's ring turns too
+        }
 }
 
 inline void PrismReverb::processFinite (const float* inL, const float* inR, float* outL, float* outR, int n, const Settings& s)

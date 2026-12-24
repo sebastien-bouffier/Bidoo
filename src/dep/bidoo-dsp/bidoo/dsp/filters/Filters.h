@@ -22,6 +22,9 @@ struct BiquadCoeffs
 {
     double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0; // a0 normalised to 1
 
+    // every coefficient finite (a design from a NaN or an infinite frequency, Q or gain is not)
+    bool finite() const noexcept { return std::isfinite (b0) && std::isfinite (b1) && std::isfinite (b2) && std::isfinite (a1) && std::isfinite (a2); }
+
     // |H(e^jw)| at frequency f.
     double magnitude (double f, double sampleRate) const
     {
@@ -150,8 +153,14 @@ struct BiquadState
 {
     T s1 {}, s2 {};
 
+    // A NaN or an infinity at the input reads as 0: it would stay in s1, s2 for good (F-1096). A select
+    // on x (a branch on the state cost three times more in a cascade of 8).
     template <typename C>
-    BIDOO_DSP_INLINE T process (T x, const C& c) noexcept
+    BIDOO_DSP_INLINE T process (T x, const C& c) noexcept { return processFinite (finiteOrZero (x), c); }
+
+    // The same for an x known to be finite (a cascade's later stages, after its first one cleaned it).
+    template <typename C>
+    BIDOO_DSP_INLINE T processFinite (T x, const C& c) noexcept
     {
         const T y = (T) c.b0 * x + s1;
         s1 = (T) c.b1 * x - (T) c.a1 * y + s2;
@@ -168,13 +177,20 @@ struct BiquadState
 class Biquad
 {
 public:
-    void setCoeffs (const BiquadCoeffs& c) { k = c; }
+    // Coefficients with a NaN or an infinity are ignored (the last ones hold).
+    void setCoeffs (const BiquadCoeffs& c)
+    {
+        if (c.finite())
+            k = c;
+    }
     const BiquadCoeffs& coeffs() const { return k; }
     void reset() { st.reset(); }
     // Rung down to below `eps` (both state values).
     bool quiet (double eps) const { return st.quiet (eps); }
 
     inline double process (double x) { return st.process (x, k); }
+    // For an x known to be finite (BiquadCascade's later stages): no select.
+    inline double processFinite (double x) { return st.processFinite (x, k); }
 
     inline float process (float x) { return (float) process ((double) x); }
 
@@ -196,13 +212,18 @@ struct BiquadCoeffGlide
     BiquadCoeffs from, to;
     bool moving = false;
 
+    // Coefficients with a NaN or an infinity are ignored (the glide holds where it is).
     void jump (const BiquadCoeffs& c)
     {
+        if (! c.finite())
+            return;
         from = to = c;
         moving = false;
     }
     void glideTo (const BiquadCoeffs& c)
     {
+        if (! c.finite())
+            return;
         from = to;
         to = c;
         moving = true;
@@ -269,10 +290,13 @@ public:
             s.reset();
     }
 
+    // The input is cleaned once (a NaN or inf reads as 0); finite coefficients keep every stage's output
+    // finite, so the later stages need no select of their own.
     inline double process (double x)
     {
+        x = finiteOrZero (x);
         for (int i = 0; i < n; ++i)
-            x = stage[i].process (x);
+            x = stage[i].processFinite (x);
         return x;
     }
 
@@ -317,10 +341,19 @@ private:
 class OnePole
 {
 public:
-    void setLowPass (float f, float sr) { b = std::exp (-2.0f * (float) kPi * std::clamp (f, 1.0f, sr * 0.49f) / sr); }
-    void reset (float v = 0.0f) { z = v; }
+    // A NaN or an infinite f or rate is ignored; a non-finite input reads as 0 (F-1096).
+    void setLowPass (float f, float sr)
+    {
+        if (std::isfinite (f) && std::isfinite (sr) && sr > 0.0f)
+            b = std::exp (-2.0f * (float) kPi * std::clamp (f, 1.0f, sr * 0.49f) / sr);
+    }
+    void reset (float v = 0.0f) { z = finiteOrZero (v); } // a NaN or inf start reads as 0 (F-1096)
     float state() const { return z; }
-    inline float lowPass (float x) { return z = x + b * (z - x); }
+    inline float lowPass (float x)
+    {
+        x = finiteOrZero (x);
+        return z = x + b * (z - x);
+    }
     inline float highPass (float x) { return x - lowPass (x); }
 
 private:
@@ -335,15 +368,17 @@ struct DcBlocker
 {
     float x1 = 0.0f, y1 = 0.0f;
 
+    // A NaN or an infinity (at the input or in r) is kept out of the two states (F-1096).
     BIDOO_DSP_INLINE float process (float x, float r) noexcept
     {
+        x = finiteOrZero (x);
         const float y = x - x1 + r * y1;
         x1 = x;
-        y1 = y;
-        return y;
+        y1 = finiteOrZero (y);
+        return y1;
     }
     void reset() noexcept { x1 = y1 = 0.0f; }
-    void prime (float v) noexcept { x1 = y1 = v; }
+    void prime (float v) noexcept { x1 = y1 = finiteOrZero (v); } // a NaN or inf reads as 0 (F-1096)
 };
 
 // Linkwitz-Riley crossover (LR4: two cascaded 2nd-order Butterworths) splitting into low and high,
@@ -386,20 +421,16 @@ class LinkwitzRileyAllPass
 public:
     void set (double f, double sr)
     {
-        // LR4 low + high = 2nd-order all-pass at f with Q = 0.5... use the exact sum instead.
-        xo.set (f, sr);
+        // LR4 low + high is the 2nd-order all-pass of the Butterworth poles (Q = 1/sqrt 2): one biquad,
+        // not the four of the split it stands for
+        ap.setCoeffs (design::allPass (f, 0.7071067811865476, sr));
     }
 
-    void reset() { xo.reset(); }
+    void reset() { ap.reset(); }
 
-    inline double process (double x)
-    {
-        double l, h;
-        xo.process (x, l, h);
-        return l + h;
-    }
+    inline double process (double x) { return ap.process (x); }
 
 private:
-    LinkwitzRiley xo;
+    Biquad ap;
 };
 } // namespace bidoo::dsp

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <bidoo/dsp/core/SampleRate.h>
 #if (defined(_M_X64) || defined(__x86_64__)) && (defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__))
  #define BIDOO_FDN16_AVX2 1
  #include <immintrin.h>
@@ -50,6 +51,7 @@ public:
     // Allocates. The lines hold up to maxLineMs, the loop all-passes up to maxAllpassMs.
     void prepare (double sampleRate, double maxLineMs = 175.0, double maxAllpassMs = 12.0)
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate;
         fit.prepare (sr);
         const float msToS = (float) (sr * 0.001);
@@ -100,20 +102,30 @@ public:
     }
 
     // ---- the room, set per sub-block ----
+    // (each setter ignores a non-finite value: the last finite one holds)
     void setLengthTargets (const float* samples)
     {
         for (int j = 0; j < kLines; ++j)
-            tgtLen[(size_t) j] = samples[j];
+            if (std::isfinite (samples[j]))
+                tgtLen[(size_t) j] = samples[j];
     }
     void setLoopAllpass (int j, float samples)
     {
+        if (! std::isfinite (samples))
+            return;
         tgtAp[(size_t) j] = samples;
         loopAp[(size_t) j].setTarget (samples);
     }
-    void setLoopGain (float g) { loopG = g; }
+    void setLoopGain (float g)
+    {
+        if (std::isfinite (g))
+            loopG = g;
+    }
     // The LFO of line j turns at hz (its phasor kept on the unit circle).
     void setLfoRate (int j, double hz)
     {
+        if (! std::isfinite (hz))
+            return;
         const double w = 2.0 * kPi * hz / sr;
         lfoRc[(size_t) j] = (float) std::cos (w);
         lfoRs[(size_t) j] = (float) std::sin (w);
@@ -244,15 +256,18 @@ public:
         }
         for (int j = 0; j < kLines; ++j)
         {
-            // GuardDelayLine::lagrange6, lane by lane
+            // GuardDelayLine::lagrange6, lane by lane: products from each end shared, the
+            // denominators multiplied (no division in the loop)
             const float t = frac[j];
-            const float a = t + 2, b = t + 1, c = t, d = t - 1, e = t - 2, f = t - 3;
-            hw[0][j] = -b * c * d * e * f / 120.0f;
-            hw[1][j] = a * c * d * e * f / 24.0f;
-            hw[2][j] = -a * b * d * e * f / 12.0f;
-            hw[3][j] = a * b * c * e * f / 12.0f;
-            hw[4][j] = -a * b * c * d * f / 24.0f;
-            hw[5][j] = a * b * c * d * e / 120.0f;
+            const float a = t + 2, b = t + 1, d = t - 1, e = t - 2, f = t - 3;
+            const float ab = a * b, abc = ab * t, abcd = abc * d;
+            const float ef = e * f, def = d * ef, cdef = t * def;
+            hw[0][j] = b * cdef * (-1.0f / 120.0f);
+            hw[1][j] = a * cdef * (1.0f / 24.0f);
+            hw[2][j] = ab * def * (-1.0f / 12.0f);
+            hw[3][j] = abc * ef * (1.0f / 12.0f);
+            hw[4][j] = abcd * f * (-1.0f / 24.0f);
+            hw[5][j] = abcd * e * (1.0f / 120.0f);
         }
         for (int j = 0; j < kLines; ++j)
         {

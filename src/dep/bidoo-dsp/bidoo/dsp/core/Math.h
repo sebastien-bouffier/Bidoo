@@ -4,6 +4,7 @@
 // jmap and Decibels.
 
 #include "Inline.h"
+#include "SampleRate.h" // safeSampleRate, kFallbackSampleRate (F-1096)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -35,16 +36,27 @@ BIDOO_DSP_INLINE T finiteOrZero (T x) noexcept { return std::isfinite (x) ? x : 
 // become 0, so one bad sample from the host never reaches the DSP's state. A sum per block (a NaN or
 // an infinity anywhere makes it non-finite), the scan only when it fails, so it costs about one add
 // per sample; finite blocks stay bit for bit. Returns how many samples were replaced.
+// True when the sum of x[0..n) is finite, so every sample is (a sum of huge finite samples may overflow
+// and say false: only a needless scan follows). Eight partial sums: independent adds, not one chain.
+inline bool blockSumFinite (const float* x, int n) noexcept
+{
+    float s[8] = {};
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        for (int k = 0; k < 8; ++k)
+            s[k] += x[i + k];
+    for (; i < n; ++i)
+        s[0] += x[i];
+    return std::isfinite (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])));
+}
+
 inline int zeroNonFinite (float* const* channels, int numChannels, int n) noexcept
 {
     int replaced = 0;
     for (int c = 0; c < numChannels; ++c)
     {
         float* x = channels[c];
-        float sum = 0.0f;
-        for (int i = 0; i < n; ++i)
-            sum += x[i];
-        if (std::isfinite (sum))
+        if (blockSumFinite (x, n))
             continue;
         for (int i = 0; i < n; ++i)
             if (! std::isfinite (x[i]))

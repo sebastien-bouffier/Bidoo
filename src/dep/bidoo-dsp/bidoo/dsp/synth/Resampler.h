@@ -135,7 +135,9 @@ public:
 
         levels[0].length = n;
         levels[0].data.assign ((size_t) n + 2 * (size_t) pad, 0.0f);
-        std::copy (x, x + n, levels[0].data.begin() + pad);
+        // a NaN or infinite sample is kept as 0 (each loop pass would play it, every level would spread it) (F-1096)
+        for (int j = 0; j < n; ++j)
+            levels[0].data[(size_t) (pad + j)] = std::isfinite (x[j]) ? x[j] : 0.0f;
         levelCount = 1;
 
         while (levelCount < kMaxLevels && levels[(size_t) levelCount - 1].length / 2 >= 2 * taps)
@@ -262,7 +264,7 @@ inline float read (const MipChain& chain, const ResampleKernel& kernel, double p
     const double pos = position * (1.0 / (double) (1 << level)); // exact: a power of two
     const int len = chain.length (level);
     const int taps = kernel.taps();
-    if (pos < (double) (-taps / 2) || pos >= (double) (len + taps / 2))
+    if (! (pos >= (double) (-taps / 2) && pos < (double) (len + taps / 2))) // NaN: silence, never cast (F-1096)
         return 0.0f;
     const int i = pos >= 0.0 ? (int) pos : (int) pos - 1; // floor
     const double fp = (pos - (double) i) * kernel.phases();
@@ -281,6 +283,11 @@ inline float read (const MipChain& chain, const ResampleKernel& kernel, double p
 // Renders n samples at a constant step from `position`, which is advanced.
 inline void render (const MipChain& chain, const ResampleKernel& kernel, double& position, double step, float* out, int n) noexcept
 {
+    // a NaN or infinite step stops the read, a non-finite position starts again at 0: `position += step` would keep them (F-1096)
+    if (! std::isfinite (step))
+        step = 0.0;
+    if (! std::isfinite (position))
+        position = 0.0;
     for (int j = 0; j < n; ++j)
     {
         out[j] = read (chain, kernel, position, step);

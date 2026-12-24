@@ -6,11 +6,20 @@
 // the crossfades don't beat or comb; reads are windowed sinc (SincDelayLine). Transparent when
 // the shift is 0 (bypassed, no added delay); latency() is the average delay it adds when active.
 // For delays with a Doppler-style head and no added latency use PitchHeads (PitchHeads.h).
+//
+// Block entry (F-1277): processBlock (in, out, n) is process() sample by sample, bit for bit, and rests while the
+// input is exact zeros: a fresh or reset shifter is asleep, and one that has been fed silence for longer than its
+// buffer holds (what the grains can still read) does no work: the output is exactly 0 there, so nothing is lost;
+// the grains stay where they were and start again from there. Mixing process() and processBlock() is fine: the
+// first block after a per-sample call wakes the gate.
 
+#include "../core/IdleGate.h"
+#include "../core/Math.h"
 #include "../core/Trig.h" // sinF: the grain windows, cheap on MinGW (VCV) too
 #include "SincDelayLine.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace bidoo::dsp
@@ -20,6 +29,7 @@ class GranularPitchShifter
 public:
     void prepare (double sr)
     {
+        sr = safeSampleRate (sr); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         window = (float) (0.05 * sr);
         search = std::max (8, (int) (0.012 * sr));    // lags tried: one period down to 83 Hz
         corrLen = std::max (16, (int) (0.008 * sr));  // samples compared per lag
@@ -43,6 +53,8 @@ public:
         stale[0] = stale[1] = false;
         grain[0] = { base + window * 0.5f, 0.5f };
         grain[1] = { base, 0.0f };
+        gate.reset();
+        perSample = false;
     }
 
     // The average delay it adds.
@@ -50,6 +62,7 @@ public:
 
     void setSemitones (float semitones)
     {
+        if (! std::isfinite (semitones)) return; // a NaN or infinite shift is ignored: it would stay in the ratio
         shifting = std::abs (semitones) > 0.01f;
         if (shifting)
             offFor = 0;
@@ -59,8 +72,43 @@ public:
         ratio = r;
     }
 
+    // process() over a block, in place or not: the same samples, and a rest on silence (see the top).
+    void processBlock (const float* in, float* out, int n)
+    {
+        if (perSample) // process() / track() ran since: the grains and the buffer hold what the gate does not know
+        {
+            gate.wake();
+            perSample = false;
+        }
+        // what the grains can read back: the buffer (silent after that many zeros), the hold of a shift of 0
+        const std::int64_t tail = (std::int64_t) buffer.size() + hold + 4096;
+        if (gate.skip (in, nullptr, n, tail))
+        {
+            if (! shifting) // the fade to the dry signal has long run its course in all that silence
+            {
+                mix = 0.0f;
+                running = false;
+                offFor = hold;
+            }
+            if (out != in)
+                std::fill (out, out + n, 0.0f);
+            return;
+        }
+        for (int i = 0; i < n; ++i)
+            out[i] = processSample (in[i]);
+    }
+
     float process (float x)
     {
+        perSample = true;
+        return processSample (x);
+    }
+
+    // process() over a block that is not silent, or the sample that follows: the same as it always was
+private:
+    float processSample (float x)
+    {
+        x = finiteOrZero (x); // a NaN or an infinity would stay in the buffer for the grains to read
         buffer.write (x);
         const bool on = holdOn();
         mix += ((on ? 1.0f : 0.0f) - mix) * 0.002f;
@@ -86,6 +134,7 @@ public:
         return read (x);
     }
 
+public:
     // process (0) on an empty buffer: the grains move on (and restart) as they would, nothing is read
     void idle() { track (0.0f); }
 
@@ -95,6 +144,8 @@ public:
     // and reads nothing; each channel's shifter then follow()s it: the same grains on its own audio.
     void track (float x)
     {
+        perSample = true;
+        x = finiteOrZero (x); // a NaN or an infinity would stay in the buffer for the grains to read
         buffer.write (x);
         const bool on = holdOn();
         mix += ((on ? 1.0f : 0.0f) - mix) * 0.002f;
@@ -121,6 +172,8 @@ public:
     // Prepare and reset it as the guide; its own setSemitones is not needed.
     float follow (const GranularPitchShifter& guide, float x)
     {
+        perSample = true;
+        x = finiteOrZero (x); // a NaN or an infinity would stay in the buffer for the grains to read
         buffer.write (x);
         grain[0] = guide.grain[0];
         grain[1] = guide.grain[1];
@@ -128,13 +181,14 @@ public:
         running = guide.running;
         return running ? read (x) : x;
     }
-    void clearAudio() { buffer.reset(); }
+    void clearAudio() { buffer.reset(); perSample = true; }
     // Only records x (no grains move): for a shifter at rest that must read real audio when it starts.
-    void feed (float x) { buffer.write (x); }
+    void feed (float x) { perSample = true; buffer.write (finiteOrZero (x)); }
     // Starts at once at full level on what was recorded (after setSemitones; a shift of 0 stays off): the
     // grains line up again on the next sample, and there is no fade in from the dry signal.
     void engage()
     {
+        perSample = true;
         running = false;
         offFor = shifting ? 0 : hold;
         mix = shifting ? 1.0f : 0.0f;
@@ -392,6 +446,8 @@ private:
     int search = 576, corrLen = 384;
     int step = 2; // the coarse search's grid in samples: 2 up to 48 kHz, more above (restart())
     bool shifting = false, running = false;
+    IdleGate gate;
+    bool perSample = false; // process(), track(), follow() or feed() ran since processBlock() last did
     int hold = 960, offFor = 960; // samples a shift of 0 lasts before it switches off (holdOn())
     bool stale[2] {}; // the grain started before the last change of ratio (phaseStep)
 };

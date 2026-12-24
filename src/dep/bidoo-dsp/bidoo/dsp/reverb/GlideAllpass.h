@@ -5,6 +5,7 @@
 // worked out once. Used as the diffusers and the in-loop all-passes of the reverbs (echo density
 // grows with every pass instead of with the line count alone).
 
+#include "../core/Math.h"
 #include "../delay/GuardDelayLine.h"
 #include <algorithm>
 
@@ -20,7 +21,12 @@ public:
         d.reset();
         held = false;
     }
-    void setTarget (float samples) { target = std::max (2.0f, samples); }
+    // (a non-finite length is ignored: std::max (2, NaN) keeps 2, but inf would read out of the line)
+    void setTarget (float samples)
+    {
+        if (std::isfinite (samples))
+            target = std::max (2.0f, samples);
+    }
     void snap()
     {
         len = target;
@@ -30,7 +36,10 @@ public:
     inline float process (float x, float g, float glide)
     {
         const float before = len;
-        len += glide * (target - len);
+        const float next = len + glide * (target - len);
+        // a non-finite glide holds the length (a NaN length would index the line out of bounds)
+        if (std::isfinite (next))
+            len = next;
         float v;
         if (len < before || len > before)
         {
@@ -55,7 +64,15 @@ public:
             v = wt[0] * p[0] + wt[1] * p[1] + wt[2] * p[2] + wt[3] * p[3];
         }
         const float u = x + g * v;
-        d.push (u);
+        if (std::isfinite (u))
+        {
+            d.push (u);
+            return v - g * u;
+        }
+        // A NaN or inf at x or g, or an overflow: the line starts again from silence, so nothing
+        // stays in it. The bad sample still goes out, so a network around it sees it and restarts too.
+        d.reset();
+        d.push (0.0f);
         return v - g * u;
     }
 

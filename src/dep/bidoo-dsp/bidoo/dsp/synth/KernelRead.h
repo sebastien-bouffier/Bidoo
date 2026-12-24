@@ -35,6 +35,9 @@ struct Where
 BIDOO_DSP_INLINE Where locate (const ResampleKernel& k, double position) noexcept
 {
     const int taps = k.taps();
+    // a NaN, infinite or huge position is never cast (a NaN phase index read the table out of bounds) (F-1096)
+    if (! (std::fabs (position) < 1.0e15))
+        position = 0.0;
     const double fl = std::floor (position);
     const int64_t i = (int64_t) fl;
     const double fp = (position - fl) * k.phases();
@@ -49,7 +52,7 @@ BIDOO_DSP_INLINE Where locate (const ResampleKernel& k, double position) noexcep
 BIDOO_DSP_INLINE float kernelRead (const ResampleKernel& k, const float* x, int length, double position) noexcept
 {
     const int taps = k.taps();
-    if (x == nullptr || position < (double) (-taps / 2) || position >= (double) (length + taps / 2))
+    if (x == nullptr || ! (position >= (double) (-taps / 2) && position < (double) (length + taps / 2))) // NaN: silence (F-1096)
         return 0.0f;
     const auto w = kernel_read_detail::locate (k, position);
     float s0, s1;
@@ -74,7 +77,7 @@ BIDOO_DSP_INLINE void kernelRead2 (const ResampleKernel& k, const float* x0, con
 {
     const int taps = k.taps();
     out0 = out1 = 0.0f;
-    if (x0 == nullptr || position < (double) (-taps / 2) || position >= (double) (length + taps / 2))
+    if (x0 == nullptr || ! (position >= (double) (-taps / 2) && position < (double) (length + taps / 2))) // NaN: silence (F-1096)
         return;
     const auto w = kernel_read_detail::locate (k, position);
     float s0, s1;

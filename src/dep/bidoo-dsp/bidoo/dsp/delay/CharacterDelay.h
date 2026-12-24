@@ -37,6 +37,7 @@
 #include "../core/Inline.h"
 #include "../core/Math.h"
 #include "../core/Random.h"
+#include "../oversampling/IirHalfBand.h"
 #include "../shaping/Adaa.h"
 #include "../shaping/AdaaCentred.h"
 #include "../shaping/AdaaTanhTable.h"
@@ -74,6 +75,7 @@ public:
 
     void prepare (double sampleRate)
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate > 0.0 ? sampleRate : 48000.0;
         const int margin = (int) (0.6 * sr); // wow, and a little room
         for (int ch = 0; ch < 2; ++ch)
@@ -109,11 +111,16 @@ public:
             c.line.clear();
             c.input.clear();
         }
-        // counted again from here, although the lines are empty: the first seconds after a reset
-        // play as they always did (the Reverse slice clock runs from the reset)
-        lineQuiet = inputQuiet = 0;
+        // the lines are empty: a fresh or reset delay rests until its first sound (F-1277; it used to count
+        // the 8.6 s of the line again from here, and computed silence for all that time). The first sound
+        // wakes it as resetState() leaves it (the free-running parts start from where reset() puts them, as
+        // they do after a long silence). Reverse keeps counting from here (its slice clock runs through leading
+        // silence, and the slices it plays back start from there)
+        lineQuiet = lineHold;
+        inputQuiet = 0;
         idle = false;
         resetState();
+        fresh = true;
     }
 
     // The idle skip (on by default): with the input silent (under 1e-9) and everything the delay
@@ -135,6 +142,7 @@ public:
     // One stereo sample.
     BIDOO_DSP_INLINE void process (float inL, float inR, float& outL, float& outR) noexcept
     {
+        fresh = false;
         if (idleSkip)
         {
             const bool silentIn = std::fabs (inL) < kIdleIn && std::fabs (inR) < kIdleIn; // false for NaN
@@ -228,6 +236,7 @@ private:
 public:
     void setSettings (const Settings& s) noexcept
     {
+        const Settings last = settings;
         settings = s;
         settings.timeL = std::clamp (s.timeL, kMinSeconds, kMaxSeconds);
         settings.timeR = std::clamp (s.timeR, kMinSeconds, kMaxSeconds);
@@ -236,7 +245,16 @@ public:
         settings.mix = std::clamp (s.mix, 0.0f, 1.0f);
         settings.character = std::clamp (s.character, 0.0f, 1.0f);
         settings.type = std::clamp (s.type, 0, kNumTypes - 1);
+        // A NaN or infinite knob keeps its last value (NaN passes std::clamp and would stay in the smoothers).
+        if (! std::isfinite (s.timeL)) settings.timeL = last.timeL;
+        if (! std::isfinite (s.timeR)) settings.timeR = last.timeR;
+        if (! std::isfinite (s.feedback)) settings.feedback = last.feedback;
+        if (! std::isfinite (s.tone)) settings.tone = last.tone;
+        if (! std::isfinite (s.mix)) settings.mix = last.mix;
+        if (! std::isfinite (s.character)) settings.character = last.character;
         updateTargets();
+        if (fresh)
+            resetState(); // nothing played since prepare() or reset(): start at these settings, no glide from the old ones
     }
 
     // Starts a new Reverse slice now, the old one fades out from where it is (a clock input lines
@@ -345,6 +363,9 @@ private:
         int dropLeft = 0;
         float leak = 1.0f;                    // Bbd's clock leak, a square at the clock
         AdaaCentred sat;   // the saturations of Tape and Bbd, the limiter of the others: centred ADAA, no half-sample average dulling the top
+        IirHalfBand<8> tapeUp;  // Tape's saturation runs at 4x between these (F-1089)
+        IirHalfBand<4> tapeUp4, tapeDown4;
+        NyquistStop2x tapeDown;
     };
 
     struct Grain
@@ -817,8 +838,19 @@ private:
             {
                 // the top is pushed up before the saturation and brought back after the head:
                 // high frequencies saturate first, as on tape
+                // at 4x (two half-band stages), band-limited by NyquistStop2x (70 dB from the base Nyquist): at 1x with
+                // its ADAA a hard-driven top folded its harmonics back -12.6 dB against what the head kept of it, still
+                // -34 dB at 2x (F-1089); a few samples more on the record side, under a tenth of a millisecond
                 const float pushed = x + (x - onePole (v.rec1, x, tapePreK));
-                return v.sat.step ((double) (pushed * tapeDrive), AdaaTanhTable<64> {}, 2.0e-3) / tapeDrive;
+                using C4 = IirHalfBandCoefs<4, 250>;
+                float a, b, u[4];
+                v.tapeUp.up (IirHalfBandCoefs<8, 40>::c, pushed * tapeDrive, a, b);
+                v.tapeUp4.up (C4::c, a, u[0], u[1]);
+                v.tapeUp4.up (C4::c, b, u[2], u[3]);
+                for (float& w : u)
+                    w = v.sat.step ((double) w, AdaaTanhTable<64> {}, 2.0e-3);
+                v.tapeDown.process (v.tapeDown4.down (C4::c, u[0], u[1]));
+                return v.tapeDown.process (v.tapeDown4.down (C4::c, u[2], u[3])) / tapeDrive;
             }
             case Bbd:
             {
@@ -919,6 +951,7 @@ private:
     int typeOld = Digital, typeNew = Digital, tick = 0;
     float typeFade = 1.0f, typeFadeStep = 0.001f, freezeMix = 0.0f, freezeStep = 0.001f;
     float pingMix = 0.0f, pingStep = 0.001f, smooth = 0.001f, envRelease = 0.9999f;
+    bool fresh = true; // no sample processed since prepare() or reset(): new settings are taken at once
     float fbSmoothed = 0.0f, drySmoothed = 1.0f, wetSmoothed = 0.0f, dryTarget = 1.0f, wetTarget = 0.0f, charSmoothed = 0.0f;
     float toneLpK = 1.0f, toneHpK = 0.001f, crossStep = 0.001f;
     // control()'s cache (NaN keys: computed on the next control())
