@@ -28,6 +28,7 @@
 #include "KaiserBlep.h"
 #include <algorithm>
 #include <cmath>
+#include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp
 {
@@ -68,8 +69,9 @@ struct AcidVoiceConfig
         return r01 <= kFeedbackKnee ? kFeedbackLine * r01 : kFeedbackLine * r01 + (kFeedbackTop - kFeedbackLine) * x * x;
     }
     static constexpr double kMaxHz = 20000.0;       // Whittle limits his to about this
-    // Up to 50 kHz the ladder runs at 4 x for notes from here, 2 x under (fold-back measured at the panel's defaults)
-    static constexpr double kLadder4xFromHz = 300.0;
+    // Up to 50 kHz the ladder runs at 4 x for notes from here, 2 x under. 300 Hz held at the panel's defaults, but with
+    // every knob at its top the 2 x ladder folded back to -59 dB re the note at C4 (F-1089); from 120 Hz the worst is -70.
+    static constexpr double kLadder4xFromHz = 120.0;
     // The diodes (by ear; nothing published on the ladder's level)
     static constexpr double kBend = 0.9;
     static constexpr double kAsymmetry = 0.15;
@@ -107,6 +109,7 @@ public:
     // oscillator always runs at 2 x there).
     void prepare (double sampleRate, int oversample = 0) noexcept
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         fs = sampleRate;
         const bool low = sampleRate <= 50000.0;
         autoRate = oversample <= 0 && low;

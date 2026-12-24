@@ -2,6 +2,7 @@
 // Moved out of the header unchanged (2026-12-10, F-392): the same code, so the same output bit for bit.
 
 #include <bidoo/dsp/reverb/Prism.h>
+#include <bidoo/dsp/core/Math.h>
 
 namespace bidoo::dsp::reverb
 {
@@ -42,6 +43,52 @@ static const FdnDef& fdnDef (int algo)
         case PrismReverb::Cloud: return cloud;
         default: return hall;
     }
+}
+
+// The Hermite read of a modulated line (reverb/Prism.h Line::read) is a low-pass of its own: averaged over the
+// fractions the modulation sweeps, about -0.27 dB per pass at 10 kHz (-1.4 dB at 16 kHz), which the decay setting
+// never knew about (F-1019: highs died up to 14 dB/s too early). Its RMS gain at the angular frequency w:
+static float hermiteLossGain (float w)
+{
+    constexpr int kFr = 16;
+    double acc = 0;
+    for (int k = 0; k < kFr; ++k)
+    {
+        const double x = ((double) k + 0.5) / kFr;
+        const double c[4] { -0.5 * x * x * x + x * x - 0.5 * x, 1.5 * x * x * x - 2.5 * x * x + 1.0, -1.5 * x * x * x + 2.0 * x * x + 0.5 * x, 0.5 * x * x * x - 0.5 * x * x };
+        double re = 0, im = 0;
+        for (int t = 0; t < 4; ++t)
+        {
+            re += c[t] * std::cos ((double) w * (t - 1));
+            im -= c[t] * std::sin ((double) w * (t - 1));
+        }
+        acc += re * re + im * im;
+    }
+    return (float) std::sqrt (acc / kFr);
+}
+
+// the damping one-pole's gain at w for its coefficient b (DC gain 1)
+static float dampGainAt (float b, float w)
+{
+    return (1.0f - b) / std::sqrt (std::max (1e-12f, 1.0f - 2.0f * b * std::cos (w) + b * b));
+}
+
+// the damping coefficient b, eased so that the one-pole and the read loss together give what b alone was meant to
+// at w (never below 0: the one-pole cannot boost, and a boost would not follow the loss's f^4 slope)
+static float compensateDamp (float b, float w, float readLoss)
+{
+    if (b <= 0.0f || readLoss >= 0.9999f)
+        return b;
+    const float want = dampGainAt (b, w) / readLoss;
+    if (want >= 1.0f)
+        return 0.0f;
+    float lo = 0.0f, hi = b; // dampGainAt falls as b grows
+    for (int it = 0; it < 24; ++it)
+    {
+        const float mid = 0.5f * (lo + hi);
+        (dampGainAt (mid, w) > want ? lo : hi) = mid;
+    }
+    return 0.5f * (lo + hi);
 }
 } // namespace prism_detail
 
@@ -144,6 +191,7 @@ void PrismReverb::Shifter::reset()
 // --- setup
 void PrismReverb::prepare (float sampleRate, bool denseMode)
 {
+    sampleRate = (float) safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
     prepared = false;
     try
     {
@@ -258,6 +306,8 @@ void PrismReverb::reset()
         return; // no buffers (prepare () failed or never ran)
     clear();
     switchGain = 1;
+    idle.reset();       // empty: at rest (F-1277)
+    idleTailSeconds = 0.0;
     snapAlgo = true;    // empty: a new algorithm may start at once
     configured = false; // the next configure() works everything out again (snapPre, snapLen)
 }
@@ -323,6 +373,7 @@ void PrismReverb::clear()
     for (int i = 0; i < nLines; ++i)
         lfoPhase[(size_t) i] = (float) i / (float) nLines;
     lfoNow.fill (0);
+    lfoStep.fill (0);
     for (auto& t : tanks)
         t.lfo = 0;
 }
@@ -471,6 +522,8 @@ void PrismReverb::reconfigure (const Settings& s)
         const auto& d = prism_detail::fdnDef (a);
         const float size = s.size >= 0.0f ? 0.5f + prism_detail::clampf (s.size, 0.0f, 1.0f)
                                           : 1.0f - d.sizeFromDecay * 0.15f + d.sizeFromDecay * 0.3f * s.decay;
+        const float readW = prism_detail::kTwoPiF * std::min (10000.0f, sr * 0.4f) / sr; // F-1019
+        const float readLoss = prism_detail::hermiteLossGain (readW);
         for (int i = 0; i < nLines; ++i)
         {
             baseLen[(size_t) i] = (dense ? lens16[(size_t) i] : d.lens[(size_t) i]) * size * sr * 0.001f;
@@ -480,7 +533,7 @@ void PrismReverb::reconfigure (const Settings& s)
             const float g = std::pow (10.0f, -3.0f * loop / (sr * t60));
             const float gHf = std::pow (10.0f, -3.0f * loop / (sr * t60 * hfRatio));
             gain[(size_t) i] = freeze ? 1.0f : g;
-            dampB[(size_t) i] = freeze ? 0.0f : (g - gHf) / (g + gHf);
+            dampB[(size_t) i] = freeze ? 0.0f : prism_detail::compensateDamp ((g - gHf) / (g + gHf), readW, readLoss);
         }
         designStretch (s, t60, hfRatio);
         lenGlide = s.glideMs > 0.0f ? 1.0f - std::exp (-1.0f / (s.glideMs * 0.001f * sr)) : 0.0f;

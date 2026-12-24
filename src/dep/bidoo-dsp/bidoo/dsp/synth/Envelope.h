@@ -16,9 +16,20 @@
 #include "../core/Inline.h"
 #include <algorithm>
 #include <cmath>
+#include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp
 {
+namespace detail
+{
+    // A finite sample count to int, saturated: (int) of a value out of range is undefined.
+    inline int envelopeSamples (double s) noexcept
+    {
+        return s >= 2.0e9 ? 2000000000 : (s <= -2.0e9 ? -2000000000 : (int) s);
+    }
+    inline float finiteOr (float x, float fallback) noexcept { return std::isfinite (x) ? x : fallback; }
+} // namespace detail
+
 struct AhdsrParams
 {
     float attack = 0.001f, hold = 0.0f, decay = 1.0f, sustain = 1.0f, release = 0.015f; // seconds, sustain 0..1
@@ -32,7 +43,7 @@ class AhdsrEnvelope
 public:
     enum Stage { Idle, Attack, Hold, Decay, Sustain, Release };
 
-    void setSampleRate (double sr) { fs = sr; }
+    void setSampleRate (double sr) { fs = safeSampleRate (sr); }
 
     // `fromCurrent`: start the attack from the current level instead of 0 (stolen voices).
     void noteOn (const AhdsrParams& p, bool fromCurrent)
@@ -113,14 +124,15 @@ private:
         float seconds = 0.0f, curve = 0.0f;
         switch (s)
         {
-            case Attack: seconds = p.attack; curve = p.aCurve; startValue = value; endValue = 1.0f; break;
-            case Hold: remaining = std::max (1, (int) (p.hold * fs)); value = 1.0f; return;
+            // A NaN or infinite time or curve counts as 0, a NaN level as silence: they would stay otherwise.
+            case Attack: seconds = p.attack; curve = p.aCurve; startValue = detail::finiteOr (value, 0.0f); endValue = 1.0f; break;
+            case Hold: remaining = std::max (1, detail::envelopeSamples (detail::finiteOr (p.hold, 0.0f) * fs)); value = 1.0f; return;
             case Decay: seconds = p.decay; curve = p.dCurve; startValue = 1.0f; endValue = p.sustain; break;
-            case Release: seconds = p.release; curve = p.rCurve; startValue = value; endValue = 0.0f; break;
+            case Release: seconds = p.release; curve = p.rCurve; startValue = detail::finiteOr (value, 0.0f); endValue = 0.0f; break;
             default: return;
         }
-        remaining = std::max (1, (int) (seconds * fs));
-        const float k = curve * 8.0f;
+        remaining = std::max (1, detail::envelopeSamples (detail::finiteOr (seconds, 0.0f) * fs));
+        const float k = detail::finiteOr (curve, 0.0f) * 8.0f;
         linear = std::abs (k) < 0.01f;
         if (linear)
         {
@@ -162,6 +174,7 @@ public:
 
     void prepare (double newSampleRate) noexcept
     {
+        newSampleRate = safeSampleRate (newSampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sampleRate = newSampleRate;
         reset();
         updateCoefficients();
@@ -171,10 +184,11 @@ public:
 
     void setParameters (double attackSeconds, double decaySeconds, double sustainLevel, double releaseSeconds) noexcept
     {
-        attack = attackSeconds;
-        decay = decaySeconds;
-        sustain = std::clamp (sustainLevel, 0.0, 1.0);
-        release = releaseSeconds;
+        // A NaN or infinite value is ignored (it would stay in the level): the last one holds.
+        if (std::isfinite (attackSeconds)) attack = attackSeconds;
+        if (std::isfinite (decaySeconds)) decay = decaySeconds;
+        if (std::isfinite (sustainLevel)) sustain = std::clamp (sustainLevel, 0.0, 1.0);
+        if (std::isfinite (releaseSeconds)) release = releaseSeconds;
         updateCoefficients();
     }
 
@@ -433,8 +447,26 @@ public:
     Stage getStage() const { return stage; }
     float stageProgress() const { return std::min (1.0f, x); }
 
-    // Advances by `dt` and returns the new value.
+    // Advances by `dt` and returns the new value. A NaN or infinite dt, time, level or curve leaves the
+    // envelope where it was (it would stay in the stage's progress or the level otherwise).
     float advance (float dt, const DahdsrParams& p)
+    {
+        const Stage stage0 = stage;
+        const float value0 = value, start0 = start, x0 = x;
+        const float v = step (dt, p);
+        if (std::isfinite (v + x))
+            return v;
+        stage = stage0;
+        value = detail::finiteOr (value0, 0.0f);
+        start = detail::finiteOr (start0, 0.0f);
+        x = detail::finiteOr (x0, 0.0f);
+        return value;
+    }
+
+    Stage stage = Idle;
+
+private:
+    float step (float dt, const DahdsrParams& p)
     {
         for (int guard = 0; guard < 6; ++guard)
         {
@@ -500,9 +532,6 @@ public:
         return value;
     }
 
-    Stage stage = Idle;
-
-private:
     void enter (Stage s)
     {
         stage = s;
@@ -532,16 +561,17 @@ class ExpEnvelope
 public:
     enum Stage { Idle, Delay, Attack, Hold, Decay, Sustain, Release };
 
-    void setSampleRate (float sr) { sampleRate = sr; }
+    void setSampleRate (float sr) { sampleRate = (float) safeSampleRate (sr); }
 
     void setAdsr (float delaySec, float atkSec, float decSec, float sus, float relSec)
     {
+        // A NaN or infinite value is ignored (an endless stage, or (int) NaN): the last one holds.
         ahd = false;
-        delaySamples = (int) (delaySec * sampleRate);
-        setAttack (atkSec);
-        decayCoef = coefFor (decSec);
-        sustain = std::min (1.0f, std::max (0.0f, sus));
-        releaseCoef = coefFor (relSec);
+        if (std::isfinite (delaySec)) delaySamples = detail::envelopeSamples (delaySec * sampleRate);
+        if (std::isfinite (atkSec)) setAttack (atkSec);
+        if (std::isfinite (decSec)) decayCoef = coefFor (decSec);
+        if (std::isfinite (sus)) sustain = std::min (1.0f, std::max (0.0f, sus));
+        if (std::isfinite (relSec)) releaseCoef = coefFor (relSec);
     }
 
     // holdSec < 0 means hold until note off
@@ -549,10 +579,13 @@ public:
     {
         ahd = true;
         delaySamples = 0;
-        setAttack (atkSec);
-        holdUntilNoteOff = holdSec < 0;
-        holdSamples = holdSec < 0 ? 0 : (int) (holdSec * sampleRate);
-        decayCoef = coefFor (decSec);
+        if (std::isfinite (atkSec)) setAttack (atkSec); // a NaN or infinite value is ignored, as in setAdsr
+        if (std::isfinite (holdSec))
+        {
+            holdUntilNoteOff = holdSec < 0;
+            holdSamples = holdSec < 0 ? 0 : detail::envelopeSamples (holdSec * sampleRate);
+        }
+        if (std::isfinite (decSec)) decayCoef = coefFor (decSec);
         releaseCoef = decayCoef;
         sustain = 0;
     }
@@ -585,7 +618,7 @@ public:
 
     void fastRelease (float sec)
     {
-        releaseCoef = coefFor (sec);
+        releaseCoef = std::isfinite (sec) ? coefFor (sec) : 0.0f; // a NaN or infinite time: at once
         decayCoef = releaseCoef;
         ahd = false;
         gate = false;
@@ -627,8 +660,9 @@ public:
             case Decay:
             {
                 const float target = ahd ? 0.0f : sustain;
+                const float prevLevel = level;
                 level = target + (level - target) * decayCoef;
-                if (std::abs (level - target) < 1.0e-4f)
+                if (std::abs (level - target) < 1.0e-6f || level == prevLevel) // -120 dB (it cut at -80 dB)
                 {
                     level = target;
                     if (ahd || target <= 0.0f)
@@ -645,7 +679,7 @@ public:
                 return level;
             case Release:
                 level *= releaseCoef;
-                if (level < 1.0e-4f)
+                if (level < 1.0e-6f) // -120 dB (it cut at -80 dB)
                 {
                     level = 0;
                     stage = Idle;

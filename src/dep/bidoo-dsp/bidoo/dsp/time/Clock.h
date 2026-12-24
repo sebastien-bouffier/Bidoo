@@ -41,6 +41,8 @@ public:
     // Call when the tempo may have changed, before reading origin()/samples().
     BIDOO_DSP_INLINE void setTempo (double bpm, double sampleRate) noexcept
     {
+        if (! std::isfinite (bpm) || ! (sampleRate > 0.0 && sampleRate <= 1.0e7))
+            return; // a non-finite tempo or rate is ignored: the origin keeps counting at the last tempo (F-1096)
         if (bpm != tempo)
         {
             originPpq += (double) counted / 60.0 / sampleRate * tempo;

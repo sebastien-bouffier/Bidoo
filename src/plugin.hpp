@@ -1,6 +1,12 @@
 #pragma once
 #include "rack.hpp"
 
+// bidoo-dsp's IirHalfBand::finiteIn selects with simd::select on its lane type: Rack's float_4 gets it here,
+// declared before any bidoo-dsp header (the call is qualified, so only declarations above the template count)
+namespace bidoo::dsp::simd {
+inline rack::simd::float_4 select(rack::simd::float_4 mask, rack::simd::float_4 a, rack::simd::float_4 b) { return rack::simd::ifelse(mask, a, b); }
+}
+
 using namespace rack;
 
 const NVGcolor BLUE_BIDOO = nvgRGBA(42, 87, 117, 255);

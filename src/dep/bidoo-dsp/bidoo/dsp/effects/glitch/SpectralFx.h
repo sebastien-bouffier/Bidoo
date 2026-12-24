@@ -4,9 +4,11 @@
 // 50 kHz, hop a quarter, Hann in and out): Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt. One instance
 // per slot plays whichever the slot holds. Plain C++17.
 //
-// The wet signal comes exactly one frame late (latencySamples), so a slot can delay its dry signal to match.
-// The input is recorded while the slot rests (feed), and a start runs the four frames that overlap the first
-// sample: the effect is at full level at once, on the sound that was there.
+// The wet signal comes one frame and one hop late (latencySamples), so a slot can delay its dry signal to match.
+// The input is recorded while the slot rests (feed), and a start queues the four frames that overlap the first
+// sample: the effect is at full level one hop after the start, on the sound that was there (the first hop is silent). A frame is not computed in one
+// sample: its work is cut in five stages (forward FFT of each channel, the effect, inverse FFT of each channel)
+// that run one at a time, spread over the hop, so no sample pays for more than one FFT (F-1129).
 //
 // Phases: what is held or moved in frequency keeps the phase relations of the bins around each spectral peak
 // (identity phase locking; Laroche and Dolson's peak shifting), both channels with the same rotation, so a held
@@ -15,11 +17,13 @@
 // Real time: prepare() allocates everything; nothing else does.
 
 #include "../../core/AlignedBuffer.h"
+#include "../../core/Math.h"
 #include "../../fft/Fft.h"
 #include "Plain.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -44,6 +48,7 @@ public:
 
     void prepare (double sampleRate)
     {
+        sampleRate = bidoo::dsp::safeSampleRate (sampleRate); // sizes and the ring's length come from it (F-1096)
         sr = sampleRate;
         const int order = sampleRate <= 12800.0 ? 8 : sampleRate <= 25600.0 ? 9 : sampleRate <= 50000.0 ? 10
                           : sampleRate <= 100000.0 ? 11 : 12;
@@ -63,7 +68,7 @@ public:
             frame[ch].allocate ((size_t) size);
             out[ch].allocate ((size_t) size);
             input[ch].assign ((size_t) size * 2, 0.0f);
-            output[ch].assign ((size_t) size, 0.0f);
+            output[ch].assign ((size_t) size * 2, 0.0f);
             prev[ch].assign ((size_t) size, 0.0f);
             held[ch].assign ((size_t) size, 0.0f);
             old[ch].assign ((size_t) size, 0.0f);
@@ -88,7 +93,8 @@ public:
     }
 
     bool isPrepared() const { return fft != nullptr; }
-    int latencySamples() const { return size; }
+    int latencySamples() const { return size + hop; }
+    int64_t fftsRun() const { return ffts; } // for the tests: the transforms run since the start
 
     // Silence: nothing is left of what was heard (no allocation; the frame ring is not touched, only the frames
     // written since the start are ever read)
@@ -110,10 +116,12 @@ public:
         if (fft == nullptr)
             return;
         freshen();
+        // a NaN or an infinity recorded would reach Smear's held bins and Cascade's ring for good: it reads as 0 (F-1096)
+        const bool clean = bidoo::dsp::blockSumFinite (inL, n) && bidoo::dsp::blockSumFinite (inR, n);
         for (int i = 0; i < n; ++i)
         {
-            input[0][(size_t) writePos] = inL[i];
-            input[1][(size_t) writePos] = inR[i];
+            input[0][(size_t) writePos] = clean ? inL[i] : bidoo::dsp::finiteOrZero (inL[i]);
+            input[1][(size_t) writePos] = clean ? inR[i] : bidoo::dsp::finiteOrZero (inR[i]);
             writePos = (writePos + 1) & (size * 2 - 1);
         }
         startDue = true;
@@ -127,7 +135,13 @@ public:
             std::fill (outR, outR + n, 0.0f);
             return;
         }
-        settings = params;
+        // a non-finite setting is ignored, the last finite one holds: Spread's phase and the moved peaks' turns
+        // would keep a NaN, a capture period of infinity would never capture again (F-1096)
+        if (std::isfinite (params.a)) settings.a = params.a;
+        if (std::isfinite (params.b)) settings.b = params.b;
+        if (std::isfinite (params.c)) settings.c = params.c;
+        if (std::isfinite (params.d)) settings.d = params.d;
+        const bool clean = bidoo::dsp::blockSumFinite (inL, n) && bidoo::dsp::blockSumFinite (inR, n);
         if (startDue || stale || k != kind)
         {
             kind = k;
@@ -136,18 +150,29 @@ public:
         }
         for (int i = 0; i < n; ++i)
         {
-            const float l = inL[i], r = inR[i];
-            outL[i] = output[0][(size_t) readPos];
-            outR[i] = output[1][(size_t) readPos];
-            output[0][(size_t) readPos] = output[1][(size_t) readPos] = 0.0f; // read: that sample's sum is done
-            readPos = (readPos + 1) & (size - 1);
+            const float l = clean ? inL[i] : bidoo::dsp::finiteOrZero (inL[i]); // a non-finite input reads as 0 (F-1096)
+            const float r = clean ? inR[i] : bidoo::dsp::finiteOrZero (inR[i]);
+            if (queued > 0) // the stages of the frames waiting, spread evenly over the hop
+            {
+                credit += pacing;
+                if (credit >= hop)
+                {
+                    credit -= hop;
+                    runStage();
+                }
+            }
+            const size_t at = (size_t) (readAbs & (int64_t) (size * 2 - 1));
+            outL[i] = output[0][at];
+            outR[i] = output[1][at];
+            output[0][at] = output[1][at] = 0.0f; // read: that sample's sum is done
+            ++readAbs;
             input[0][(size_t) writePos] = l;
             input[1][(size_t) writePos] = r;
             writePos = (writePos + 1) & (size * 2 - 1);
             if (++sinceFrame == hop)
             {
                 sinceFrame = 0;
-                runFrame (0);
+                queueFrame (0);
             }
         }
     }
@@ -198,11 +223,13 @@ private:
         frameIndex = 0;
         lastCapture = -1;
         spreadPhase = 0.0f;
-        readPos = 0;
+        readAbs = 0;
         sinceFrame = 0;
         startDue = false;
+        head = queued = 0;
+        credit = 0;
         for (int j = 3; j >= 0; --j)
-            runFrame (j);
+            queueFrame (j);
     }
 
     static uint64_t mix (uint64_t a, uint64_t b)
@@ -250,18 +277,58 @@ private:
     }
 
     // ---- the frame: the last `size` samples ending `back` hops ago, changed, added into the output ----
-    void runFrame (int back)
-    {
-        for (int ch = 0; ch < 2; ++ch)
-        {
-            const int from = writePos - back * hop - size + size * 4;
-            float* f = frame[ch].data();
-            for (int i = 0; i < size; ++i)
-                f[i] = input[ch][(size_t) ((from + i) & (size * 2 - 1))] * window[(size_t) i];
-            pffft_transform_ordered (fft->getSetup(), f, f, work.data(), PFFFT_FORWARD);
-            std::copy (f, f + size, out[ch].data()); // [DC, Nyquist, re1, im1, ...]
-        }
+    // Queued now, run in five stages over the next hop (or a little more at a start, which queues four frames)
+    struct Job { int back = 0, stage = 0, gather = 0; int64_t land = 0; };
 
+    void queueFrame (int back)
+    {
+        if (queued == kJobs) // never in practice (the pace is set so the stages finish within a hop); the oldest is dropped rather than overrun
+        {
+            head = (head + 1) & (kJobs - 1);
+            --queued;
+        }
+        Job& j = jobs[(size_t) ((head + queued) & (kJobs - 1))];
+        j.back = back;
+        j.stage = 0;
+        j.gather = writePos;
+        j.land = readAbs + hop - (int64_t) back * hop; // the frame lands one hop after the sample it was cut at
+        ++queued;
+        // the stages waiting are all run within the hop that follows
+        pacing = 5 * queued;
+        credit = std::min (credit, hop - 1);
+    }
+
+    void runStage()
+    {
+        Job& j = jobs[(size_t) head];
+        switch (j.stage)
+        {
+            case 0: forwardOf (j, 0); break;
+            case 1: forwardOf (j, 1); break;
+            case 2: applyKind(); break;
+            case 3: inverseOf (j, 0); break;
+            default: inverseOf (j, 1); break;
+        }
+        if (++j.stage == 5)
+        {
+            head = (head + 1) & (kJobs - 1);
+            --queued;
+        }
+    }
+
+    void forwardOf (const Job& j, int ch)
+    {
+        const int from = j.gather - j.back * hop - size + size * 4;
+        float* f = frame[ch].data();
+        for (int i = 0; i < size; ++i)
+            f[i] = input[ch][(size_t) ((from + i) & (size * 2 - 1))] * window[(size_t) i];
+        pffft_transform_ordered (fft->getSetup(), f, f, work.data(), PFFFT_FORWARD);
+        ++ffts;
+        std::copy (f, f + size, out[ch].data()); // [DC, Nyquist, re1, im1, ...]
+    }
+
+    void applyKind()
+    {
         switch (kind)
         {
             case Kind::Freeze:  freezeFrame(); break;
@@ -273,14 +340,19 @@ private:
             case Kind::Corrupt: corruptFrame(); break;
         }
         ++frameIndex;
+    }
 
+    void inverseOf (const Job& j, int ch)
+    {
         const float scale = 1.0f / ((float) size * 1.5f); // Hann twice at 75 % overlap sums to 1.5
-        for (int ch = 0; ch < 2; ++ch)
+        float* f = out[ch].data();
+        pffft_transform_ordered (fft->getSetup(), f, f, work.data(), PFFFT_BACKWARD);
+        ++ffts;
+        for (int i = j.back * hop; i < size; ++i) // what lies before the next sample is past
         {
-            float* f = out[ch].data();
-            pffft_transform_ordered (fft->getSetup(), f, f, work.data(), PFFFT_BACKWARD);
-            for (int i = back * hop; i < size; ++i) // what lies before the next sample is past
-                output[ch][(size_t) ((readPos + i - back * hop) & (size - 1))] += f[i] * window[(size_t) i] * scale;
+            const int64_t at = j.land + i;
+            if (at >= readAbs) // a sample already played stays as it was
+                output[ch][(size_t) (at & (int64_t) (size * 2 - 1))] += f[i] * window[(size_t) i] * scale;
         }
     }
 
@@ -627,6 +699,32 @@ private:
     }
 
     // ---- Corrupt: a: coarseness 0..1, b: holes 0..1, c: lost packets 0..1, d: samples in a packet ----
+    // ln of a positive normal float, to about 1e-9 (the exponent from the bits, the mantissa by an odd series)
+    static float fastLn (float x)
+    {
+        uint32_t bits;
+        std::memcpy (&bits, &x, sizeof bits);
+        int e = (int) (bits >> 23) - 127;
+        bits = (bits & 0x007fffffu) | 0x3f800000u;
+        float m;
+        std::memcpy (&m, &bits, sizeof m);
+        if (m > 1.41421356f)
+        {
+            m *= 0.5f;
+            ++e;
+        }
+        const float t = (m - 1.0f) / (m + 1.0f), t2 = t * t;
+        return (float) e * 0.69314718f + 2.0f * t * (1.0f + t2 * (1.0f / 3.0f + t2 * (0.2f + t2 * (1.0f / 7.0f + t2 * (1.0f / 9.0f)))));
+    }
+
+    // e^x for |x| <= 2: the Taylor series of x/2, squared
+    static float fastExp (float x)
+    {
+        const float h = 0.5f * x;
+        const float y = 1.0f + h * (1.0f + h * (0.5f + h * (1.0f / 6.0f + h * (1.0f / 24.0f + h * (1.0f / 120.0f + h * (1.0f / 720.0f + h * (1.0f / 5040.0f + h * (1.0f / 40320.0f))))))));
+        return y * y;
+    }
+
     void corruptFrame()
     {
         const float crush = jlimit (0.0f, 1.0f, settings.a);
@@ -677,11 +775,14 @@ private:
                     float g = gone || power[(size_t) k] < floor ? 0.0f : 1.0f;
                     if (g > 0.0f && step > 0.01f)
                     {
-                        const float m = std::sqrt (o[0] * o[0] + o[1] * o[1]);
-                        if (m > 1.0e-9f)
-                            g = std::exp (std::floor (std::log (m) / step + 0.5f) * step) / m;
-                        before += m * m;
-                        after += (g * m) * (g * m);
+                        const float pw = o[0] * o[0] + o[1] * o[1];
+                        if (pw > 1.0e-18f) // m > 1e-9: the level rounded in nepers, from the power's log (no sqrt, log, exp or divide per bin)
+                        {
+                            const float lnp = fastLn (pw);
+                            g = fastExp (std::floor (0.5f * lnp / step + 0.5f) * step - 0.5f * lnp);
+                        }
+                        before += pw;
+                        after += g * g * pw;
                     }
                     o[0] *= g;
                     o[1] *= g;
@@ -708,7 +809,11 @@ private:
     Kind kind = Kind::Freeze;
     double sr = 44100.0;
     int size = 1024, hop = 256, half = 512, maxFrames = 2;
-    int writePos = 0, readPos = 0, sinceFrame = 0, seed = 0;
+    static constexpr int kJobs = 8;
+    Job jobs[kJobs];
+    int head = 0, queued = 0, pacing = 0, credit = 0;
+    int64_t readAbs = 0, ffts = 0;
+    int writePos = 0, sinceFrame = 0, seed = 0;
     int64_t frameIndex = 0, lastCapture = -1;
     float spreadPhase = 0.0f;
     uint32_t rng = 1;

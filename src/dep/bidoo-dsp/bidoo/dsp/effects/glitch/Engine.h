@@ -125,6 +125,8 @@ struct Smooth
 
     void set (float t)
     {
+        if (! std::isfinite (t))
+            return; // a non-finite gain or pan is ignored: the last target holds (F-1096)
         target = t;
         if (! started)
         {
@@ -145,10 +147,11 @@ constexpr int kControl = 32;
 class DryDelay
 {
 public:
-    void prepare (double sampleRate)
+    void prepare (double sampleRate, double seconds = 0.04)
     {
+        sampleRate = safeSampleRate (sampleRate); // (F-1096)
         int size = 1;
-        while (size < (int) (sampleRate * 0.04) + 2)
+        while (size < (int) (sampleRate * seconds) + 2)
             size <<= 1;
         for (auto& b : buf)
             b.assign ((size_t) size, 0.0f);
@@ -192,6 +195,8 @@ public:
         }
         pos = (pos + n) & mask;
     }
+
+    int maxDelay() const { return mask; }
 
     // `delay` samples ago (0: the one pushed last)
     void read (int delay, float& l, float& r) const
@@ -238,6 +243,7 @@ public:
 
     void prepare (double sampleRate, int index)
     {
+        sampleRate = safeSampleRate (sampleRate); // (F-1096)
         sr = sampleRate;
         slot = index;
         fadeStep = (float) (1.0 / (0.004 * sampleRate)); // 4 ms fades in and out
@@ -302,6 +308,8 @@ public:
     // True when the slot starts from silence.
     bool setLane (bool on, bool blockStart, float driveTarget, const SlotSettings& s, const Clock& c, int seed)
     {
+        if (! std::isfinite (driveTarget))
+            driveTarget = target; // a non-finite knob or level is ignored: the last drive holds (F-1096)
         target = driveTarget;
         bool fromSilence = false;
         if (on && (blockStart || ! playing))
@@ -516,6 +524,10 @@ public:
             filter.reset();
             freqLog = -1.0f;
             env = 0.0f;
+            // the declick reads the last wet samples: none of the bad ones may come back through it (F-1096)
+            declickLeft = 0;
+            declick[0] = declick[1] = 0.0f;
+            lastWet[0] = lastWet[1] = prevWet[0] = prevWet[1] = 0.0f;
         }
     }
 
@@ -698,7 +710,8 @@ private:
                     v += s.depth[t][m]
                          * (scales[m] * bidoo::dsp::convertModSource (mods[m], modIsBipolar (m), pol == 2 ? bidoo::dsp::ModPolarity::Bi
                                                                                                          : bidoo::dsp::ModPolarity::Uni));
-            live[t] = jlimit (0.0f, 1.0f, v);
+            if (v == v) // a NaN (a knob, an amount, a depth or a modulator) is ignored: the last value holds (F-1096)
+                live[t] = jlimit (0.0f, 1.0f, v);
         }
         for (int k = 0; k < kNumEffectParams; ++k)
             p[k] = live[k];
@@ -797,6 +810,10 @@ private:
     double lfoBeats = 0.0, lfoRateBeats[2] { 1.0, 1.0 };
     Fx lastFx = Fx::Off;
     static constexpr int kDryFade = 64; // samples: the dry tap's crossfade when the latency changes
+public:
+    // How late this slot's output is (F-1010): its effect's latency while it sounds, 0 at rest.
+    int soundingLatency() const { return (playing || fade > 0.0f) && dryLatency > 0 ? dryLatency : 0; }
+private:
     int dryLatency = -1, dryFrom = 0, dryFadeLeft = 0;
     bool retrigger = false;             // the effect started afresh while sounding: its wet glides from where it was
     int declickLen = 128, declickLeft = 0;
@@ -869,7 +886,10 @@ public:
     // maxBlock: the host's block size (a mono input's second side is that long)
     void prepare (double sampleRate, int maxBlock = kChunk)
     {
+        sampleRate = safeSampleRate (sampleRate); // (F-1096)
         sr = sampleRate;
+        lastBpm = 120.0;
+        nextPpq = 0.0;
         sideAttMs = sideRelMs = std::numeric_limits<float>::quiet_NaN(); // NaN: no value equals it, so the first use works them out
         monoRight.assign ((size_t) jmax (1, maxBlock), 0.0f);
         pendingScene = -1;
@@ -904,6 +924,15 @@ public:
             rec = {};
         limiterGain = 1.0f;
         limiterRelease = 1.0f - std::exp (-1.0f / (float) (0.12 * sampleRate));
+        {
+            // eight slots' latencies in a row. A spectral-kit one is size + hop, the size growing with the rate
+            // (SpectralFx: 1024 to 50 kHz, 2048 to 100 kHz, 4096 above): 0.3 s is enough except just above a step,
+            // where eight of them last longer (at 50.1 kHz 0.41 s).
+            const int fftSize = sampleRate <= 12800.0 ? 256 : sampleRate <= 25600.0 ? 512 : sampleRate <= 50000.0 ? 1024
+                              : sampleRate <= 100000.0 ? 2048 : 4096;
+            masterDry.prepare (sampleRate, std::max (0.3, 8.0 * (double) (fftSize + fftSize / 4) / sampleRate));
+        }
+        masterLatency = masterFrom = masterFadeLeft = 0;
         for (auto* g : { &mDry, &mWet, &mPanL, &mPanR })
             g->prepare (sampleRate);
         playStep.store (-1.0f);
@@ -943,6 +972,8 @@ public:
         for (auto& rec : recording)
             rec = {};
         limiterGain = 1.0f;
+        masterDry.clear();
+        masterLatency = masterFrom = masterFadeLeft = 0;
         for (auto* g : { &mDry, &mWet, &mPanL, &mPanR })
             g->prepare (sr);
         playStep.store (-1.0f);
@@ -950,11 +981,13 @@ public:
     }
 
     // In place on (l, r), any length. (scL, scR): the sidechain, or null (then the input).
-    void process (float* l, float* r, int n, const HostPosition& host, const EngineSettings& set, const Pattern& pattern,
+    void process (float* l, float* r, int n, const HostPosition& hostIn, const EngineSettings& set, const Pattern& pattern,
                   const float* scL = nullptr, const float* scR = nullptr)
     {
+        const HostPosition host = sanePosition (hostIn);
         const bool internal = set.internalClock || ! host.valid;
-        const double bpm = jlimit (20.0, 999.0, internal ? set.tempo : host.bpm);
+        const double bpm = tempoOf (internal, host, set);
+        lastBpm = bpm;
         const double beatsPerSample = bpm / 60.0 / sr;
         const bool running = (internal || host.playing) && (! set.gated || open);
         playStart = set.gated ? patternStart : 0.0;
@@ -974,6 +1007,8 @@ public:
         }
         if (internal)
             intClock.advance (n);
+        else
+            nextPpq = origin + n * beatsPerSample; // where the host should be next: a non-finite position reads it (F-1096)
         if (display)
             publishDisplay();
     }
@@ -993,10 +1028,11 @@ public:
     }
 
     // The play head position (beats) `i` samples into the next block, as process() will count it.
-    double ppqAt (int i, const HostPosition& host, const EngineSettings& set) const
+    double ppqAt (int i, const HostPosition& hostIn, const EngineSettings& set) const
     {
+        const HostPosition host = sanePosition (hostIn);
         const bool internal = set.internalClock || ! host.valid;
-        const double bpm = jlimit (20.0, 999.0, internal ? set.tempo : host.bpm);
+        const double bpm = tempoOf (internal, host, set);
         if (! internal)
             return host.ppq + i * bpm / 60.0 / sr;
         return intClock.ppqAt (i, bpm, sr);
@@ -1012,6 +1048,12 @@ public:
 
     // Gate and Latch modes: a note has the pattern running.
     bool isOpen() const { return open; }
+    // How late the chain's output is now, in samples (F-1010): what a dry path around the engine
+    // (Mangle's bass bypass) waits for.
+    int chainLatency() const { return masterLatency; }
+    // The most chainLatency can ever report, in samples (the master's dry delay line): after prepare. A dry path
+    // around the engine sizes its own delay from it, never from a second constant.
+    int maxChainLatency() const { return masterDry.maxDelay(); }
 
     // Whether slot s's lane (its block, a Chance pick or the knob) had it playing at the end of the last block.
     bool isLaneOn (int s) const { return laneWasOn[s]; }
@@ -1026,16 +1068,16 @@ public:
     //                                      on the next sample)
     //   void reread (int numSamples)       the settings again, for the rest of the block
     template <class Scenes>
-    void processBlock (float* l, float* r, int n, const HostPosition& host, const NoteEvent* notes, int numNotes,
+    void processBlock (float* l, float* r, int n, const HostPosition& hostIn, const NoteEvent* notes, int numNotes,
                        const float* scL, const float* scR, Scenes& scenes)
     {
+        const HostPosition host = sanePosition (hostIn);
         scheduleNotes (notes, numNotes, host, scenes.settings());
 
         // mono: the engine runs on monoRight's length at most (a host may send more than it said)
         const int maxRun = r != nullptr ? n : (int) monoRight.size();
         const auto& first = scenes.settings();
-        const double bpm = first.internalClock || ! host.valid ? first.tempo : host.bpm;
-        const double beatsPerSample = jlimit (20.0, 999.0, bpm) / 60.0 / sr;
+        const double beatsPerSample = tempoOf (first.internalClock || ! host.valid, host, first) / 60.0 / sr;
         for (int done = 0; done < n;)
         {
             auto hostHere = host;
@@ -1044,7 +1086,8 @@ public:
             if (pendingDue)
             {
                 const double ppqHere = ppqAt (0, hostHere, scenes.settings()); // the engine's position now
-                const int due = jlimit (0, n - done, (int) std::ceil ((pendingPpq - ppqHere) / beatsPerSample - 1.0e-6));
+                const double dueF = std::ceil ((pendingPpq - ppqHere) / beatsPerSample - 1.0e-6);
+                const int due = (int) std::min (std::max (0.0, dueF), (double) (n - done)); // a NaN reads 0: no cast of it (F-1096)
                 if (due == 0)
                 {
                     // now: the scene, then the start or stop
@@ -1096,6 +1139,22 @@ public:
     std::atomic<float> liveGlobal[3] {}; // the sidechain envelope, the random value, the step index (0..1, -1..1, 0..1)
 
 private:
+    // The tempo, 20..999 BPM: a NaN tempo is ignored, the last one holds (F-1096).
+    double tempoOf (bool internal, const HostPosition& host, const EngineSettings& set) const
+    {
+        const double raw = internal ? set.tempo : host.bpm;
+        return jlimit (20.0, 999.0, raw == raw ? raw : lastBpm);
+    }
+
+    // The host's position with a NaN read as where it should be by now, and within a billion beats (F-1096).
+    HostPosition sanePosition (HostPosition h) const
+    {
+        if (h.ppq != h.ppq)
+            h.ppq = nextPpq;
+        h.ppq = std::min (std::max (-1.0e9, h.ppq), 1.0e9);
+        return h;
+    }
+
     // What the notes ask for, due at the next step of the quantize grid. In Host mode a note switches
     // the scene under the host's play head; in Gate mode it also starts the pattern from its first step
     // and stops it on release; in Latch mode it starts it, and the same note again stops it.
@@ -1217,7 +1276,7 @@ private:
             const int step = jlimit (0, steps - 1, (int) std::floor (stepF + 1.0e-9));
             const double toNext = ((double) (step + 1) - stepF) / div * samplesPerBeat;
             const int toControl = kControl - (int) (c.counter % kControl);
-            const int len = jlimit (1, jmin (toControl, n - i), (int) std::ceil (toNext - 1.0e-6));
+            const int len = (int) std::min (std::max (1.0, std::ceil (toNext - 1.0e-6)), (double) jmin (toControl, n - i)); // clamped before the cast (F-1096)
 
             const bool stepChanged = ! running || step != lastStep;
             const bool control = c.counter % kControl == 0 || stepChanged;
@@ -1365,12 +1424,41 @@ private:
         mWet.set (wg * set.masterGain);
         mPanL.set (jmin (1.0f, 1.0f - set.masterPan));
         mPanR.set (jmin (1.0f, 1.0f + set.masterPan));
+        // The input mixed in comes as late as the chain's output (F-1010): the sum of the sounding
+        // slots' latencies (a Spectral slot's 1024 samples), so a master mix under 100 % does not comb.
+        // A change of it crossfades between the two taps (raised cosine), as a slot's own dry does.
+        int chain = 0;
+        for (const auto& s : slots)
+            chain += s.soundingLatency();
+        chain = jmin (chain, masterDry.maxDelay());
+        if (chain != masterLatency)
+        {
+            masterFrom = masterLatency;
+            masterFadeLeft = kMasterFade;
+            masterLatency = chain;
+        }
         constexpr float ceiling = 0.977f; // -0.2 dBFS
+        const bool late = masterLatency > 0 || masterFadeLeft > 0; // else the dry as it is, kept in one copy
+        if (! late)
+            masterDry.pushBlock (dryL, dryR, n);
         for (int i = 0; i < n; ++i)
         {
             const float w = mWet.next(), d = mDry.next();
-            const float ol = (dryL[i] * d + l[i] * w) * mPanL.next();
-            const float orr = (dryR[i] * d + r[i] * w) * mPanR.next();
+            float xl = dryL[i], xr = dryR[i];
+            if (late)
+                masterDry.push (xl, xr);
+            if (masterLatency > 0)
+                masterDry.read (masterLatency, xl, xr);
+            if (masterFadeLeft > 0)
+            {
+                float ol, orr;
+                masterDry.read (masterFrom, ol, orr);
+                const float t = 0.5f - 0.5f * std::cos (Pi<float>::pi * (float) masterFadeLeft-- / (float) kMasterFade);
+                xl += (ol - xl) * t;
+                xr += (orr - xr) * t;
+            }
+            const float ol = (xl * d + l[i] * w) * mPanL.next();
+            const float orr = (xr * d + r[i] * w) * mPanR.next();
             const float peak = jmax (std::abs (ol), std::abs (orr)) * limiterGain;
             if (peak > ceiling)
                 limiterGain *= ceiling / peak;
@@ -1434,7 +1522,7 @@ private:
         draw2 (set.seed, 900, index, u, v);
         const float target = 2.0f * u - 1.0f;
         const float glide = (float) (g.randomSmooth * g.randomBeats * c.samplesPerBeat * 0.5);
-        randomValue = glide < 1.0f ? target : randomValue + (1.0f - std::exp (-elapsed / glide)) * (target - randomValue);
+        randomValue = ! (glide >= 1.0f) ? target : randomValue + (1.0f - std::exp (-elapsed / glide)) * (target - randomValue);
 
         float stepIndex;
         switch (g.stepMode)
@@ -1561,6 +1649,7 @@ private:
     double sr = 44100.0;
     History history;
     Slot slots[kNumSlots];
+    double lastBpm = 120.0, nextPpq = 0.0; // the last finite tempo, the host's expected position (F-1096)
     bidoo::dsp::InternalClock intClock; // the internal clock: beats at its last tempo change and samples since
     int lastStep = -1;
     bool laneWasOn[kNumSlots] {};
@@ -1578,6 +1667,9 @@ private:
     float sideSafeL[kChunk] {}, sideSafeR[kChunk] {}; // a sidechain block that had NaN or inf in it, cleaned
     float limiterGain = 1.0f, limiterRelease = 0.001f;
     Smooth mDry, mWet, mPanL, mPanR;
+    static constexpr int kMasterFade = 64;
+    DryDelay masterDry;                                   // the master's dry, as late as the chain (F-1010)
+    int masterLatency = 0, masterFrom = 0, masterFadeLeft = 0;
 
     // scene notes: a switch, a start or a stop waiting for its quantized time; Gate and Latch's state
     int pendingScene = -1;

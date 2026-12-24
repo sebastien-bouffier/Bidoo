@@ -14,6 +14,7 @@
 
 #include "../core/Inline.h"
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace bidoo::dsp
@@ -39,8 +40,10 @@ public:
         w = 0;
     }
 
+    // A NaN or infinite sample is pushed as 0: in a feedback loop it would come round for good (F-1096).
     inline void push (float x)
     {
+        x = std::isfinite (x) ? x : 0.0f;
         buf[(size_t) w] = x;
         if (w < kGuard)
             buf[(size_t) (w + mask + 1)] = x;
@@ -53,6 +56,7 @@ public:
     // Fractional delay (d >= 1), 4-point Hermite: smooth under modulation, no zipper.
     inline float read (float d) const
     {
+        d = std::fabs (d) < 1.0e9f ? d : 0.0f; // no cast of a NaN, an infinity or a huge delay (F-1096)
         const int i = (int) d;
         const float t = d - (float) i;
         const float* p = buf.data() + ((w - 3 - i) & mask); // p[0] = tap (i + 2) .. p[3] = tap (i - 1)
@@ -80,6 +84,7 @@ public:
     // the fraction, so a modulated line doesn't flutter at the top of the spectrum.
     inline float read6 (float d) const
     {
+        d = std::fabs (d) < 1.0e9f ? d : 0.0f; // no cast of a NaN, an infinity or a huge delay (F-1096)
         const int i = (int) d;
         const float t = d - (float) i;
         float h[6];
@@ -105,17 +110,21 @@ public:
     template <typename T>
     static inline void lagrange6 (T t, T* h)
     {
-        const T a = t + 2, b = t + 1, c = t, d = t - 1, e = t - 2, f = t - 3;
-        h[0] = -b * c * d * e * f / (T) 120;
-        h[1] = a * c * d * e * f / (T) 24;
-        h[2] = -a * b * d * e * f / (T) 12;
-        h[3] = a * b * c * e * f / (T) 12;
-        h[4] = -a * b * c * d * f / (T) 24;
-        h[5] = a * b * c * d * e / (T) 120;
+        // products from each end shared, the denominators multiplied (no division)
+        const T a = t + 2, b = t + 1, d = t - 1, e = t - 2, f = t - 3;
+        const T ab = a * b, abc = ab * t, abcd = abc * d;
+        const T ef = e * f, def = d * ef, cdef = t * def;
+        h[0] = b * cdef * (T) (-1.0 / 120.0);
+        h[1] = a * cdef * (T) (1.0 / 24.0);
+        h[2] = ab * def * (T) (-1.0 / 12.0);
+        h[3] = abc * ef * (T) (1.0 / 12.0);
+        h[4] = abcd * f * (T) (-1.0 / 24.0);
+        h[5] = abcd * e * (T) (1.0 / 120.0);
     }
 
     inline float readLinear (float d) const
     {
+        d = std::fabs (d) < 1.0e9f ? d : 0.0f; // no cast of a NaN, an infinity or a huge delay (F-1096)
         const int i = (int) d;
         const float t = d - (float) i;
         return tap (i) + t * (tap (i + 1) - tap (i));

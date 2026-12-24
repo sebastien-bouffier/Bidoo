@@ -20,7 +20,11 @@
 //    `lanes` of them run together, shape (lane, v) per lane.
 
 #include "../core/Inline.h"
+#include "../core/Simd.h"
+#include <type_traits>
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
  #include <emmintrin.h>
  #define BIDOO_DSP_IIRHB_SSE2 1
@@ -84,17 +88,26 @@ struct IirHalfBand
             a = ta;
         }
     }
+    // A NaN or an infinity at the input reads as 0: the all-pass states are recursive, one bad sample
+    // would stay in them for good (F-1096). One compare and a select per input.
+    static BIDOO_DSP_INLINE T finiteIn (T v) noexcept
+    {
+        if constexpr (std::is_arithmetic_v<T>)
+            return std::fabs (v) <= std::numeric_limits<T>::max() ? v : (T) 0;
+        else // a simd vec (lanes): v - v is 0 for a finite lane, NaN for a NaN or an infinity
+            return simd::select ((v - v) <= T (0), v, T (0));
+    }
     // One sample in, two out (earlier first).
     BIDOO_DSP_INLINE void up (const T* c, T in, T& out0, T& out1) noexcept
     {
-        out0 = in;
-        out1 = in;
+        out0 = finiteIn (in);
+        out1 = out0;
         branches (c, out0, out1);
     }
     // Two samples in (earlier first), one out.
     BIDOO_DSP_INLINE T down (const T* c, T in0, T in1) noexcept
     {
-        T a = in1, b = in0;
+        T a = finiteIn (in1), b = finiteIn (in0);
         branches (c, a, b);
         return (T) 0.5 * (a + b);
     }
@@ -127,6 +140,11 @@ struct F4
     friend BIDOO_DSP_INLINE F4 operator+ (F4 a, F4 b) noexcept { return { _mm_add_ps (a.v, b.v) }; }
     friend BIDOO_DSP_INLINE F4 operator- (F4 a, F4 b) noexcept { return { _mm_sub_ps (a.v, b.v) }; }
     friend BIDOO_DSP_INLINE F4 operator* (F4 a, F4 b) noexcept { return { _mm_mul_ps (a.v, b.v) }; }
+    // NaN and infinity to 0, per lane
+    BIDOO_DSP_INLINE F4 finite() const noexcept
+    {
+        return { _mm_and_ps (v, _mm_cmplt_ps (_mm_andnot_ps (_mm_set1_ps (-0.0f), v), _mm_set1_ps (3.4e38f))) };
+    }
 #elif defined(BIDOO_DSP_IIRHB_NEON)
     float32x4_t v;
     static BIDOO_DSP_INLINE F4 load (const float* p) noexcept { return { vld1q_f32 (p) }; }
@@ -135,6 +153,11 @@ struct F4
     friend BIDOO_DSP_INLINE F4 operator+ (F4 a, F4 b) noexcept { return { vaddq_f32 (a.v, b.v) }; }
     friend BIDOO_DSP_INLINE F4 operator- (F4 a, F4 b) noexcept { return { vsubq_f32 (a.v, b.v) }; }
     friend BIDOO_DSP_INLINE F4 operator* (F4 a, F4 b) noexcept { return { vmulq_f32 (a.v, b.v) }; }
+    BIDOO_DSP_INLINE F4 finite() const noexcept
+    {
+        const uint32x4_t ok = vcltq_f32 (vabsq_f32 (v), vdupq_n_f32 (3.4e38f));
+        return { vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (v), ok)) };
+    }
 #else
     float v[4];
     static BIDOO_DSP_INLINE F4 load (const float* p) noexcept { return { { p[0], p[1], p[2], p[3] } }; }
@@ -147,6 +170,8 @@ struct F4
     friend BIDOO_DSP_INLINE F4 operator+ (F4 a, F4 b) noexcept { return { { a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3] } }; }
     friend BIDOO_DSP_INLINE F4 operator- (F4 a, F4 b) noexcept { return { { a.v[0] - b.v[0], a.v[1] - b.v[1], a.v[2] - b.v[2], a.v[3] - b.v[3] } }; }
     friend BIDOO_DSP_INLINE F4 operator* (F4 a, F4 b) noexcept { return { { a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3] } }; }
+    BIDOO_DSP_INLINE F4 finite() const noexcept { return { { fin (v[0]), fin (v[1]), fin (v[2]), fin (v[3]) } }; }
+    static BIDOO_DSP_INLINE float fin (float x) noexcept { return std::fabs (x) < 3.4e38f ? x : 0.0f; }
 #endif
 };
 } // namespace iirhb_detail
@@ -158,6 +183,19 @@ struct IirHalfBandBank
 {
     static_assert (kLanes % 4 == 0 && N % 2 == 0);
 
+    // up() for the first stage of a processor, whose input comes from the caller: a NaN or an infinity
+    // reads as 0 and never enters the states. The later stages take what the stage before gave.
+    BIDOO_DSP_INLINE void upFinite (const float* c, const float* in, float* out0, float* out1) noexcept
+    {
+        using iirhb_detail::F4;
+        for (int j = 0; j < kLanes; j += 4)
+        {
+            F4 s0 = F4::load (in + j).finite(), s1 = s0;
+            run (c, j, s0, s1);
+            s0.store (out0 + j);
+            s1.store (out1 + j);
+        }
+    }
     BIDOO_DSP_INLINE void up (const float* c, const float* in, float* out0, float* out1) noexcept
     {
         using iirhb_detail::F4;
@@ -209,6 +247,43 @@ private:
     }
     alignas (16) float x[N][kLanes] {};
     alignas (16) float y[N][kLanes] {};
+};
+
+// The band limit of IirOversampler's nyquistStop (strong), per sample, for a processor that runs its own 2 x loop:
+// a 10th-order elliptic low pass at twice the base rate, 0.05 dB ripple to 0.463 of the base rate, 70 dB from 0.5
+// (the base Nyquist) up. A half-band is -6 dB at the base Nyquist whatever its order, so what the processing makes
+// just above it folds back near the top of the band; after this filter keeping one sample in two decimates (no
+// half-band needed). Coefficients: src/IirOversampler.cpp's NyquistStopDesign::make (5, 70) (b2 = b0), as float
+// constants (tests/SharedBlockTests.cpp "NyquistStop2x" checks the response). About 2.5 base-rate samples of delay.
+struct NyquistStop2x
+{
+    static constexpr int kSections = 5;
+    // b0 (= b2), b1, a1, a2 per section
+    static constexpr float k[kSections][4] = { { 0.876573799f, 0.00929004643f, -0.202354013f, 0.964791658f },
+                                               { 0.768007194f, 0.0823784493f, -0.25589456f, 0.874287397f },
+                                               { 0.560136175f, 0.208160132f, -0.389304987f, 0.717737469f },
+                                               { 0.289166619f, 0.276969384f, -0.615280223f, 0.470582844f },
+                                               { 0.103230025f, 0.187302023f, -0.837458196f, 0.231220269f } };
+    float s1[kSections] {}, s2[kSections] {};
+
+    void reset() noexcept
+    {
+        for (int i = 0; i < kSections; ++i)
+            s1[i] = s2[i] = 0.0f;
+    }
+
+    // one sample at twice the base rate (transposed direct form II)
+    BIDOO_DSP_INLINE float process (float x) noexcept
+    {
+        for (int i = 0; i < kSections; ++i)
+        {
+            const float y = k[i][0] * x + s1[i];
+            s1[i] = k[i][1] * x - k[i][2] * y + s2[i];
+            s2[i] = k[i][0] * x - k[i][3] * y;
+            x = y;
+        }
+        return x;
+    }
 };
 
 // One stream's up- and down-sampling for a factor of 1, 2 or 4: f (x) -> y runs `factor` times per
@@ -288,7 +363,7 @@ public:
             return;
         }
         alignas (16) float u0[kLanes], u1[kLanes];
-        up1.up (Stage1::c, in, u0, u1);
+        up1.upFinite (Stage1::c, in, u0, u1);
         if (factor == 2)
         {
             for (int j = 0; j < kLanes; ++j)

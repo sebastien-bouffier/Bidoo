@@ -12,6 +12,7 @@
 // a few milliseconds whenever it jumps, so slice edges never click.
 
 #include "EffectDefs.h"
+#include "../../core/Math.h"
 #include "../../core/Random.h"
 #include "../../delay/FractionalReads.h"
 #include "../../delay/GranularPitchShifter.h"
@@ -31,6 +32,7 @@
 #include "../../shaping/AdaaTanhTable.h"
 #include "../../synth/KaiserBlep.h"
 #include "../../time/Clock.h"
+#include <climits>
 #include <cstdint>
 #include <vector>
 
@@ -139,8 +141,25 @@ private:
 // ModDelayLine::readHermite's 4-point Hermite read, at an age given as a whole part and a fraction
 // (`whole` samples behind the newest one, then `frac` further): Delay's line holds seconds, and a
 // float age that long keeps too few bits of fraction for a gliding read.
-inline float hermiteAt (const bidoo::dsp::ModDelayLine& b, int whole, float frac)
+//
+// `fresh`: how many samples were pushed since the line was last forgotten (F-1009: a slot starting
+// from silence forgets its Delay line instead of zeroing megabytes in one block); older ones read 0.
+// Once `fresh` covers the whole line every sample is new and the plain reads are taken.
+inline float freshAt (const bidoo::dsp::ModDelayLine& b, int age, int fresh) { return age < fresh ? b.at (age) : 0.0f; }
+
+inline float hermiteAt (const bidoo::dsp::ModDelayLine& b, int whole, float frac, int fresh = INT_MAX)
 {
+    if (whole + 2 >= fresh)
+    {
+        if (whole == 0)
+            return freshAt (b, 0, fresh) + frac * (freshAt (b, 1, fresh) - freshAt (b, 0, fresh));
+        const float xm1 = freshAt (b, whole - 1, fresh), x0 = freshAt (b, whole, fresh),
+                    x1 = freshAt (b, whole + 1, fresh), x2 = freshAt (b, whole + 2, fresh);
+        const float c1 = 0.5f * (x1 - xm1);
+        const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+        const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+        return ((c3 * frac + c2) * frac + c1) * frac + x0;
+    }
     if (whole == 0) // under one sample: no newer sample to interpolate with
         return b.at (0) + frac * (b.at (1) - b.at (0));
     const float xm1 = b.at (whole - 1), x0 = b.at (whole), x1 = b.at (whole + 1), x2 = b.at (whole + 2);
@@ -162,11 +181,17 @@ struct FixedRead
             bidoo::dsp::lagrange6Weights (frac, h);
     }
 
-    float read (const bidoo::dsp::ModDelayLine& b) const
+    float read (const bidoo::dsp::ModDelayLine& b, int fresh = INT_MAX) const
     {
         if (whole < 2)
-            return hermiteAt (b, whole, frac);
+            return hermiteAt (b, whole, frac, fresh);
         float acc = 0.0f;
+        if (whole + 3 >= fresh)
+        {
+            for (int k = 0; k < 6; ++k)
+                acc += h[k] * freshAt (b, whole + k - 2, fresh);
+            return acc;
+        }
         for (int k = 0; k < 6; ++k)
             acc += h[k] * b.at (whole + k - 2);
         return acc;
@@ -188,6 +213,7 @@ class Effect
 public:
     void prepare (double sampleRate)
     {
+        sampleRate = safeSampleRate (sampleRate); // (F-1096)
         sr = sampleRate;
         xfSamples = jmax (8, (int) (sampleRate * 0.003));
         delayMax = (int) (sampleRate * 2.5); // Delay (up to 2 s), the comb filter, the flanger
@@ -214,6 +240,7 @@ public:
 #endif
         activeFx = Fx::Off;
         vocReady = false; // the vocoder's bands again at this rate
+        (void) bidoo::dsp::ResampleKernel::shared (bidoo::dsp::ResampleQuality::Fast); // readHistory's slow kernel, made here and not on the audio thread
         reset();
         clearTails();
         tailsDirty = tailsDue = 0; // the buffers were just made, empty
@@ -241,6 +268,7 @@ public:
         reset();
         clearTails();
         tailsDue |= kDelayTail | kTonalTail | kReverbTail | kPitchTail;
+        modPhase = 0.0; // Flanger, Phaser: their LFO from the start, as after prepare
         spectralKit.clear();
 #ifndef BIDOO_DSP_GLITCH_LITE
         spectral.clear();
@@ -362,7 +390,7 @@ public:
 #endif
             case Fx::Freeze: case Fx::Smear: case Fx::Scatter: case Fx::Spread:
             case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
-                return spectralKit.latencySamples(); // one frame
+                return spectralKit.latencySamples(); // a frame and a hop
             // no delay while the shift is 0: the shifter passes its input through
             case Fx::Pitch:     return std::abs (pitchSemitones (p)) > 0.01f ? (int) pitchGuide.latency() : 0;
             case Fx::Drive:
@@ -376,7 +404,7 @@ public:
 
     // A slot at rest: Texture keeps recording what comes in, so that the next block has something
     // to play; record only (Texture::listen: nothing is synthesised while nobody hears it). `base`
-    // is the slot's P1..P5 knobs. Pitch records too, so that its block is heard from the first sample.
+    // is the slot's P1..P5 knobs. Pitch records too, so that its block is heard one hop after its start.
     void listen (Fx fx, const float* base, const float* inL, const float* inR, int n)
     {
         if (fx == Fx::Pitch)
@@ -391,7 +419,7 @@ public:
             return;
         }
         if (isSpectralKit (fx))
-            return spectralKit.feed (inL, inR, n); // so that its block is heard from the first sample
+            return spectralKit.feed (inL, inR, n); // so that its block is heard one hop after its start
         spectralKit.forget();
 #ifdef BIDOO_DSP_GLITCH_LITE
         (void) base;
@@ -471,7 +499,7 @@ private:
     void clearTails()
     {
         tailsDue |= tailsDirty & ~kPitchTail; // Pitch's buffers hold what came in while the slot rested (listen)
-        delayTime = -1.0;
+        delayTime = delayReadAge = -1.0;
         toneL = toneR = 0.0f;
         svf.reset();
         patternFreq = -1.0f;
@@ -516,8 +544,7 @@ private:
             switch (t)
             {
                 case kDelayTail:
-                    for (auto& b : delayLine)
-                        b.clear();
+                    delayFresh = 0; // forgotten, not zeroed: the reads see silence past what came in since
                     break;
                 case kTonalTail:
                     for (auto& v : tonalLine)
@@ -544,12 +571,41 @@ private:
     // sample; faster (Tape's scratch, Grain's pitch up), band-limited for the speed it really moves
     // at, `step` (History::readFast: a sinc kernel on the decimated copy that fits), so neither the
     // interpolation's images nor what lies above sr / (2 step) fold back as inharmonic aliases.
+    // Slower than real time too (F-1011): Hermite's images of a slowed-down sound come back as
+    // audible inharmonic tones (a 5 kHz sine at half speed), so every read between samples goes
+    // through the kernel; a read on a sample exactly (1x from a whole position) stays the sample.
+    // Within the kernel's half width of the newest sample its newer taps would all read that one
+    // sample, so there Hermite takes over, crossfaded over one more half width. The slow reads use the
+    // 16-tap kernel (66 dB, against Hermite's 30 to 40), its phases blended once for both channels:
+    // 32 taps cost Tape half again its CPU.
     static void readHistory (const History& h, double pos, double rate, double step, int64_t now, float& a, float& b)
     {
         if (std::abs (rate) > 1.0)
+        {
             h.readFast (pos, step, now, a, b);
-        else
+            return;
+        }
+        if (pos == std::floor (pos))
+        {
             h.read (pos, now, a, b);
+            return;
+        }
+        const auto& slow = bidoo::dsp::ResampleKernel::shared (bidoo::dsp::ResampleQuality::Fast); // made in prepare
+        const double kEdge = slow.taps() / 2 + 2;
+        const double lag = (double) now - pos;
+        if (lag >= 2.0 * kEdge)
+        {
+            h.readKernelBlend (slow, pos, now, a, b);
+            return;
+        }
+        h.read (pos, now, a, b);
+        if (lag <= kEdge)
+            return;
+        float ka, kb;
+        h.readKernelBlend (slow, pos, now, ka, kb);
+        const float w = (float) ((lag - kEdge) / kEdge);
+        a += w * (ka - a);
+        b += w * (kb - b);
     }
 
     static float curved (float u, float curve) { return std::pow (jlimit (0.0f, 1.0f, u), std::pow (4.0f, (curve - 0.5f) * 2.0f)); }
@@ -1018,17 +1074,25 @@ private:
         for (int i = 0; i < n; ++i)
         {
             delayTime += glide * (target - delayTime);
-            // delayTime after the sample was written: delayTime - 1 behind the newest one
+            if (std::abs (target - delayTime) < 1.0e-6)
+                delayTime = target; // settled: the read's weights stay as they are
+            // delayTime after the sample was written: delayTime - 1 behind the newest one.
+            // 6-point Lagrange (F-1012): Hermite's high loss compounded on every pass of the feedback.
+            // Its weights are worked out again only while the time moves.
             const double age = delayTime - 1.0;
-            const auto whole = (int) age;
-            const float f = (float) (age - whole);
-            const float dl = hermiteAt (delayLine[0], whole, f), dr = hermiteAt (delayLine[1], whole, f);
+            if (age != delayReadAge)
+            {
+                delayRead = FixedRead (age);
+                delayReadAge = age;
+            }
+            const float dl = delayRead.read (delayLine[0], delayFresh), dr = delayRead.read (delayLine[1], delayFresh);
             toneL += tone * (dl - toneL);
             toneR += tone * (dr - toneR);
             const float fbL = mode == 1 ? toneR : toneL, fbR = mode == 1 ? toneL : toneR;
             const float sendL = mode == 1 ? 0.5f * (inL[i] + inR[i]) : inL[i];
             delayLine[0].push (sendL + fbL * feedback);
             delayLine[1].push ((mode == 1 ? 0.0f : inR[i]) + fbR * feedback);
+            delayPushed();
             l[i] = inL[i] + dl;
             r[i] = inR[i] + dr;
         }
@@ -1128,9 +1192,10 @@ private:
             float y[2];
             for (int ch = 0; ch < 2; ++ch)
             {
-                y[ch] = (ch == 0 ? inL[i] : inR[i]) + fb * tap.read (delayLine[ch]);
+                y[ch] = (ch == 0 ? inL[i] : inR[i]) + fb * tap.read (delayLine[ch], delayFresh);
                 delayLine[ch].push (y[ch]);
             }
+            delayPushed();
             l[i] = y[0] * level;
             r[i] = y[1] * level;
         }
@@ -1153,10 +1218,13 @@ private:
             {
                 const float lfo = std::sin ((float) (modPhase + (ch == 1 ? spread : 0.0f)) * Pi<float>::twoPi);
                 const double d = jlimit (2.0, (double) delayMax, (double) (centreMs + sweepMs * lfo) * 0.001 * sr);
-                const float delayed = delayLine[ch].readHermite ((float) (d - 1.0)); // d after the sample was written
+                const float age = (float) (d - 1.0); // d after the sample was written
+                const int whole = (int) age;
+                const float delayed = hermiteAt (delayLine[ch], whole, age - (float) whole, delayFresh);
                 delayLine[ch].push (ins[ch][i] + feedback * delayed);
                 outs[ch][i] = 0.7f * (ins[ch][i] + delayed);
             }
+            delayPushed();
             modPhase += rate / sr;
             modPhase -= std::floor (modPhase);
         }
@@ -1850,6 +1918,16 @@ private:
     int delayMax = 0; // the longest delay, samples (2.5 s)
     double combDelay = -1.0, combGlide = 0.004; // the comb's length now (samples; below 0: none yet), its glide per sample
     double delayTime = -1.0;
+    double delayReadAge = -1.0; // the age delayRead's weights are for
+    int delayFresh = INT_MAX;   // samples pushed into delayLine since it was forgotten (useTail)
+    void delayPushed()
+    {
+        if (delayFresh <= delayLine[0].maxDelay() + 4) // past the line's length: every sample is new
+            ++delayFresh;
+        else
+            delayFresh = INT_MAX;
+    }
+    FixedRead delayRead;
     Svf svf;
     Svf dualSvf[4]; // the HP+LP types: HP, LP, and the second HP and LP of 24 dB
     int dualSections = 0;     // of dualSvf, run by the last block

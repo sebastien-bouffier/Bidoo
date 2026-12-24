@@ -30,6 +30,7 @@ public:
 
     void prepare (double sampleRate)
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate;
         for (auto& l : lines)
             l.prepare ((int) (0.12 * sr));
@@ -60,6 +61,7 @@ public:
         modelValid = false;
         freezeAmt = 0.0f;
         idle.reset();
+        idle.quiet = idle.holdSamples; // a fresh or reset reverb is empty: at rest from the first block (F-1277)
     }
 
     void process (const float* inL, const float* inR, float* outL, float* outR, int n, const FdnReverbParams& p)
@@ -306,7 +308,7 @@ private:
             coefDirty = true;
         }
         side = (float) std::clamp (p.width, 0.0, 1.0);
-        lateGain = (float) (kTrim * std::pow (std::max (0.1, t1k), 0.0));
+        lateGain = (float) kTrim; // (kTrim x t1k^0: no power per update)
 
         const float aF = first ? 1.0f : 1.0f - (float) std::exp (-len / (0.08 * sr));
         const float freezeT = p.freeze ? 1.0f : 0.0f;

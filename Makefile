@@ -5,7 +5,7 @@ DISTRIBUTABLES += $(wildcard LICENSE*) res presets
 DISTRIBUTABLES += src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt $(wildcard src/dep/signalsmith/*/LICENSE.txt) \
 	src/dep/minimp3/LICENSE src/dep/faad2/COPYING src/dep/resampler/license.txt
 
-FLAGS += -Idep/include -I./src/dep/dr_wav -I./src/dep/filters -I./src/dep/minimp3 -I./src/dep/lodepng -I./src/dep/bidoo-dsp/third_party/pffft -I./src/dep/signalsmith -I./src/dep/resampler -I./src/dep
+FLAGS += -Idep/include -I./src/dep/bidoo-dsp -I./src/dep/dr_wav -I./src/dep/filters -I./src/dep/minimp3 -I./src/dep/lodepng -I./src/dep/bidoo-dsp/third_party/pffft -I./src/dep/signalsmith -I./src/dep/resampler -I./src/dep
 
 SOURCES = $(wildcard src/*.cpp src/dep/filters/*.cpp src/dep/lodepng/*.cpp src/dep/resampler/*.cpp src/dep/*.cpp src/dep/faad2/libfaad/*.c) src/dep/stb_vorbis/stb_vorbis_impl.c
 SOURCES := $(filter-out src/dep/resampler/main.cpp src/dep/resampler/StopWatch.cpp src/dep/lodepng/pngdetail.cpp src/dep/lodepng/lodepng_util.cpp, $(SOURCES))

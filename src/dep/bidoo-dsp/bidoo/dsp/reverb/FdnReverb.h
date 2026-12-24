@@ -48,6 +48,7 @@ public:
 
     void prepare (double sampleRate)
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate;
         fdn.prepare (sr, 175.0, 12.0);
         const float msToS = (float) (sr * 0.001);
@@ -163,6 +164,7 @@ private:
             for (int k = 0; k < kPoints; ++k)
                 modelLogT[(size_t) k] = std::log (model.timeAt (pointFreq[(size_t) k]));
             modelT1k = model.timeAt (1000.0);
+            modelLateGain = (float) (kTrim * std::pow (std::max (0.1, modelT1k), -0.15));
         }
 
         // line lengths: geometric spread between lmin and lmax, interleaved between the blocks;
@@ -171,10 +173,17 @@ private:
         const double stretch = 1.0 + 2.0 * std::max (0.0, 1.0 - space / 0.3);
         ratio *= stretch;
         float tgtLen[kLines];
+        static const std::array<double, kLines> rankJitter = [] // the sines of the length spread: the same at every update
+        {
+            std::array<double, kLines> t {};
+            for (int j = 0; j < kLines; ++j)
+                t[(size_t) j] = 0.45 * std::sin (1.7 * j + 0.3);
+            return t;
+        }();
         for (int j = 0; j < kLines; ++j)
         {
             const int rank = (j < 8) ? 2 * j : 2 * (j - 8) + 1;
-            const double u = ((double) rank + 0.45 * std::sin (1.7 * j + 0.3)) / (kLines - 0.5);
+            const double u = ((double) rank + rankJitter[(size_t) j]) / (kLines - 0.5);
             tgtLen[j] = (float) (lmin * std::pow (ratio, std::clamp (u, 0.0, 1.0)) * msToS);
         }
         fdn.setLengthTargets (tgtLen);
@@ -210,10 +219,11 @@ private:
 
         // the two blocks cross-feed a little (two separate halves would each have half the modal density)
         const double theta = 0.5;
-        cosT = (float) std::cos (theta);
-        sinT = (float) std::sin (theta);
+        static const float cosTheta = (float) std::cos (theta), sinTheta = (float) std::sin (theta); // theta is a constant
+        cosT = cosTheta;
+        sinT = sinTheta;
         side = (float) std::clamp (p.width, 0.0, 1.0);
-        lateGain = (float) (kTrim * std::pow (std::max (0.1, modelT1k), -0.15));
+        lateGain = modelLateGain;
 
         // freeze
         const float aF = first ? 1.0f : 1.0f - (float) std::exp (-len / (0.08 * sr));
@@ -288,6 +298,7 @@ private:
     std::array<std::array<GlideAllpass, 4>, 2> diff;
     std::array<double, kPoints> logT {}, pointFreq {}, modelLogT {};
     double modelT1k = 1.0, cachedTime = 0.0, cachedBrightness = 0.0;
+    float modelLateGain = 0.0f; // kTrim * modelT1k^-0.15, with the model
     float glide = 0.0f, diffG = 0.55f, inCoef = 0.0f, inLp[2] {}, modDepth = 0.0f, modDepthT = 0.0f, lastFitMod = -1.0f;
     float cosT = 0.7f, sinT = 0.7f, side = 1.0f, lateGain = 0.5f, freezeAmt = 0.0f, lastFreeze = -1.0f;
     IdleGate idle;

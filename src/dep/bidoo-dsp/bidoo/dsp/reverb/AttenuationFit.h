@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp::reverb
 {
@@ -61,6 +62,7 @@ public:
 
     void prepare (double sampleRate)
     {
+        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         sr = sampleRate;
         // up to near Nyquist: nothing above the grid would hold the filters down otherwise
         const double fTop = 0.46 * sr;

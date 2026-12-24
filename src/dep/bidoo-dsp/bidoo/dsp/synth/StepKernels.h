@@ -136,6 +136,16 @@ public:
     int taps() const noexcept { return wide; }
     int phases() const noexcept { return nPhases; }
 
+    // The pitch-up sets SampleResampler takes when its build() is given none (F-1020: Potion, FadaBox and Chourmo
+    // read pitched-up samples with Good and Fast and folded just under Nyquist between steps 1 and 1.22 / 1.34).
+    // Good: 48 taps, 80 dB, 64 phases (Sounaire's, F-079); Fast: 24 taps, 60 dB, 64 phases (about the cost of
+    // Fast's 16 taps + the phase blend). Best: 64 taps, 100 dB, 64 phases (F-1136). Built once, off the audio thread.
+    static const StepKernels& defaultUp (ResampleQuality q)
+    {
+        static const StepKernels good (48, 80.0, 64), fast (24, 60.0, 64), best (64, 100.0, 64);
+        return q == ResampleQuality::Fast ? fast : q == ResampleQuality::Best ? best : good;
+    }
+
     // Where a decimated copy's half-band transition starts (0.41 of its rate): the stopband of the
     // reads from it starts there at the latest.
     static double levelStop()

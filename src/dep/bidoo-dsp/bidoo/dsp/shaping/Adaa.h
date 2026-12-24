@@ -34,7 +34,7 @@ struct AdaaState
     double x1 { 0.0 }, x2 { 0.0 }; // the last two inputs
     double d1 { 0.0 };             // D[n-1] (2nd order)
     double fx1 { 0.0 };            // F1(x1) (1st order) or F2(x1) (2nd order), so it runs once a sample
-    double primed { 0.0 };         // 1 once fx1 is set (a double: no padding); clear it when the curve changes
+    double primed { 0.0 };         // 1 once fx1 (and d1) are set from x1, x2 (a double: no padding); clear it when the curve changes
 
     void reset() { *this = AdaaState {}; }
 
@@ -74,7 +74,12 @@ BIDOO_DSP_INLINE double adaa (AdaaState& s, double x, int order, const Curve& cu
     {
         if (s.primed == 0.0)
         {
+            // D[n-1] from the stored history too: 0 would be wrong for a curve with F1(0) != 0
+            // (a click on the first sample of a voice, or when the curve changes).
             s.fx1 = curve.F2 (s.x1);
+            const double dx0 = s.x1 - s.x2;
+            s.d1 = std::fabs (dx0) > adaaTolerance (s.x1) ? (s.fx1 - curve.F2 (s.x2)) / dx0
+                                                           : curve.F1 (0.5 * (s.x1 + s.x2));
             s.primed = 1.0;
         }
         const double f2 = curve.F2 (x);

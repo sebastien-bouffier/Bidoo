@@ -1,7 +1,7 @@
 #pragma once
 
 // SincDelayLine: a circular delay line with windowed-sinc fractional reads, from Retour. 16 taps,
-// 512 phases (linearly interpolated between phases), Kaiser window, flat to about 18 kHz at 44.1 kHz,
+// 512 phases (linearly interpolated between phases), Kaiser window, flat to about 16 kHz at 44.1 kHz,
 // so repeats don't darken with every pass through a feedback loop and modulated times don't add
 // grit (a 4-point cubic lost 3.5 dB at 15 kHz per pass). The shortest delay is kMinDelay (the
 // sinc reaches that many samples either side); a delay of d is the sample written d samples ago
@@ -67,7 +67,7 @@ inline float symmetricDot (const float* c, const float* h, int half, int n, floa
 // A filter's frequency multiplier for one channel from its pan (-1..1): negative moves the left
 
 //  Windowed-sinc fractional reads: 16 taps, 512 phases (linearly interpolated between phases).
-//  Flat to about 18 kHz at 44.1 kHz, so repeats don't darken with every pass through the loop
+//  Flat to about 16 kHz at 44.1 kHz, so repeats don't darken with every pass through the loop
 //  and modulated times don't add grit (a 4-point cubic lost 3.5 dB at 15 kHz per pass).
 // ---------------------------------------------------------------------------------------------
 struct SincTable
@@ -138,9 +138,10 @@ public:
     void reset() { std::fill (buf.begin(), buf.end(), 0.0f); }
     int size() const { return mask + 1; }
 
+    // A NaN or infinite sample is written as 0: in a feedback loop it would come round for good (F-1096).
     void write (float x)
     {
-        buf[(size_t) w] = x;
+        buf[(size_t) w] = std::isfinite (x) ? x : 0.0f;
         w = (w + 1) & mask;
     }
 
@@ -156,7 +157,9 @@ public:
 
     void locate (float d, Spot& s) const
     {
-        d = std::clamp (d, kMinDelay, (float) (mask - SincTable::kTaps - 2));
+        // min (max) maps a NaN delay to the shortest (std::clamp lets it through, and its cast would index
+        // the sinc table out of bounds) (F-1096)
+        d = std::min (std::max (kMinDelay, d), (float) (mask - SincTable::kTaps - 2));
         const int di = (int) d;
         const float pf = (d - (float) di) * (float) SincTable::kPhases;
         const int pi = std::min ((int) pf, SincTable::kPhases - 1);
@@ -280,7 +283,7 @@ public:
 
     float readLinear (float d) const
     {
-        d = std::clamp (d, 1.0f, (float) (mask - 1));
+        d = std::min (std::max (1.0f, d), (float) (mask - 1)); // a NaN delay reads 1 (F-1096)
         const int di = (int) d;
         const float t = d - (float) di;
         const float a = buf[(size_t) ((w - di) & mask)], b = buf[(size_t) ((w - di - 1) & mask)];

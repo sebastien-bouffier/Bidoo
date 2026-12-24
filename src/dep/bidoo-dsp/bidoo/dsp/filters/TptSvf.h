@@ -85,8 +85,12 @@ class TptSvf
 public:
     using Out = TptSvfOut<T>;
 
+    // A NaN or an infinite g or k is ignored (the last coefficients hold): a bad coefficient would
+    // poison the states for good (F-1096).
     void setCoefficients (T newG, T newK) noexcept
     {
+        if (! (std::isfinite (newG) && std::isfinite (newK)))
+            return;
         g = newG;
         k = newK;
         a1 = (T) 1 / ((T) 1 + g * (g + k));
@@ -94,16 +98,20 @@ public:
         a3 = g * a2;
     }
 
-    // Cutoff in Hz (clamped to 1 Hz .. 0.4999 fs), Q > 0 (0.7071 = Butterworth).
+    // Cutoff in Hz (clamped to 1 Hz .. 0.4999 fs), Q > 0 (0.7071 = Butterworth). A NaN or an
+    // infinite cutoff, Q or rate is ignored: the last coefficients hold.
     void set (double cutoffHz, double q, double sampleRate) noexcept
     {
+        if (! (std::isfinite (cutoffHz) && std::isfinite (q) && std::isfinite (sampleRate) && sampleRate > 0.0))
+            return;
         const double f = clamp (cutoffHz, 1.0, 0.4999 * sampleRate);
         setCoefficients ((T) std::tan (kPi * f / sampleRate), (T) (1.0 / std::max (q, 1.0e-3)));
     }
 
     void reset() noexcept { ic1 = ic2 = (T) 0; }
 
-    BIDOO_DSP_INLINE Out process (T x) noexcept { return tptSvfStep (ic1, ic2, x, a1, a2, a3, k); }
+    // A NaN or an infinity at the input would stay in the states for ever: it reads as silence.
+    BIDOO_DSP_INLINE Out process (T x) noexcept { return tptSvfStep (ic1, ic2, std::isfinite (x) ? x : (T) 0, a1, a2, a3, k); }
 
     BIDOO_DSP_INLINE T lowPass (T x) noexcept { return process (x).lp; }
     BIDOO_DSP_INLINE T highPass (T x) noexcept { return process (x).hp; }

@@ -60,6 +60,9 @@ public:
     // long (at least 256 samples). Builds the StepKernels when there are copies.
     void prepare (double sampleRate, double seconds, int decimatedCopies = 0)
     {
+        sampleRate = safeSampleRate (sampleRate); // (F-1096)
+        if (! std::isfinite (seconds)) // an infinite length would never end the loop below (F-1096)
+            seconds = 0.0;
         size_t size = 1;
         while ((double) size < sampleRate * seconds)
             size <<= 1;
@@ -169,7 +172,7 @@ public:
     {
         const auto& lv = levels[0];
         const double oldest = (double) (newest - (lv.mask - 4));
-        pos = std::clamp (pos, oldest, (double) newest);
+        pos = std::min (std::max (oldest, pos), (double) newest); // a NaN position reads the oldest, not cast (F-1096)
         const auto i = (int64_t) std::floor (pos);
         const float f = (float) (pos - (double) i);
         if (i - 1 >= lv.floor) // nothing forgotten under the four taps: the plain reads
@@ -191,7 +194,7 @@ public:
         const auto mask = lv.mask;
         const int taps = k.taps();
         const double oldest = (double) (newest - (mask - taps - 4));
-        pos = std::clamp (pos, oldest, (double) newest);
+        pos = std::min (std::max (oldest, pos), (double) newest); // a NaN position reads the oldest, not cast (F-1096)
         const auto w = kernel_read_detail::locate (k, pos);
         float s0, s1;
         const int64_t start = w.first & mask;
@@ -215,6 +218,31 @@ public:
         r = s0 + (s1 - s0) * w.frac;
     }
 
+    // readKernel with the kernel's two phases blended once for both channels (blendDot2): half
+    // the multiplies of dot2 per channel, rounded differently (within 1e-6 of readKernel). For a
+    // reader whose sound has no older readKernel to match bit for bit (Mangle's slowed-down reads).
+    void readKernelBlend (const ResampleKernel& k, double pos, int64_t newest, float& l, float& r) const
+    {
+        const auto& lv = levels[0];
+        const auto mask = lv.mask;
+        const int taps = k.taps();
+        const double oldest = (double) (newest - (mask - taps - 4));
+        pos = std::clamp (pos, oldest, (double) newest);
+        const auto w = kernel_read_detail::locate (k, pos);
+        const int64_t start = w.first & mask;
+        if (w.first + taps - 1 <= newest && start + taps <= mask + 1 && w.first >= lv.floor)
+        {
+            step_kernels_detail::blendDot2 (w.a, w.b, w.frac, lv.data[0].data() + start, lv.data[1].data() + start, taps, l, r);
+            return;
+        }
+        float tmp[2][64];
+        for (int j = 0; j < taps; ++j)
+        {
+            tmp[0][j] = at (lv, lv.data[0], w.first + j, newest);
+            tmp[1][j] = at (lv, lv.data[1], w.first + j, newest);
+        }
+        step_kernels_detail::blendDot2 (w.a, w.b, w.frac, tmp[0], tmp[1], taps, l, r);
+    }
     // A read head moving `step` counters per sample (either way), band-limited for it: the copy and
     // the kernel for |step| (see the top of the file). Without decimated copies it is readKernel
     // with the Good kernel.
@@ -226,6 +254,8 @@ public:
             return;
         }
         static constexpr double scale[kMaxCopies + 1] = { 1.0, 0.5, 0.25, 0.125 };
+        if (! (std::abs (pos) < 1.0e15)) // a NaN, infinite or huge position is not cast below: the newest (F-1096)
+            pos = (double) newest;
         double s = std::abs (step);
         int k = 0;
         while (s > StepKernels::kTop && k + 1 < levelCount)
@@ -340,7 +370,7 @@ private:
         constexpr int phases = StepKernels::kPhases;
         const auto mask = lv.mask;
         const double oldest = (double) (newest - (mask - taps - 4));
-        pos = std::clamp (pos, oldest, (double) newest);
+        pos = std::min (std::max (oldest, pos), (double) newest); // a NaN position reads the oldest, not cast (F-1096)
         // kernel_read_detail::locate
         const double fl = std::floor (pos);
         const int64_t i = (int64_t) fl;
@@ -435,8 +465,13 @@ class CrossfadeTap
 public:
     void reset() { valid = false; xf = 0; }
 
+    // A NaN or infinite position or rate is ignored, the last one holds: `pos += rate` would keep it (F-1096).
     void jump (double newPos, double newRate, int crossfade)
     {
+        if (! std::isfinite (newPos))
+            newPos = pos;
+        if (! std::isfinite (newRate))
+            newRate = rate;
         if (valid && crossfade > 0)
         {
             oldPos = pos;

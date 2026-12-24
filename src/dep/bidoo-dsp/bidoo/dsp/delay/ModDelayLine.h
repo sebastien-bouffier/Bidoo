@@ -11,6 +11,8 @@
 
 #include "../core/Inline.h"
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <vector>
 
 namespace bidoo::dsp
@@ -30,18 +32,28 @@ public:
     }
 
     void clear() noexcept { std::fill (buffer.begin(), buffer.end(), 0.0f); }
+    // clear() in parts: zeroes up to `count` samples from `from`, returns how many (a reset spread over calls)
+    size_t clearPart (size_t from, size_t count) noexcept
+    {
+        if (from >= buffer.size())
+            return 0;
+        count = std::min (count, buffer.size() - from);
+        std::fill_n (buffer.begin() + (std::ptrdiff_t) from, count, 0.0f);
+        return count;
+    }
+    size_t length() const noexcept { return buffer.size(); }
 
     BIDOO_DSP_INLINE void push (float x) noexcept
     {
         writePos = (writePos + 1) & mask;
-        buffer[(size_t) writePos] = x;
+        buffer[(size_t) writePos] = std::isfinite (x) ? x : 0.0f; // a NaN in a feedback loop would stay (F-1096)
     }
 
     BIDOO_DSP_INLINE float at (int age) const noexcept { return buffer[(size_t) ((writePos - age) & mask)]; }
 
     BIDOO_DSP_INLINE float readLinear (float delay) const noexcept
     {
-        delay = std::clamp (delay, 0.0f, (float) (mask - 4));
+        delay = std::min (std::max (0.0f, delay), (float) (mask - 4)); // a NaN delay reads 0, not cast (F-1096)
         const int i = (int) delay;
         const float f = delay - (float) i;
         return at (i) + f * (at (i + 1) - at (i));
@@ -49,7 +61,7 @@ public:
 
     BIDOO_DSP_INLINE float readHermite (float delay) const noexcept
     {
-        delay = std::clamp (delay, 0.0f, (float) (mask - 4));
+        delay = std::min (std::max (0.0f, delay), (float) (mask - 4)); // a NaN delay reads 0, not cast (F-1096)
         const int i = (int) delay;
         const float f = delay - (float) i;
         if (i == 0) // under one sample: no newer sample to interpolate with, so stay linear
