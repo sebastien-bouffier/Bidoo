@@ -1,8 +1,9 @@
 // Every Bidoo module in Rack's own engine, without a window: run with random knobs and random signals on every input
 // (mono and polyphonic, audio, gates, CV), the patch data round trip (toJson, fromJson, toJson again: the same), and
-// damaged patch data (each key of the module's data missing, null, of the wrong type, huge or negative), each loaded
-// into a fresh module that then runs. A crash stops the program; its last line names the module and the step.
-// Outputs must stay finite and under 50 V.
+// damaged patch data (each key of the module's data missing, null, of the wrong type, huge or negative, also with the
+// data's switches on), each loaded into a fresh module that then runs. A crash stops the program; its last line names
+// the module and the step. Outputs must stay finite and under 50 V. Some modules have checks of their own (cOPIA's
+// old patches, fREIN's tape).
 //
 // Build (MSYS2 MINGW64 or with C:/msys64/mingw64/bin on PATH), from the plugin folder:
 //   g++ -std=c++17 -O1 -I G:/Rack-SDK/include -I G:/Rack-SDK/dep/include tools/tests/module_harness.cpp
@@ -324,7 +325,96 @@ static void damaged(plugin::Model *model) {
 		json_object_set_new(d, k.c_str(), json_string("garbage"));
 	loadDamaged(model, d, "every key a string");
 	json_decref(d);
+	// the data's switches (its false booleans) on, then each other key damaged: a key a switch makes the module read
+	// (cANARd's fileName, read when inPatch is true)
+	json_t *on = json_deep_copy(data);
+	bool flipped = false;
+	for (const std::string &k : keys)
+		if (json_is_false(json_object_get(on, k.c_str()))) {
+			json_object_set_new(on, k.c_str(), json_true());
+			flipped = true;
+		}
+	if (flipped)
+		for (const std::string &k : keys) {
+			if (json_is_true(json_object_get(on, k.c_str())))
+				continue;
+			const std::pair<const char *, json_t *> variants[] = {
+				{"missing", NULL}, {"null", json_null()}, {"2^31-1", json_integer(2147483647)}, {"true", json_true()},
+				{"[]", json_array()}, {"{}", json_object()},
+			};
+			for (auto &v : variants) {
+				json_t *dd = json_deep_copy(on);
+				if (v.second)
+					json_object_set_new(dd, k.c_str(), v.second);
+				else
+					json_object_del(dd, k.c_str());
+				loadDamaged(model, dd, std::string("switches on, data.") + k + " " + v.first);
+				json_decref(dd);
+			}
+		}
+	json_decref(on);
 	json_decref(data);
+}
+
+// fREIN's tape: what a break or a start plays comes only from what it recorded since. Each check first runs a
+// whole break and start on a loud input, which leaves 5 V on the tape, then plays silence: every output of the
+// next break must be exactly 0. (a) the next break's first milliseconds, whose interpolation read ahead of the
+// write head into the old run (F-1560); (b) a second channel that arrives during the next break, whose tape was
+// read where this break never recorded it.
+static void freinTape(plugin::Model *model) {
+	step("FREIN", "tape: nothing from the run before");
+	enum { TRIG_INPUT = 1, START_INPUT = 2, INPUT = 0, SPEED_PARAM = 2 };
+	const float sr = APP->engine->getSampleRate();
+	for (int arrive = 0; arrive < 2; arrive++) {
+		engine::Module *m = fresh(model);
+		m->params[SPEED_PARAM].setValue(0.5f);   // 0.5 s breaks and starts
+		engine::Input &in = m->inputs[INPUT], &trig = m->inputs[TRIG_INPUT], &start = m->inputs[START_INPUT];
+		trig.channels = start.channels = 1;
+		engine::Module::ProcessArgs args;
+		args.sampleRate = sr;
+		args.sampleTime = 1.f / sr;
+		float worst = 0.f;
+		int worstAt = -1, worstChannel = 0;
+		// `channels` from frame `from` on, one before
+		auto runFor = [&](float seconds, int channels, float volts, bool check, int from) {
+			const int n = (int)(seconds * sr);
+			for (int i = 0; i < n; i++) {
+				const int c = i >= from ? channels : 1;
+				in.channels = c;
+				for (int k = 0; k < c; k++)
+					in.setVoltage(volts, k);
+				args.frame = frame++;
+				m->process(args);
+				trig.setVoltage(0.f);
+				start.setVoltage(0.f);
+				if (check)
+					for (int k = 0; k < m->outputs[0].getChannels(); k++)
+						if (std::fabs(m->outputs[0].getVoltage(k)) > worst) {
+							worst = std::fabs(m->outputs[0].getVoltage(k));
+							worstAt = i;
+							worstChannel = k;
+						}
+			}
+		};
+		// a loud run on 2 channels: break, stopped, start, back to the input (the triggers low first: Rack's Schmitt
+		// triggers start high)
+		runFor(0.01f, 2, 5.f, false, 0);
+		trig.setVoltage(10.f);
+		runFor(0.6f, 2, 5.f, false, 0);
+		const bool stopped = m->lights[0].getBrightness() == 1.f;   // red: stopped
+		start.setVoltage(10.f);
+		runFor(0.7f, 2, 5.f, false, 0);
+		if (!stopped || m->lights[1].getBrightness() != 1.f)        // green: playing the input again
+			FAIL("FREIN: the loud break and start did not run");
+		// silence on 1 channel, then a break; (b) a second channel arrives 0.1 s into it
+		runFor(0.1f, 1, 0.f, false, 0);
+		trig.setVoltage(10.f);
+		runFor(0.4f, arrive ? 2 : 1, 0.f, true, arrive ? (int)(0.1f * sr) : 0);
+		if (worst > 1e-6f)
+			FAIL("FREIN: %s: the break plays %g V of the run before (channel %d, %.2f ms into it)",
+				arrive ? "a channel added during a break" : "silence on the input", worst, worstChannel + 1, 1000.f * worstAt / sr);
+		drop(m);
+	}
 }
 
 // A cOPIA patch saved before Drive got eight curves and Filter ten types keeps its choices: each is stored as
@@ -411,6 +501,8 @@ int main(int argc, char **argv) {
 		roundTrip(model);
 		if (model->slug == "COPIA")
 			copiaOldPatch(model);
+		if (model->slug == "FREIN")
+			freinTape(model);
 		damaged(model);
 	}
 	std::printf("%d modules, %d failures\n", models, failures);

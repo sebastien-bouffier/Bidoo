@@ -1,6 +1,9 @@
 ### v2.7.24 (28/12/2026)
 Fixes
 - mIXeTTe and aCiDe: the ladder filter no longer starts again from rest when its oversampling changes (mIXeTTe's ladder option switched while a ladder plays, aCiDe at a note that moves it between 2 x and 4 x). For about a quarter second it answered as a fresh filter: in mIXeTTe a burst of what it holds back, up to 60 dB over it; in aCiDe a note's start 26 to 33 dB off its sound (46 to 49 dB now). It now plays on from where it was, and costs half the CPU, same sound (bidoo-dsp's DiodeLadder: 62 -> 30 ns per step).
+- cANARd: a patch whose sample is saved in it but whose sample name is damaged (not text) no longer crashes Rack as it loads; the sample loads, without its name.
+- fREIN: a break or a start no longer begins with a faint echo of the one before (0.2 V of a 5 V signal, its first few milliseconds), and a polyphonic channel that arrives during a break starts from silence instead of playing what an earlier run left on the tape (up to 5 V). The tape is now read on what each channel recorded since the break or start only.
+- zOù MAï, enCORE and their expanders: the small lit buttons draw VCV's bezel from Rack itself instead of a copy shipped in the plugin, same look; the plugin no longer ships VCV's PJ301M jack drawing either, which nothing used. HCTIP's pitch shifter source now carries the notice of Stephan M. Bernsee's smbPitchShift it is derived from (Wide Open License), and antN's menu and the README show FAAD2's copyright message: Code from FAAD2 is copyright (c) Nero AG, www.nero.com.
 Saved patches and presets load as before.
 
 ### v2.7.23 (28/12/2026)

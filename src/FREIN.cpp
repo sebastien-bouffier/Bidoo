@@ -43,6 +43,9 @@ struct FREIN : BidooModule {
 	// longest time (3 s), so 1.5 s of tape is enough
 	std::vector<float> tape[PORT_MAX_CHANNELS];
 	int tapeSize = 1;
+	// the first tape position channel c recorded since the break or start: 0, or where it arrived (F-1560)
+	long long from[PORT_MAX_CHANNELS] = {};
+	int lastChannels = 0;
 	// Every change of state (a break or a start, even in the middle of one)
 	// crossfades over 5 ms from the last output.
 	State lastState = PLAY;
@@ -77,12 +80,15 @@ struct FREIN : BidooModule {
 		resize(e.sampleRate);
 	}
 
-	// 4-point Hermite on the tape (varispeed).
+	// 4-point Hermite on the tape (varispeed), on what channel c recorded since the break or start only (F-1560):
+	// before it, silence; past the write head (written, recorded this frame), its newest sample. What the tape held
+	// there is an older run's.
 	float read(int c, double pos) const {
 		long long i = (long long)pos;
 		float f = (float)(pos - (double)i);
 		const std::vector<float> &t = tape[c];
-		return sampleread::hermite(t[(i + tapeSize - 1) % tapeSize], t[i % tapeSize], t[(i + 1) % tapeSize], t[(i + 2) % tapeSize], f);
+		auto at = [&](long long j) { return j < from[c] ? 0.f : t[std::min(j, written) % tapeSize]; };
+		return sampleread::hermite(at(i - 1), at(i), at(i + 1), at(i + 2), f);
 	}
 
 	void process(const ProcessArgs &args) override {
@@ -106,6 +112,15 @@ struct FREIN : BidooModule {
 		}
 
 		int channels = std::max(1, inputs[INPUT].getChannels());
+		// a channel that arrives starts from silence: nothing of it on the tape before now, nothing to crossfade from
+		for (int c = lastChannels; c < channels; c++) {
+			from[c] = written;
+			held[c] = lastOut[c] = 0.f;
+		}
+		lastChannels = channels;
+		if (restarted)
+			for (int c = 0; c < channels; c++)
+				from[c] = 0;
 		if (restarted || state != lastState) {
 			for (int c = 0; c < channels; c++)
 				held[c] = lastOut[c];
