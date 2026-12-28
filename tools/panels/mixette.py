@@ -1,0 +1,130 @@
+# mIXeTTe's panel (44 HP): sixteen strips and the master. The picture: a kitchen blender, stretched over the panel and melted.
+# Every position below is the same in src/MIXETTE.cpp.
+import os
+import re
+import panel_kit as k
+
+PW = 660
+K = k.K
+W = PW * K
+TRACKS = 16
+SMALL = 6.5                         # the strips' labels: 30 px a strip can't hold the theme's 7.5
+MASTER = 7                          # the master's knob labels: 41 px a column can't hold the theme's 8.5
+CAPTION = 6                         # the master's jack captions: five or six jacks in 154 px
+
+# ---- the strips: one column each, everything on the strip's centre line but the jacks and the fader
+STRIPS_W = 500                      # strips at k.col(i, 16, 500) = 25 + 30 i
+# The title is centred on the panel, 5 px from strip 11's line and 4 px from its B: the strips' grid can't move
+# and neither can the title, so `make_all.py --align` names those five pairs. They are 50 px apart in height.
+SCREEN_H = 24                       # the tracks' screen: one cell a strip
+FILTER_Y = 82
+TO_FILTER_LABEL = -15               # a small knob under a 24 px screen: the theme's 18 would touch the screen
+TO_AUX_LABEL = 21
+TO_AUX, AUX_PITCH = 33, 20
+TO_PAN_LABEL = 89                   # the pan's trimpot is 12 px under it, as the first aux is under AUX
+TO_AB_LABEL = 117                   # A and B over the two ends of the assign switch
+AB_STEP = 9
+# the two jacks share one row-high box with the track's number, so they can't sit on the master's jack row
+TO_JACK, JACK_PITCH, JACK_RIGHT = 253, 16, 3
+
+# ---- the master: three families of columns over one span, so no two labels come close without sharing a line
+MASTER_LEFT, MASTER_W = 496, 154
+MASTER_SCREEN_H = 40
+def jack_x(i): return MASTER_LEFT + MASTER_W * (i + 0.5) / 5            # five jacks across the span
+# The CV row has six jacks between the outer columns, 2 px between two rings. Its second, fourth and fifth captions
+# come 4, 2 and 4 px from PRE's, SEND's and the returns' L columns: a 22.5 px jack can't stand on the buses' seven
+# columns, 20.5 px apart, so `make_all.py --align` names those three pairs too. They are 75 px apart in height.
+def cv_x(i): return jack_x(0) + (jack_x(4) - jack_x(0)) * i / 5
+KNOB_STEP = (jack_x(4) - jack_x(0)) / 3
+def knob_x(i): return jack_x(0) + KNOB_STEP * i                         # four knobs between the outer jacks
+def aux_x(i): return jack_x(0) + KNOB_STEP * i / 2                      # seven: the knobs' columns and their middles
+KNOB_ROW, KNOB_ROW_PITCH = 104, 42
+CROSSFADER_Y = 175
+XFADE_AB_Y = CROSSFADER_Y + 3       # the crossfader's A and B, at its two ends
+AUX_BOX_BOTTOM = k.SECOND_TOP - k.BOX_GAP
+AUX_BOX_H = 77
+AUX_ROW_PITCH = 19.5
+AUX_LAST_ROW = AUX_BOX_BOTTOM - 11  # the lowest tiny jack, 3.5 px above the box's edge
+# baselines under the box's top: SEND and RETURN on the strips' A and B baseline, then L R PRE LEVEL
+AUX_HEADER, AUX_LETTERS = FILTER_Y + TO_AB_LABEL - (AUX_BOX_BOTTOM - AUX_BOX_H), 15.5
+AUX = ('#2A5775', '#02C39A', '#FFE900')     # BLUE_BIDOO, GREEN_BIDOO, YELLOW_BIDOO: the three buses
+# the buses' dots keep their colours in Dark and Black: nothing here is the pure black, white or red the themes repaint
+DOT_EDGE, DOT_DIGIT = '#404040', ('#FEFEFE', '#101010', '#101010')
+
+def picture():
+    # traced from a public-domain (CC0) drawing: mixette_parts.svg names its source
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mixette_parts.svg'), encoding='utf-8') as f:
+        return re.search(r'<svg[^>]*>(.*)</svg>', f.read(), re.S).group(1)
+
+def line(x0, y0, x1, y1, col, width):
+    return f'<path style="fill:none;stroke:{col};stroke-width:{width*K:.3f}" d="M{x0*K:.3f},{y0*K:.3f}L{x1*K:.3f},{y1*K:.3f}"/>'
+
+def dot(x, y, r, fill):
+    return f'<circle cx="{x*K:.3f}" cy="{y*K:.3f}" r="{r*K:.3f}" style="fill:{fill};stroke:{DOT_EDGE};stroke-width:{0.8*K:.3f}"/>'
+
+def strips(out):
+    out.append(k.screen(k.MARGIN, k.SCREEN_TOP, STRIPS_W - 2 * k.MARGIN, SCREEN_H))
+    out.append(k.box(k.MARGIN, k.BOTTOM_TOP, STRIPS_W - 2 * k.MARGIN, k.BOTTOM_BOTTOM - k.BOTTOM_TOP, k.INPUT))
+    for i in range(TRACKS):
+        cx = k.col(i, TRACKS, STRIPS_W)
+        if i:   # the cells of the screen
+            x = cx - (STRIPS_W - 2 * k.MARGIN) / TRACKS / 2
+            out.append(line(x, k.SCREEN_TOP + 1, x, k.SCREEN_TOP + SCREEN_H - 1, k.FRAME, 0.5))
+        out.append(k.text('FILTER', cx, FILTER_Y + TO_FILTER_LABEL, SMALL, k.INK))
+        out.append(k.text('AUX', cx, FILTER_Y + TO_AUX_LABEL, SMALL, k.INK))
+        out.append(k.text('PAN', cx, FILTER_Y + TO_PAN_LABEL, SMALL, k.INK))
+        out.append(k.text('A', cx - AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))
+        out.append(k.text('B', cx + AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))
+        # the track's number on the strip's line and on the baseline of the master's bottom captions
+        out.append(k.jack_label(str(i + 1), cx, k.BOTTOM_ROW, SMALL))
+        for r, ch in enumerate('LR'):
+            y = FILTER_Y + TO_JACK + JACK_PITCH * r
+            # beside its jack, at mid-height, in the column of the switch's A
+            out.append(k.text(ch, cx - AB_STEP, y + k.CAP_HEIGHT * SMALL / 2, SMALL, k.WHITE))
+
+def master(out):
+    out.append(k.screen(MASTER_LEFT, k.SCREEN_TOP, MASTER_W, MASTER_SCREEN_H))
+    # one baseline a row, at the theme's offsets: the big knob's for the first row, the small knob's for the second
+    for i, s in enumerate(('M.FILTER', 'M.RES', 'T.RES', 'MAIN')):
+        out.append(k.text(s, knob_x(i), KNOB_ROW - k.KNOB_LABEL_ABOVE, MASTER, k.INK))
+    for i, s in enumerate(('CUE MIX', 'PHONES', 'CURVE', 'SYNC')):
+        out.append(k.text(s, knob_x(i), KNOB_ROW + KNOB_ROW_PITCH - k.SMALL_LABEL_ABOVE, MASTER, k.INK))
+    out.append(k.text('X-FADE', jack_x(2), CROSSFADER_Y - 11, MASTER, k.INK))
+    out.append(k.text('A', knob_x(0), XFADE_AB_Y, 8, k.INK))
+    out.append(k.text('B', knob_x(3), XFADE_AB_Y, 8, k.INK))
+    # the three buses: dot, PRE, LEVEL, then the sends and the returns in their boxes, a column of aux_x each
+    top = AUX_BOX_BOTTOM - AUX_BOX_H
+    half = (aux_x(1) - aux_x(0) - k.BOX_GAP) / 2        # a box's edge beyond its outer jacks: the boxes k.BOX_GAP apart
+    width = aux_x(1) - aux_x(0) + 2 * half
+    out.append(k.box(aux_x(3) - half, top, width, AUX_BOX_H, k.OUTPUT))
+    out.append(k.box(aux_x(5) - half, top, width, AUX_BOX_H, k.INPUT))
+    out.append(k.text('SEND', (aux_x(3) + aux_x(4)) / 2, top + AUX_HEADER, SMALL, k.WHITE))
+    out.append(k.text('RETURN', (aux_x(5) + aux_x(6)) / 2, top + AUX_HEADER, SMALL, k.WHITE))
+    for i, ch in zip((3, 4, 5, 6), 'LRLR'):
+        out.append(k.text(ch, aux_x(i), top + AUX_LETTERS, SMALL, k.WHITE))
+    out.append(k.text('PRE', aux_x(1), top + AUX_LETTERS, SMALL, k.INK))
+    out.append(k.text('LEVEL', aux_x(2), top + AUX_LETTERS, SMALL, k.INK))
+    for j in range(3):
+        y = AUX_LAST_ROW - AUX_ROW_PITCH * (2 - j)
+        out.append(dot(aux_x(0), y, 5.5, AUX[j]))
+        out.append(k._text(str(j + 1), aux_x(0), y + k.CAP_HEIGHT * SMALL / 2, SMALL, DOT_DIGIT[j]))
+    # the CV row, then the clock and the outputs
+    out.append(k.box(MASTER_LEFT, k.SECOND_TOP, MASTER_W, k.SECOND_BOTTOM - k.SECOND_TOP, k.INPUT))
+    for i, s in enumerate(('LEVEL', 'PAN', 'FILTER', 'MUTE', 'XFADE', 'M.FILT')):  # the four first are polyphonic: a channel a track
+        out.append(k.jack_label(s, cv_x(i), k.SECOND_ROW, CAPTION))
+    edge = MASTER_LEFT + MASTER_W / 5 - k.BOX_GAP / 2   # between the clock's column and the outputs'
+    out.append(k.box(MASTER_LEFT, k.BOTTOM_TOP, edge - MASTER_LEFT, k.BOTTOM_BOTTOM - k.BOTTOM_TOP, k.INPUT))
+    out.append(k.box(edge + k.BOX_GAP, k.BOTTOM_TOP, MASTER_LEFT + MASTER_W - edge - k.BOX_GAP, k.BOTTOM_BOTTOM - k.BOTTOM_TOP, k.OUTPUT))
+    for i, s in enumerate(('CLOCK', 'PH L', 'PH R', 'MAIN L', 'MAIN R')):
+        out.append(k.jack_label(s, jack_x(i), k.BOTTOM_ROW, CAPTION))
+
+def build():
+    out = [k.header(PW, W), k.background(W), picture(), k.title('mIXeTTe', PW)]
+    strips(out)
+    master(out)
+    out.append(k.logo(W))
+    out.append('</svg>')
+    return out
+
+if __name__ == '__main__':
+    k.write('MIXETTE.svg', build())
