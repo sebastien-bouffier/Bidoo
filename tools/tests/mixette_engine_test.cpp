@@ -438,6 +438,61 @@ static void testLadderOption()
 			}
 }
 
+// The ladder option flipped while a ladder plays: the ladder plays on from where it was (F-1518: its core started
+// again from rest, and for the coupling capacitors' 0.22 s it answered as a fresh one: a burst of what the filter
+// holds back, 60 dB over it, and still 14 dB over it a second later). The level in every 10 ms of the half second
+// after the change stays within 3 dB of the levels before and after it.
+static void testLadderOptionKeepsPlaying()
+{
+	for (int master = 0; master < 2; master++)
+		for (int toHigh = 0; toHigh < 2; toHigh++)
+			for (int half = 0; half < 2; half++) {
+				Rig r;
+				const float hz = half ? 200.f : 5000.f;
+				r.source = [hz](int, int, long i) { return 5.f * std::sin(kTwoPi * hz * (float) i / (float) kFs); };
+				r.track(0);
+				r.c.stereo[0] = true;
+				const float knob = half ? 0.5f : -0.9f;
+				if (master) {
+					r.c.masterType = kLadder;
+					r.c.masterFilter = knob;
+				}
+				else {
+					r.c.type[0] = kLadder;
+					r.c.filter[0] = knob;
+				}
+				r.c.ladderHigh = !toHigh;
+				r.run(96000);
+				r.clear();
+				r.run(4800);
+				const float before = rms(r.mainL);
+				r.clear();
+				r.c.ladderHigh = toHigh != 0;
+				r.run(24000);
+				std::vector<float> change = r.mainL;
+				r.run(24000);
+				r.clear();
+				r.run(4800);
+				const float after = rms(r.mainL);
+				float lowest = before, highest = before;
+				for (size_t at = 0; at + 480 <= change.size(); at += 480) {
+					double s = 0.0;
+					for (size_t i = at; i < at + 480; i++)
+						s += (double) change[i] * change[i];
+					lowest = std::min(lowest, (float) std::sqrt(s / 480.0));
+					highest = std::max(highest, (float) std::sqrt(s / 480.0));
+				}
+				const char* where = master ? " (main)" : "";
+				if (std::getenv("MIXETTE_SHOW"))
+					std::printf("ladder option %s%s, %s half: %.5f V before, %.5f to %.5f V in the change, %.5f V after\n", toHigh ? "on" : "off",
+					            where, half ? "acid" : "clean", before, lowest, highest, after);
+				// (5 mV: -60 dB under the input; the half-bands' delay changing with the factor leaves -70 dB, 5 ms crossfaded)
+				CHECK(lowest >= 0.707f * std::min(before, after) - 0.005f && highest <= 1.414f * std::max(before, after) + 0.005f,
+				      "ladder option %s%s, %s half: %.5f to %.5f V in the change (%.5f V before, %.5f V after)", toHigh ? "on" : "off", where,
+				      half ? "acid" : "clean", lowest, highest, before, after);
+			}
+}
+
 // A ladder rests on silence: fed exact zeros, it rings out, then gives exact zeros and no work; the rest takes
 // nothing audible away (the ringing is far under the noise by then) and the ladder that wakes answers as one that
 // never rested. The second rig is kept awake by a sample of 1e-30 V every second.
@@ -1150,6 +1205,7 @@ int main(int argc, char** argv)
 	testBounds();
 	testRates();
 	testLadderOption();
+	testLadderOptionKeepsPlaying();
 	testLadderRest();
 	testRouting();
 	testPan();

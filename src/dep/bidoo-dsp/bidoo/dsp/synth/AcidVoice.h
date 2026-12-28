@@ -117,6 +117,7 @@ public:
                                : (low ? 4 : (sampleRate <= 100000.0 ? 2 : 1));
         oscOs = low || osTop == 4 ? 2 : 1;
         fsOs = fs * oscOs;
+        ladder.prepare (fs * (autoRate ? 2 : osTop)); // the first setup, from silence (reset () below)
         setLadderRate (autoRate ? 2 : osTop);
         ladder.setNonlinearity (Cfg::kBend, Cfg::kAsymmetry);
         ctrlSamples = std::max (1, (int) std::lround (fs / 6000.0));
@@ -473,12 +474,15 @@ private:
         }
     }
 
-    // The ladder at fs x factor, from silence (the VCA is shut when this changes it), with its filters and control.
+    // The ladder at fs x factor, with its filters and control (the VCA is shut when a note changes it). The ladder
+    // carries its state over (setRate, F-1518: prepared again, it started from rest, and for the coupling capacitors'
+    // 0.22 s the note answered as a fresh ladder's, -26 to -33 dB off one held at that rate, -46 to -49 dB now); its
+    // half-bands start from silence.
     void setLadderRate (int factor) noexcept
     {
         os = factor;
         fsLadder = fs * os;
-        ladder.prepare (fsLadder);
+        ladder.setRate (fsLadder);
         down2 = {};
         down4 = {};
         up4 = {};
