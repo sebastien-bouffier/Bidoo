@@ -17,11 +17,18 @@ enum FilterType { kDj12 = 0, kDj24, kLadder, kBand, kPhaser, kComb, kVowel, kScr
 const char* typeCode(int type); // four letters, for a track's screen cell
 const char* typeName(int type); // for the menus and the master screen
 
+// The tracks' compressor (bidoo-dsp's CharacterCompressor), one setting for the 16 of them.
+enum CompCharacter { kCompVca = 0, kCompFet, kCompOpto, kCompVariMu, kCompCharacters };
+enum CompTimes { kCompFast = 0, kCompMedium, kCompSlow, kCompTimesCount };
+const char* compCharacterName(int character);
+const char* compTimesName(int times);
+
 // What the panel asks for, read once per block.
 struct Controls {
 	float level[kTracks] = {};     // fader times LEVELS CV, 0..1
 	float filter[kTracks] = {};    // knob plus FILTERS CV, -1..1; 0 leaves the signal intact
 	float pan[kTracks] = {};       // knob plus PANS CV, -1 (left)..1 (right); 0 leaves the track as it comes in
+	float comp[kTracks] = {};      // COMP, 0..1; 0 leaves the track as it comes in and the compressor does not run
 	int type[kTracks] = {};
 	float aux[kTracks][kAux] = {}; // 0..1
 	int assign[kTracks] = {};      // 0 = A, 1 = THRU, 2 = B
@@ -47,6 +54,8 @@ struct Controls {
 	bool splitCue = false;
 	bool softLimit = true;
 	bool ladderHigh = false; // the ladder's core at twice its usual factor, for twice its cost
+	int compCharacter = kCompVca;
+	int compTimes = kCompMedium;
 };
 
 // One sample, in volts.
@@ -72,6 +81,8 @@ public:
 	// Read by the panel. Volts, peak with a fall.
 	float trackMeter[kTracks] = {};
 	float mainMeter[2] = {};
+	// The gain reduction of each track's compressor now, in dB (0 or more).
+	float trackGr[kTracks] = {};
 	// What runs now: differs from the buttons while a change waits for the clock.
 	bool effMute[kTracks] = {};
 	bool effCue[kTracks] = {};

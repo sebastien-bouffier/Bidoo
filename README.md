@@ -37,7 +37,7 @@ The plugin includes the following code, each under its own license, in `src/dep`
 | [PFFFT](https://github.com/marton78/pffft) (bidoo-dsp's copy) | Julien Pommier, Hayati Ayguen, Dario Mambro | FFTPACK license, BSD-like (in `src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt`) | sOUNAiRe, fLAME, FiLTRe, HCTIP, liMonADe, EMILE, REI, cOPIA |
 | [LodePNG](https://github.com/lvandeve/lodepng) | Lode Vandevenne | zlib (in `lodepng.h`) | EMILE, liMonADe |
 | Resampler | Laurent de Soras | LGPL-2.1 (`resampler/license.txt`) | antN, eDsaroS, fLAME |
-| bidoo-dsp (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`bidoo-dsp/README.md`) | REI, rICOcHEt, cOPIA, aCiDe, bAFIs, lIMbO, fLAME, baR, mINIBar, zOù MAï, enCORE, póUPrè, maGma, oAï |
+| bidoo-dsp (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`bidoo-dsp/README.md`) | REI, rICOcHEt, cOPIA, aCiDe, bAFIs, lIMbO, fLAME, baR, mINIBar, zOù MAï, enCORE, póUPrè, maGma, oAï, mIXeTTe |
 | Potion voice filter (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`potion/README.md`) | FiLTRe |
 
 ## Donate

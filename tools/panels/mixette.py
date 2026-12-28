@@ -19,15 +19,21 @@ STRIPS_W = 500                      # strips at k.col(i, 16, 500) = 25 + 30 i
 SCREEN_H = 24                       # the tracks' screen: one cell a strip
 FILTER_Y = 82
 TO_FILTER_LABEL = -15               # a small knob under a 24 px screen: the theme's 18 would touch the screen
-TO_AUX_LABEL = 21
-TO_AUX, AUX_PITCH = 33, 20
-TO_PAN_LABEL = 89                   # the pan's trimpot is 12 px under it, as the first aux is under AUX
-TO_AB_LABEL = 117                   # A and B over the two ends of the assign switch
+# Under the filter, in the order the sound goes: COMP (the track's compressor, its gain-reduction light at the
+# knob's right), the three aux sends, PAN. COMP and the sends are the strip's small trimpots (MixetteSmallTrimpot,
+# 5.3 mm), PAN the full one (6.3 mm). A label stands 2 px over the knob above it and 2.7 px over its own knob.
+TO_COMP_LABEL = 21
+TO_COMP = 31.5
+GR_LIGHT_RIGHT = 12                 # the light's centre, right of the strip's line: 1.2 px clear of the knob
+TO_AUX_LABEL = 46
+TO_AUX, AUX_PITCH = 56.5, 17
+TO_PAN_LABEL = 105                  # the pan's trimpot is 12 px under it
+TO_AB_LABEL = 133                   # A and B over the two ends of the assign switch
 AB_STEP = 9
 # The fader: its slot is the track's meter (MixetteFader in src/MIXETTE.cpp), 2 px right of the strip's line, with the
 # cue and mute buttons at its left. The gain is the cap's position squared, so a tick stands at 10^(-dB/40) of the
 # cap's travel; the slot's light is drawn on the same law under 10 V, so one scale reads both.
-TO_SLOT, SLOT_H, SLOT_LEFT = 138, 91, 2
+TO_SLOT, SLOT_H, SLOT_LEFT = 154, 75, 2
 CAP_H, CAP_MARGIN = 6, 1            # the cap stops 1 px short of the slot's ends
 TRAVEL = SLOT_H - 2 * CAP_MARGIN - CAP_H
 SCALE = (0, 6, 12, 18, 24, 36, 48)  # dB under the top of the travel
@@ -70,8 +76,8 @@ AUX_BOX_BOTTOM = k.SECOND_TOP - k.BOX_GAP
 AUX_BOX_H = 77
 AUX_ROW_PITCH = 19.5
 AUX_LAST_ROW = AUX_BOX_BOTTOM - 11  # the lowest tiny jack, 3.5 px above the box's edge
-# baselines under the box's top: SEND and RETURN on the strips' A and B baseline, then L R PRE LEVEL
-AUX_HEADER, AUX_LETTERS = FILTER_Y + TO_AB_LABEL - (AUX_BOX_BOTTOM - AUX_BOX_H), 15.5
+# baselines under the box's top: SEND and RETURN, then L R PRE LEVEL
+AUX_HEADER, AUX_LETTERS = 9, 15.5
 AUX = ('#2A5775', '#02C39A', '#FFE900')     # BLUE_BIDOO, GREEN_BIDOO, YELLOW_BIDOO: the three buses
 # the buses' dots keep their colours in Dark and Black: nothing here is the pure black, white or red the themes repaint
 DOT_EDGE, DOT_DIGIT = '#404040', ('#FEFEFE', '#101010', '#101010')
@@ -96,6 +102,7 @@ def strips(out):
             x = cx - (STRIPS_W - 2 * k.MARGIN) / TRACKS / 2
             out.append(line(x, k.SCREEN_TOP + 1, x, k.SCREEN_TOP + SCREEN_H - 1, k.FRAME, 0.5))
         out.append(k.text('FILTER', cx, FILTER_Y + TO_FILTER_LABEL, SMALL, k.INK))
+        out.append(k.text('COMP', cx, FILTER_Y + TO_COMP_LABEL, SMALL, k.INK))
         out.append(k.text('AUX', cx, FILTER_Y + TO_AUX_LABEL, SMALL, k.INK))
         out.append(k.text('PAN', cx, FILTER_Y + TO_PAN_LABEL, SMALL, k.INK))
         out.append(k.text('A', cx - AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))

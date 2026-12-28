@@ -688,6 +688,246 @@ static void testPan()
 	}
 }
 
+// Two test signals for the compressor, 5 V peak and mono: a drum loop at 120 BPM (a kick on the beats, a snare on 2
+// and 4, a hat on the eighths, about 17 dB of crest) and a pad (a chord of three saws that swells, about 6 dB).
+static float drumLoop(long i, double fs)
+{
+	const double t = (double) i / fs;
+	const double beat = std::fmod(t, 0.5), eighth = std::fmod(t, 0.25);
+	uint32_t h = (uint32_t) i * 2654435761u;
+	h ^= h >> 15;
+	h *= 2246822519u;
+	h ^= h >> 13;
+	const float noise = (float) (int32_t) h / 2147483648.f;
+	const float kick = (float) (std::exp(-beat / 0.12) * std::sin(6.283185307179586 * (55.0 * beat + 1.5 * (1.0 - std::exp(-beat * 25.0)))));
+	const bool snareBeat = ((long) (t / 0.5)) % 2 == 1;
+	const float snare = snareBeat ? (float) (std::exp(-beat / 0.06) * (0.6 * noise + 0.4 * std::sin(6.283185307179586 * 190.0 * beat))) : 0.f;
+	const float hat = 0.25f * noise * (float) std::exp(-eighth / 0.015);
+	return 5.f * 0.8f * (kick + 0.7f * snare + hat);
+}
+static float padChord(long i, double fs)
+{
+	const double t = (double) i / fs;
+	double s = 0.0;
+	for (double hz : {110.0, 138.59, 164.81})
+		s += 2.0 * (hz * t - std::floor(hz * t)) - 1.0;
+	return (float) (5.0 * (s / 3.0) * (0.55 + 0.45 * std::sin(6.283185307179586 * 0.25 * t)));
+}
+
+// The compressor of a track: at 0 it is not there at all; up, it holds the peaks harder and harder while the makeup
+// keeps the track about as loud; it comes back from silence with nothing held; no clicks; every rate; a restart
+// keeps nothing.
+static void testComp()
+{
+	const size_t settled = 48000;
+	// at 0: the track bit for bit as without a compressor, whatever the character and the times; and back at 0,
+	// once the reduction is back, the same samples again
+	{
+		Rig a, b;
+		for (Rig* r : {&a, &b}) {
+			r->c.softLimit = false;
+			r->track(0);
+			r->source = [](int, int, long i) { return drumLoop(i, kFs); };
+		}
+		b.c.compCharacter = kCompFet;
+		b.c.compTimes = kCompFast;
+		b.c.comp[0] = 1.f;
+		float most = 0.f;
+		b.perBlock = [&](Controls&, long) { most = std::max(most, b.e.trackGr[0]); };
+		a.run(48000);
+		b.run(48000);
+		b.perBlock = nullptr;
+		CHECK(most > 3.f, "comp: no reduction at the top (%.2f dB at most)", most);
+		b.c.comp[0] = 0.f;
+		a.clear();
+		b.clear();
+		a.run(96000);
+		b.run(96000);
+		CHECK(b.e.trackGr[0] == 0.f, "comp: back at 0, %.3g dB of reduction still shows", b.e.trackGr[0]);
+		size_t from = 0;
+		for (size_t i = 0; i < a.mainL.size(); i++)
+			if (a.mainL[i] != b.mainL[i])
+				from = i + 1;
+		CHECK(from < 24000, "comp: back at 0, the track is not the untouched one after %.0f ms", 1000.0 * (double) from / kFs);
+		Rig c;
+		c.c.softLimit = false;
+		c.track(0);
+		c.source = a.source;
+		c.c.compCharacter = kCompOpto;
+		c.c.compTimes = kCompSlow;
+		c.c.comp[1] = std::nanf(""); // a track with no input, and a NaN: nothing
+		c.c.comp[0] = -3.f;
+		c.run(48000);
+		Rig d;
+		d.c.softLimit = false;
+		d.track(0);
+		d.source = a.source;
+		d.run(48000);
+		CHECK(std::memcmp(c.mainL.data(), d.mainL.data(), c.mainL.size() * sizeof(float)) == 0 && c.e.trackGr[0] == 0.f,
+		      "comp: at 0 the character and the times change the track");
+		CHECK(std::memcmp(c.phL.data(), d.phL.data(), c.phL.size() * sizeof(float)) == 0, "comp: at 0 the cue is not the track");
+	}
+	// up: more reduction, about the same loudness, for every character and times, on drums and on a pad
+	const char* sources[2] = {"drums", "pad"};
+	for (int s = 0; s < 2; s++)
+		for (int ch = 0; ch < kCompCharacters; ch++)
+			for (int tm = 0; tm < kCompTimesCount; tm++) {
+				float last = -1.f, worst = 0.f, ref = 0.f, refPeak = 0.f, worstPeak = 0.f;
+				for (float amount : {0.f, 0.1f, 0.25f, 0.5f, 0.75f, 1.f}) {
+					Rig r;
+					r.c.softLimit = false;
+					r.track(0);
+					r.c.compCharacter = ch;
+					r.c.compTimes = tm;
+					r.c.comp[0] = amount;
+					r.source = s == 0 ? std::function<float(int, int, long)>([](int, int, long i) { return drumLoop(i, kFs); })
+					                  : std::function<float(int, int, long)>([](int, int, long i) { return padChord(i, kFs); });
+					double grSum = 0.0;
+					long grCount = 0;
+					r.perBlock = [&](Controls&, long block) {
+						if (block * kBlock >= (long) settled) {
+							grSum += r.e.trackGr[0];
+							grCount++;
+						}
+					};
+					r.run(4 * 48000);
+					const float level = 20.f * std::log10(rms(r.mainL, settled)), top = 20.f * std::log10(peak(r.mainL, settled));
+					const float gr = (float) (grSum / (double) std::max(1L, grCount));
+					if (amount == 0.f) {
+						ref = level;
+						refPeak = top;
+						CHECK(gr == 0.f, "comp: reduction at 0");
+					}
+					else {
+						worst = std::max(worst, std::fabs(level - ref));
+						worstPeak = std::max(worstPeak, top - refPeak);
+						CHECK(gr > last + 0.01f, "comp %s %s on %s: %.2f dB of reduction at %.2f, %.2f below", compCharacterName(ch),
+						      compTimesName(tm), sources[s], gr, amount, last);
+					}
+					CHECK(allFinite(r.mainL) && allFinite(r.mainR), "comp %s %s on %s at %.2f: not a number", compCharacterName(ch),
+					      compTimesName(tm), sources[s], amount);
+					last = gr;
+				}
+				CHECK(last > 1.5f, "comp %s %s on %s: %.2f dB of reduction at the top", compCharacterName(ch), compTimesName(tm), sources[s], last);
+				CHECK(worst < 2.5f, "comp %s %s on %s: the loudness moves by %.2f dB", compCharacterName(ch), compTimesName(tm), sources[s], worst);
+				CHECK(worstPeak < 6.f, "comp %s %s on %s: the peaks rise by %.2f dB", compCharacterName(ch), compTimesName(tm), sources[s], worstPeak);
+				if (std::getenv("MIXETTE_COMP"))
+					std::printf("comp %-7s %-6s %-5s loudness within %.2f dB, peaks %+.2f dB\n", compCharacterName(ch), compTimesName(tm),
+					            sources[s], worst, worstPeak);
+			}
+	// silence: the reduction comes back to nothing, the output is exact zeros, and the track that comes back sounds
+	// as on a compressor that only ever heard silence (after 16 s: the Opto keeps a memory of 2 s, its character)
+	for (int ch = 0; ch < kCompCharacters; ch++) {
+		Rig a, b;
+		for (Rig* r : {&a, &b}) {
+			r->c.softLimit = false;
+			r->track(0);
+			r->c.compCharacter = ch;
+			r->c.compTimes = kCompSlow;
+			r->c.comp[0] = 1.f;
+		}
+		a.source = [](int, int, long i) { return i < 48000 ? drumLoop(i, kFs) : i < 17 * 48000 ? 0.f : drumLoop(i - 17 * 48000, kFs); };
+		b.source = [](int, int, long i) { return i < 17 * 48000 ? 0.f : drumLoop(i - 17 * 48000, kFs); };
+		a.run(17 * 48000);
+		b.run(17 * 48000);
+		CHECK(a.e.trackGr[0] < 1e-3f, "comp %s: %.3g dB still held after 16 s of silence", compCharacterName(ch), a.e.trackGr[0]);
+		CHECK(peak(a.mainL, 3 * 48000) == 0.f, "comp %s: %g V in the silence", compCharacterName(ch), peak(a.mainL, 3 * 48000));
+		a.clear();
+		b.clear();
+		a.run(48000);
+		b.run(48000);
+		float diff = 0.f;
+		for (size_t i = 0; i < a.mainL.size(); i++)
+			diff = std::max(diff, std::fabs(a.mainL[i] - b.mainL[i]));
+		CHECK(diff < 1e-3f, "comp %s: after the silence the track is %.3g V away from a fresh compressor's", compCharacterName(ch), diff);
+	}
+	// every rate: numbers, and the same reduction (its times follow the rate)
+	for (int ch = 0; ch < kCompCharacters; ch++) {
+		float ref = 0.f;
+		for (double fs : {48000.0, 44100.0, 96000.0}) {
+			Rig r;
+			r.e.prepare(fs);
+			r.c.softLimit = false;
+			r.track(0);
+			r.c.compCharacter = ch;
+			r.c.compTimes = kCompFast;
+			r.c.comp[0] = 0.8f;
+			r.source = [fs](int, int, long i) { return drumLoop(i, fs); };
+			double grSum = 0.0;
+			long grCount = 0;
+			r.perBlock = [&](Controls&, long block) {
+				if ((double) (block * kBlock) >= fs) {
+					grSum += r.e.trackGr[0];
+					grCount++;
+				}
+			};
+			r.run((long) (3 * fs));
+			const float gr = (float) (grSum / (double) std::max(1L, grCount));
+			CHECK(allFinite(r.mainL) && allFinite(r.mainR) && allFinite(r.phL), "comp %s: not a number at %.0f Hz", compCharacterName(ch), fs);
+			if (fs == 48000.0)
+				ref = gr;
+			else
+				CHECK(std::fabs(gr - ref) < 1.f, "comp %s: %.2f dB of reduction at %.0f Hz, %.2f dB at 48 kHz", compCharacterName(ch), gr, fs, ref);
+		}
+	}
+	// no clicks: the knob, the character and the times, on the 100 Hz tone
+	expectNoClick("comp up", [](Controls&) {}, [](Controls& c) { c.comp[0] = c.comp[1] = 1.f; });
+	expectNoClick("comp back to 0", [](Controls& c) { c.comp[0] = c.comp[1] = 1.f; }, [](Controls& c) { c.comp[0] = c.comp[1] = 0.f; });
+	expectNoClick("comp up, cue", [](Controls& c) { c.cue[0] = true; }, [](Controls& c) { c.comp[0] = 1.f; }, true);
+	for (int ch = 0; ch < kCompCharacters; ch++) {
+		char name[64];
+		std::snprintf(name, sizeof name, "comp: %s to the next character", compCharacterName(ch));
+		expectNoClick(name, [ch](Controls& c) { c.comp[0] = c.comp[1] = 0.7f; c.compCharacter = ch; },
+		              [ch](Controls& c) { c.compCharacter = (ch + 1) % kCompCharacters; });
+	}
+	for (int tm = 0; tm < kCompTimesCount; tm++) {
+		char name[64];
+		std::snprintf(name, sizeof name, "comp: %s to the next times", compTimesName(tm));
+		expectNoClick(name, [tm](Controls& c) { c.comp[0] = c.comp[1] = 0.7f; c.compTimes = tm; },
+		              [tm](Controls& c) { c.compTimes = (tm + 1) % kCompTimesCount; });
+	}
+	// a turn of the knob on drums: the level glides, with no bump above the two settings' own
+	{
+		Rig r;
+		r.c.softLimit = false;
+		r.track(0);
+		r.source = [](int, int, long i) { return drumLoop(i, kFs); };
+		r.run(96000);
+		const float before = peak(r.mainL, 48000);
+		r.clear();
+		r.c.comp[0] = 1.f;
+		r.run(96000);
+		const float during = peak(r.mainL, 0), after = peak(r.mainL, 48000);
+		std::printf("comp up on drums: peaks %.2f V before, %.2f V while it settles, %.2f V after\n", before, during, after);
+		CHECK(during < 1.12f * std::max(before, after), "comp up on drums: a bump of %.2f V over %.2f V", during, std::max(before, after));
+	}
+	// a restart keeps nothing: a used engine reset, against a fresh one, bit for bit
+	{
+		Rig used, fresh;
+		for (Rig* r : {&used, &fresh}) {
+			r->c.softLimit = false;
+			r->track(0);
+			r->source = [](int, int, long i) { return drumLoop(i, kFs); };
+		}
+		used.c.comp[0] = 1.f;
+		used.c.compCharacter = kCompOpto;
+		used.c.compTimes = kCompFast;
+		used.run(48000);
+		used.e.reset();
+		used.n = 0;
+		used.clear();
+		for (Rig* r : {&used, &fresh}) {
+			r->c.comp[0] = 0.6f;
+			r->c.compCharacter = kCompVca;
+			r->c.compTimes = kCompMedium;
+		}
+		used.run(48000);
+		fresh.run(48000);
+		CHECK(std::memcmp(used.mainL.data(), fresh.mainL.data(), used.mainL.size() * sizeof(float)) == 0,
+		      "comp: a restarted engine does not sound as a fresh one");
+	}
+}
+
 static void measure()
 {
 	const float freqs[] = {50.f, 100.f, 1000.f, 5000.f};
@@ -779,6 +1019,7 @@ int main(int argc, char** argv)
 	testLadderRest();
 	testRouting();
 	testPan();
+	testComp();
 	std::printf("mixette_engine_test: %d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 }

@@ -33,7 +33,8 @@ struct MIXETTE : BidooModule {
 		SYNC_PARAM,
 		XFADE_PARAM,
 		PAN_PARAMS,
-		NUM_PARAMS = PAN_PARAMS + kTracks
+		COMP_PARAMS = PAN_PARAMS + kTracks,   // 2.7.22's compressors, after every older id
+		NUM_PARAMS = COMP_PARAMS + kTracks
 	};
 	enum InputIds {
 		IN_L_INPUTS,
@@ -59,7 +60,8 @@ struct MIXETTE : BidooModule {
 		NUM_OUTPUTS
 	};
 	enum LightIds {
-		NUM_LIGHTS
+		GR_LIGHTS,
+		NUM_LIGHTS = GR_LIGHTS + kTracks
 	};
 
 	mixette::Engine engine;
@@ -78,6 +80,10 @@ struct MIXETTE : BidooModule {
 	bool splitCue = false;
 	bool softLimit = true;
 	bool ladderHigh = false;
+	// the 16 compressors share their character and their attack and release
+	int compCharacter = mixette::kCompVca;
+	int compTimes = mixette::kCompMedium;
+	int lightPhase = 0;
 
 	MIXETTE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -91,6 +97,9 @@ struct MIXETTE : BidooModule {
 			configParam(FILTER_PARAMS + i, -1.f, 1.f, 0.f, "Track " + n + " filter (centre: off)", "%", 0.f, 100.f);
 			// equal power, the centre at 0 dB: a mono track moves between the sides, a stereo one leans (a balance)
 			configParam(PAN_PARAMS + i, -1.f, 1.f, 0.f, "Track " + n + " pan: from left to right", "%", 0.f, 100.f);
+			// one knob lowers the threshold and raises the ratio together; the makeup keeps the loudness
+			configParam(COMP_PARAMS + i, 0.f, 1.f, 0.f, "Track " + n + " compressor (0: off)", "%", 0.f, 100.f);
+			configLight(GR_LIGHTS + i, "Track " + n + " compressor gain reduction (full at 6 dB)");
 			configSwitch(TYPE_PARAMS + i, 0.f, mixette::kTypes - 1.f, 0.f, "Track " + n + " filter type", types);
 			for (int j = 0; j < kAux; j++)
 				configParam(AUX_PARAMS + i * kAux + j, 0.f, 1.f, 0.f, "Track " + n + " to aux " + std::to_string(j + 1), " dB", -10.f, 40.f);
@@ -154,6 +163,8 @@ struct MIXETTE : BidooModule {
 		splitCue = false;
 		softLimit = true;
 		ladderHigh = false;
+		compCharacter = mixette::kCompVca;
+		compTimes = mixette::kCompMedium;
 		engine.reset();
 		phase = 0;
 		tick = false;
@@ -165,6 +176,8 @@ struct MIXETTE : BidooModule {
 		json_object_set_new(rootJ, "splitCue", json_boolean(splitCue));
 		json_object_set_new(rootJ, "softLimit", json_boolean(softLimit));
 		json_object_set_new(rootJ, "ladderHigh", json_boolean(ladderHigh));
+		json_object_set_new(rootJ, "compCharacter", json_integer(compCharacter));
+		json_object_set_new(rootJ, "compTimes", json_integer(compTimes));
 		return rootJ;
 	}
 
@@ -183,6 +196,13 @@ struct MIXETTE : BidooModule {
 		j = json_object_get(rootJ, "ladderHigh");
 		if (json_is_boolean(j))
 			ladderHigh = json_is_true(j);
+		// the same for the compressors' settings, and one out of range is brought back into it
+		j = json_object_get(rootJ, "compCharacter");
+		if (json_is_integer(j))
+			compCharacter = clamp((int) json_integer_value(j), 0, mixette::kCompCharacters - 1);
+		j = json_object_get(rootJ, "compTimes");
+		if (json_is_integer(j))
+			compTimes = clamp((int) json_integer_value(j), 0, mixette::kCompTimesCount - 1);
 	}
 
 	int typeOf(int param) {
@@ -218,6 +238,7 @@ struct MIXETTE : BidooModule {
 				pan += inputs[PANS_INPUT].getVoltage(t) * 0.2f;
 			c.pan[t] = clamp(pan, -1.f, 1.f);
 			c.type[t] = typeOf(TYPE_PARAMS + t);
+			c.comp[t] = params[COMP_PARAMS + t].getValue();
 			for (int j = 0; j < kAux; j++)
 				c.aux[t][j] = params[AUX_PARAMS + t * kAux + j].getValue();
 			c.assign[t] = clamp((int) std::round(params[ASSIGN_PARAMS + t].getValue()), 0, 2);
@@ -251,14 +272,24 @@ struct MIXETTE : BidooModule {
 		c.splitCue = splitCue;
 		c.softLimit = softLimit;
 		c.ladderHigh = ladderHigh;
+		c.compCharacter = compCharacter;
+		c.compTimes = compTimes;
 		engine.control(c);
 	}
 
 	void process(const ProcessArgs &args) override {
 		if (clockTrigger.process(inputs[CLOCK_INPUT].getVoltage(), 0.1f, 1.f))
 			tick = true;
-		if (phase == 0)
+		if (phase == 0) {
 			readControls();
+			// the gain-reduction lights, every 16 control blocks: up at once, down slowly
+			if (++lightPhase >= 16) {
+				lightPhase = 0;
+				const float dt = args.sampleTime * mixette::kBlock * 16.f;
+				for (int t = 0; t < kTracks; t++)
+					lights[GR_LIGHTS + t].setBrightnessSmooth(clamp(engine.trackGr[t] / 6.f, 0.f, 1.f), dt);
+			}
+		}
 		if (++phase >= mixette::kBlock)
 			phase = 0;
 
@@ -409,10 +440,10 @@ struct MixetteMeter : TransparentWidget {
 // tools/panels/mixette.py): the cap's gain in dB, the yellow line's, and the light in dB under 10 V, where an audio
 // interface clips. So the light is drawn on the fader's law (40 log10 of the position), not on the main meters' scale.
 struct MixetteFader : app::SliderKnob {
-	static constexpr float kSlotWidth = 11.f, kSlotHeight = 91.f;
+	static constexpr float kSlotWidth = 11.f, kSlotHeight = 75.f;
 	static constexpr float kOverhang = 1.5f;                     // the cap is that much wider than the slot, each side
 	static constexpr float kCapHeight = 6.f, kCapMargin = 1.f;   // the cap stops 1 px short of the slot's ends
-	static constexpr float kTravel = kSlotHeight - 2.f * kCapMargin - kCapHeight;   // 83 px
+	static constexpr float kTravel = kSlotHeight - 2.f * kCapMargin - kCapHeight;   // 67 px
 	static constexpr float kShown = 0.01f;                       // the light shows from 10 mV
 	const float *level = nullptr;    // the track's peak after its filter (before its pan and its fader), in volts
 	std::function<float()> held;     // the level a LEVEL cable holds the track at, 0 to 1; under 0 without a cable
@@ -592,11 +623,13 @@ struct MixetteAuxTrimpot : RoundKnob {
 	NSVGshape *interior = NULL;
 	unsigned int colour = 0xff75572au;
 
-	MixetteAuxTrimpot() {
+	MixetteAuxTrimpot() : MixetteAuxTrimpot("res/ComponentLibrary/TrimpotBidoo.svg", "res/ComponentLibrary/MixetteTrimpotBidoo-bg.svg") {}
+
+	MixetteAuxTrimpot(const char *face, const char *back) {
 		minAngle = -0.75f * M_PI;
 		maxAngle = 0.75f * M_PI;
-		setSvg(Svg::load(asset::plugin(pluginInstance, "res/ComponentLibrary/TrimpotBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance, "res/ComponentLibrary/MixetteTrimpotBidoo-bg.svg")));
+		setSvg(Svg::load(asset::plugin(pluginInstance, face)));
+		bg->setSvg(Svg::load(asset::plugin(pluginInstance, back)));
 		// its own copy of the trimpot: draw() recolours the cached SVG, which ACnE's trimpots must not share
 		shadow->opacity = 0.0f;
 		if (bg->svg && bg->svg->handle && bg->svg->handle->shapes) {
@@ -623,6 +656,12 @@ struct MixetteAuxTrimpot : RoundKnob {
 			interior->fill.color = colour;
 		RoundKnob::draw(args);
 	}
+};
+
+// The strip's small trimpot (5.3 mm against 6.3), for the aux sends and COMP: room for the compressor's row.
+// Its own copy of the background too, which only the small ones recolour.
+struct MixetteSmallTrimpot : MixetteAuxTrimpot {
+	MixetteSmallTrimpot() : MixetteAuxTrimpot("res/ComponentLibrary/MixetteSmallTrimpot.svg", "res/ComponentLibrary/MixetteSmallTrimpot-bg.svg") {}
 };
 
 // A round button with its letter (C for cue, M for mute).
@@ -772,6 +811,19 @@ struct MIXETTEWidget : BidooWidget {
 		menu->addChild(createBoolPtrMenuItem("Split cue: cue in the left ear, main in the right", "", &module->splitCue));
 		menu->addChild(createBoolPtrMenuItem("Soft limiter on MAIN", "", &module->softLimit));
 		menu->addChild(createBoolPtrMenuItem("LADDER at twice the oversampling (twice its CPU)", "", &module->ladderHigh));
+		menu->addChild(new MenuSeparator());
+		menu->addChild(createMenuLabel("Track compressors (COMP)"));
+		std::vector<std::string> characters, times;
+		for (int i = 0; i < mixette::kCompCharacters; i++)
+			characters.push_back(mixette::compCharacterName(i));
+		for (int i = 0; i < mixette::kCompTimesCount; i++)
+			times.push_back(mixette::compTimesName(i));
+		menu->addChild(createIndexSubmenuItem("Character", characters,
+			[=]() { return (size_t) module->compCharacter; },
+			[=](size_t i) { module->compCharacter = (int) i; }));
+		menu->addChild(createIndexSubmenuItem("Attack and release", times,
+			[=]() { return (size_t) module->compTimes; },
+			[=](size_t i) { module->compTimes = (int) i; }));
 	}
 };
 
@@ -784,12 +836,14 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	// is), so a strip steps down from its filter knob, and the master's columns step from its first jack's.
 	static constexpr float kStripsWidth = 500.f;   // the 16 strips are the grid's columns over the left 500 px
 	static constexpr float kFilterY = 82.f;
-	static constexpr float kToAux = 33.f, kAuxPitch = 20.f, kToPan = 101.f;
-	static constexpr float kToAssign = 127.f;
+	// under the filter, in the order the sound goes: COMP and its gain-reduction light, the three sends, the pan
+	static constexpr float kToComp = 31.5f, kGrRight = 12.f;
+	static constexpr float kToAux = 56.5f, kAuxPitch = 17.f, kToPan = 117.f;
+	static constexpr float kToAssign = 143.f;
 	// the fader fills the strip's right half from the switch down to the bottom box; its slot is the track's meter.
 	// Cue, then mute, are at its left, beside the top of its travel; the scale's numbers are printed under them
-	static constexpr float kButtonsLeft = -8.f, kToCue = 145.5f, kToMute = 160.5f;
-	static constexpr float kToFader = 183.5f, kFaderRight = 7.5f;              // the fader's centre: its slot is y 220 to 311
+	static constexpr float kButtonsLeft = -8.f, kToCue = 161.5f, kToMute = 176.5f;
+	static constexpr float kToFader = 191.5f, kFaderRight = 7.5f;              // the fader's centre: its slot is y 236 to 311
 	// the number and the two jacks share the bottom row's box, on the strip's line, one gap above, between and below them all
 	static constexpr float kTinyJack = 15.f, kNumberCap = 1493.f / 2048.f * 6.5f;
 	static constexpr float kInGap = (theme::kBottomBoxBottom - theme::kBottomBoxTop - kNumberCap - 2.f * kTinyJack) / 4.f;
@@ -808,8 +862,12 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	for (int i = 0; i < MIXETTE::kTracks; i++) {
 		const theme::Pos filter = theme::specific(theme::col(i, MIXETTE::kTracks, kStripsWidth), kFilterY);
 		addParam(theme::param<BidooSmallBlueKnob>(filter, module, MIXETTE::FILTER_PARAMS + i));
+		MixetteSmallTrimpot *comp = theme::param<MixetteSmallTrimpot>(filter.down(kToComp), module, MIXETTE::COMP_PARAMS + i);
+		comp->setColour(PINK_BIDOO);
+		addParam(comp);
+		addChild(theme::light<SmallLight<YellowLight>>(filter.offset(kGrRight, kToComp), module, MIXETTE::GR_LIGHTS + i));
 		for (int j = 0; j < MIXETTE::kAux; j++) {
-			MixetteAuxTrimpot *aux = theme::param<MixetteAuxTrimpot>(filter.down(kToAux + kAuxPitch * j), module, MIXETTE::AUX_PARAMS + i * MIXETTE::kAux + j);
+			MixetteSmallTrimpot *aux = theme::param<MixetteSmallTrimpot>(filter.down(kToAux + kAuxPitch * j), module, MIXETTE::AUX_PARAMS + i * MIXETTE::kAux + j);
 			aux->setColour(kAuxColour[j]);
 			addParam(aux);
 		}

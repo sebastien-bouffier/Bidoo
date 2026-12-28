@@ -8,6 +8,7 @@
 #include "MixetteEngine.hpp"
 
 #include "bidoo/dsp/core/IdleGate.h"
+#include "bidoo/dsp/dynamics/CharacterCompressor.h"
 #include "bidoo/dsp/filters/DiodeLadder.h"
 #include "bidoo/dsp/filters/VoiceFilters.h"
 
@@ -24,6 +25,7 @@ namespace vf = bidoo::dsp::voicefilters;
 using bidoo::dsp::DiodeLadder;
 using vf::SvfC;
 using vf::SvfS;
+using bidoo::dsp::CharacterCompressor;
 
 namespace {
 
@@ -639,8 +641,54 @@ struct Unit {
 	}
 };
 
+// A track's compressor, after its filter and before its fader, its sends and its cue. It runs only while COMP is up
+// or a reduction is still on its way back: at 0 the track's samples are not touched.
+struct Comp {
+	CharacterCompressor cell;
+	float amount = 0.f;      // COMP, smoothed
+	float setAmount = -1.f;  // what the cell's settings were made for (-1: none yet)
+	int setCharacter = -1, setTimes = -1;
+	float makeup = 1.f;
+	Ramp gMake, gWet;        // the makeup, and the compressed track against the untouched one (1 while it runs)
+	bool live = false;
+
+	void stop()
+	{
+		cell.reset();
+		live = false;
+		setAmount = -1.f;
+	}
+
+	// COMP's law: the threshold falls and the ratio rises together, from 0 dB and 1:1 at 0 to -20 dB and 4:1 at the
+	// top (0 dB is 5 V); the threshold on a square root, so the first quarter of the knob already holds the peaks.
+	// The makeup is the reduction of the static curve at a reference level that goes from -10 to -14 dB with the
+	// knob, trimmed where a character and its times catch more, or less, than the curve says. Tuned on a drum loop
+	// and a pad at 5 V peak: the track stays within 1.5 dB of its loudness for every character, time and setting,
+	// and the drums' peaks rise by 5 dB at most (a deeper law, -30 dB and 8:1, kept the loudness as well but let the
+	// kick's attack out 13 dB higher, into the master).
+	void configure(float a, int character, int times)
+	{
+		static constexpr float kAttack[kCompTimesCount] = {1.f, 10.f, 30.f};    // ms
+		static constexpr float kRelease[kCompTimesCount] = {60.f, 150.f, 400.f};
+		static constexpr float kHold[kCompTimesCount] = {10.f, 0.f, 0.f};       // fast: a bass does not shake it
+		static constexpr float kTrim[kCompCharacters][kCompTimesCount] = {
+			{3.8f, 1.8f, 1.5f}, {4.f, 3.1f, 3.f}, {0.5f, 0.6f, 0.5f}, {3.6f, 1.9f, 1.5f}};
+		const float threshold = -20.f * std::sqrt(a), ratio = 1.f + 3.f * a;
+		cell.setType(character);
+		cell.setHold(kHold[times]);
+		cell.setParams(threshold, ratio, kAttack[times], kRelease[times]);
+		const float makeupDb = -CharacterCompressor::staticGrDb(character, -10.f - 4.f * a, threshold, ratio)
+		                       + kTrim[character][times] * a;
+		makeup = std::pow(10.f, makeupDb * 0.05f);
+		setAmount = a;
+		setCharacter = character;
+		setTimes = times;
+	}
+};
+
 struct Track {
 	Unit unit;
+	Comp comp;
 	Ramp gMain, gCue, gAux[kAux];
 	// The pan: the place is smoothed, and the two gains follow it along the equal-power curve
 	Ramp gPan[2];
@@ -671,6 +719,18 @@ inline float guard(float v) { return v < -24.f ? -24.f : v > 24.f ? 24.f : v; }
 
 const char* typeCode(int type) { return kCodes[clampType(type)]; }
 const char* typeName(int type) { return kNames[clampType(type)]; }
+
+const char* compCharacterName(int character)
+{
+	static const char* const names[kCompCharacters] = {"VCA", "FET", "Opto", "Vari-Mu"};
+	return names[character < 0 || character >= kCompCharacters ? 0 : character];
+}
+
+const char* compTimesName(int times)
+{
+	static const char* const names[kCompTimesCount] = {"Fast", "Medium", "Slow"};
+	return names[times < 0 || times >= kCompTimesCount ? kCompMedium : times];
+}
 
 struct Engine::Impl {
 	Rates r;
@@ -706,6 +766,8 @@ void Engine::prepare(double sampleRate)
 			ch.ladder.prepare(fs, ladderFactor(fs, false));
 		}
 	}
+	for (Track& k : m.tr)
+		k.comp.cell.prepare(fs);
 	reset();
 }
 
@@ -715,11 +777,15 @@ void Engine::reset()
 	for (Track& k : m.tr) {
 		k.unit.idle();
 		k.peak = 0.f;
+		k.comp.stop();
+		k.comp.amount = 0.f;
 	}
 	m.master.idle();
 	m.peakMain[0] = m.peakMain[1] = 0.f;
 	m.first = true; // the next control() puts every gain at its place without a ramp
 	for (float& v : trackMeter)
+		v = 0.f;
+	for (float& v : trackGr)
 		v = 0.f;
 	mainMeter[0] = mainMeter[1] = 0.f;
 }
@@ -754,6 +820,8 @@ void Engine::control(const Controls& c)
 
 	float gA, gB;
 	crossfaderGains(c.xfade, c.curve, gA, gB);
+	const int compCharacter = c.compCharacter >= 0 && c.compCharacter < kCompCharacters ? c.compCharacter : kCompVca;
+	const int compTimes = c.compTimes >= 0 && c.compTimes < kCompTimesCount ? c.compTimes : kCompMedium;
 
 	for (int t = 0; t < kTracks; t++) {
 		Track& k = m.tr[t];
@@ -800,6 +868,34 @@ void Engine::control(const Controls& c)
 		float knob = c.filter[t];
 		knob = knob >= -1.f && knob <= 1.f ? knob : (knob > 1.f ? 1.f : knob < -1.f ? -1.f : 0.f);
 		k.unit.control(clampType(c.type[t]), knob, m.resTrack, k.on, r);
+
+		// The compressor. Its settings change with the smoothed knob, its makeup on a ramp; a change of character
+		// or times moves the reduction along its own attack and release, so nothing clicks.
+		Comp& q = k.comp;
+		const float amount = c.comp[t] > 0.f ? (c.comp[t] < 1.f ? c.comp[t] : 1.f) : 0.f; // a NaN reads as 0
+		follow(q.amount, amount);
+		if (!k.on) {
+			if (q.live)
+				q.stop();
+		}
+		else {
+			if (q.amount > 0.f && !q.live) {
+				q.live = true;
+				q.gMake.set(1.f, 1.f); // from the untouched track
+				q.gWet.set(1.f, 1.f);
+			}
+			if (q.live) {
+				if (q.amount != q.setAmount || compCharacter != q.setCharacter || compTimes != q.setTimes)
+					q.configure(q.amount, compCharacter, compTimes);
+				q.gMake.set(q.makeup, gc);
+				// at 0 the compressed track fades into the untouched one once the reduction is back, then it stops
+				q.gWet.set(q.amount > 0.f || q.cell.getGrDb() < -0.01f ? 1.f : 0.f, gc);
+				if (q.gWet.at(0.f))
+					q.stop();
+			}
+		}
+		trackGr[t] = q.live ? std::max(0.f, -q.cell.getGrDb()) : 0.f;
+
 		trackMeter[t] = std::max(k.peak * 5.f, trackMeter[t] * r.meterFall);
 		if (trackMeter[t] < 1e-4f)
 			trackMeter[t] = 0.f;
@@ -855,6 +951,16 @@ void Engine::process(Frame& f)
 		float l = fromVolts(f.in[t][0]);
 		float r = k.stereo ? fromVolts(f.in[t][1]) : l;
 		k.unit.tickPair(l, r, k.stereo);
+		if (k.comp.live) {
+			// the detector hears both sides (the louder one); processBlock() rests while the track is silent
+			Comp& q = k.comp;
+			float g = std::max(std::fabs(l), std::fabs(r));
+			q.cell.processBlock(&g, &g, 1);
+			const float w = q.gWet.next();
+			const float cg = 1.f + w * (g * q.gMake.next() - 1.f);
+			l *= cg;
+			r *= cg;
+		}
 		const float peak = std::max(std::fabs(l), std::fabs(r));
 		if (peak > k.peak)
 			k.peak = peak;
