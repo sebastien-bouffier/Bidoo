@@ -56,6 +56,7 @@ struct Controls {
 	bool ladderHigh = false; // the ladder's core at twice its usual factor, for twice its cost
 	int compCharacter = kCompVca;
 	int compTimes = kCompMedium;
+	bool compAutoGain = true; // each compressor's makeup, set by its knob alone; off: unity, the track only falls
 };
 
 // One sample, in volts.

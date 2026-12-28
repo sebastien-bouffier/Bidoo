@@ -661,11 +661,13 @@ struct Comp {
 
 	// COMP's law: the threshold falls and the ratio rises together, from 0 dB and 1:1 at 0 to -20 dB and 4:1 at the
 	// top (0 dB is 5 V); the threshold on a square root, so the first quarter of the knob already holds the peaks.
-	// The makeup is the reduction of the static curve at a reference level that goes from -10 to -14 dB with the
-	// knob, trimmed where a character and its times catch more, or less, than the curve says. Tuned on a drum loop
-	// and a pad at 5 V peak: the track stays within 1.5 dB of its loudness for every character, time and setting,
-	// and the drums' peaks rise by 5 dB at most (a deeper law, -30 dB and 8:1, kept the loudness as well but let the
-	// kick's attack out 13 dB higher, into the master).
+	// The makeup (the auto gain, on by default) is the reduction of the static curve at a reference level that goes
+	// from -10 to -14 dB with the knob, trimmed where a character and its times catch more, or less, than the curve
+	// says: a static gain set by the knob, as FabFilter Pro-C's, never by the signal, so it does not pump. Tuned on a
+	// drum loop and a pad at 5 V peak: the track stays within about 1.5 dB of its loudness for every character, time
+	// and setting (2.5 dB at most, on a mix at 1.26 V RMS: tools/tests/mixette_engine_test.cpp), and the drums'
+	// peaks rise by 5 dB at most (a deeper law, -30 dB and 8:1, kept the loudness as well but let the kick's attack
+	// out 13 dB higher, into the master).
 	void configure(float a, int character, int times)
 	{
 		static constexpr float kAttack[kCompTimesCount] = {1.f, 10.f, 30.f};    // ms
@@ -869,8 +871,9 @@ void Engine::control(const Controls& c)
 		knob = knob >= -1.f && knob <= 1.f ? knob : (knob > 1.f ? 1.f : knob < -1.f ? -1.f : 0.f);
 		k.unit.control(clampType(c.type[t]), knob, m.resTrack, k.on, r);
 
-		// The compressor. Its settings change with the smoothed knob, its makeup on a ramp; a change of character
-		// or times moves the reduction along its own attack and release, so nothing clicks.
+		// The compressor. Its settings change with the smoothed knob, its makeup on a ramp (auto gain off: a ramp
+		// to unity); a change of character or times moves the reduction along its own attack and release, so
+		// nothing clicks.
 		Comp& q = k.comp;
 		const float amount = c.comp[t] > 0.f ? (c.comp[t] < 1.f ? c.comp[t] : 1.f) : 0.f; // a NaN reads as 0
 		follow(q.amount, amount);
@@ -887,7 +890,7 @@ void Engine::control(const Controls& c)
 			if (q.live) {
 				if (q.amount != q.setAmount || compCharacter != q.setCharacter || compTimes != q.setTimes)
 					q.configure(q.amount, compCharacter, compTimes);
-				q.gMake.set(q.makeup, gc);
+				q.gMake.set(c.compAutoGain ? q.makeup : 1.f, gc);
 				// at 0 the compressed track fades into the untouched one once the reduction is back, then it stops
 				q.gWet.set(q.amount > 0.f || q.cell.getGrDb() < -0.01f ? 1.f : 0.f, gc);
 				if (q.gWet.at(0.f))
