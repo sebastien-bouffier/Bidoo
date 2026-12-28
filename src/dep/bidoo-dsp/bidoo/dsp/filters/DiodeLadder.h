@@ -54,37 +54,55 @@ public:
 
     void prepare (double sampleRate) noexcept
     {
-        sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
-        fs = sampleRate;
-        const double c = 2.0 * sampleRate;
-        auto set = [c] (Section& q, double zero, double pole)
-        {
-            q.b0 = (c + zero) / (c + pole);
-            q.b1 = (zero - c) / (c + pole);
-            q.a1 = (pole - c) / (c + pole);
-        };
-        set (pre[0], 109.9, 578.1);
-        set (pre[1], 34.0, 97.5);
-        set (post[0], 0.0, 38.5);
-        set (post[1], 0.0, 20.0);
-        set (post[2], 0.0, 4.45);
-        set (fb[0], 0.0, 4.45);
-        set (fb[1], 4.40, 7.41);
-        set (fb[2], 0.0, 20.0);
-        set (fb[3], 0.0, 38.5);
-        set (fb[4], 46.5, 97.5);
-        set (fb[5], 0.0, 578.1);
-        fbGain = 1.0;
-        for (const auto& q : fb)
-            fbGain *= q.b0;
+        design (safeSampleRate (sampleRate)); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
         reset();
+    }
+
+    // The rate changes while the ladder plays (an oversampling factor switched, F-1502): the sections are designed at
+    // the new rate and every state carries over as the same analog state, the capacitors' voltages and the currents
+    // through them, so the ladder plays on as one that had run at the new rate. From the next process () on, g is the
+    // new rate's (gainForResonance at that rate). The same rate changes nothing. Control rate: it has a tan in it.
+    void setRate (double sampleRate) noexcept
+    {
+        sampleRate = safeSampleRate (sampleRate);
+        if (sampleRate == fs)
+            return;
+        // Each first-order section: its last input and output (io[k], io[k + 1]), from its state at the old
+        // coefficients (z = b1 x - a1 y); the new section takes the state it would have after that same step.
+        double preIo[3], fbIo[7], postIo[4];
+        auto trace = [] (const Section* q, int n, double x, double* io)
+        {
+            io[0] = x;
+            for (int k = 0; k < n; ++k)
+                io[k + 1] = x = std::abs (q[k].a1) > 1.0e-9 ? (q[k].b1 * x - q[k].z) / q[k].a1 : x;
+        };
+        trace (pre, 2, xLast, preIo);
+        trace (fb, 6, v[3], fbIo);
+        trace (post, 3, 1.06 * v[3], postIo);
+
+        // the ladder: its state is s = v + g I, the node's voltage and the step's current through it; the currents
+        // stay, g becomes the new rate's for the same cutoff (the bilinear warp of gainForResonance)
+        const double ratio = gainRatio (gLast, sampleRate / fs);
+        for (int i = 0; i < 4; ++i)
+            s[i] = v[i] + (s[i] - v[i]) * ratio;
+        gLast *= ratio; // the new rate's g: a second setRate before any process () starts from it
+
+        design (sampleRate);
+        auto carry = [] (Section* q, int n, const double* io)
+        {
+            for (int k = 0; k < n; ++k)
+                q[k].z = q[k].b1 * io[k] - q[k].a1 * io[k + 1];
+        };
+        carry (pre, 2, preIo);
+        carry (fb, 6, fbIo);
+        carry (post, 3, postIo);
     }
 
     void reset() noexcept
     {
         for (int i = 0; i < 4; ++i)
             s[i] = v[i] = 0.0;
-        uLast = 0.0;
+        uLast = xLast = gLast = 0.0;
         for (auto& q : pre)
             q.z = 0.0;
         for (auto& q : post)
@@ -112,49 +130,64 @@ public:
     // One sample. g from gainForResonance (glide it across a control block), K the resonance loop's gain.
     BIDOO_DSP_INLINE double process (double x, double g, double K) noexcept
     {
-        // the branch conductances, from the last solution
-        const double r1 = conductance (bend * (uLast - v[0]) + offset);
-        const double r2 = conductance (bend * (v[0] - v[1]));
-        const double r3 = conductance (bend * (v[1] - v[2]));
-        const double r4 = conductance (bend * (v[2] - v[3]));
+        xLast = x;
+        gLast = g;
+        // the branches' conductances from the last solution, times the integrators' gain; the last branch counts
+        // twice (the small capacitor)
+        const double g1 = g * conductance (bend * (uLast - v[0]) + offset);
+        const double g2 = g * conductance (bend * (v[0] - v[1]));
+        const double g3 = g * conductance (bend * (v[1] - v[2]));
+        const double g4 = g * conductance (bend * (v[2] - v[3]));
+        const double a4 = 2.0 * g4;
 
-        // tridiagonal elimination from the last node (the small capacitor: its branch counts twice)
-        const double a4 = 2.0 * g * r4;
-        const double den4 = 1.0 / (1.0 + a4);
-        const double al4 = a4 * den4, be4 = s[3] * den4;
-        const double g3 = g * r3, g4 = g * r4, g2 = g * r2, g1 = g * r1;
-        const double den3 = 1.0 / (1.0 + g3 + g4 * (1.0 - al4));
-        const double al3 = g3 * den3, be3 = (s[2] + g4 * be4) * den3;
-        const double den2 = 1.0 / (1.0 + g2 + g3 * (1.0 - al3));
-        const double al2 = g2 * den2, be2 = (s[1] + g3 * be3) * den2;
-        const double den1 = 1.0 / (1.0 + g1 + g2 * (1.0 - al2));
-        const double al1 = g1 * den1, be1 = (s[0] + g2 * be2) * den1;
+        // The nodes: M v = (g1 u + s0, s1, s2, s3), M tridiagonal with 1 + g1 + g2, 1 + g2 + g3, 1 + g3 + g4, 1 + a4
+        // on the diagonal, -g2, -g3, -g4 above it and -g2, -g3, -a4 under it. Every minor of M is a sum of positive
+        // products, so the solution comes in closed form with nothing cancelling, det v_i = A_i u + B_i, and the loop
+        // waits for one division (two, side by side) where the elimination node by node waited for five in a row
+        // (F-1502).
+        const double m0 = 1.0 + g1 + g2;
+        const double M01 = (1.0 + g1) * (1.0 + g2) + g2; // minors from the first node
+        const double N01 = M01 + g3 * m0;
+        const double gM = g3 * M01;
+        const double T = N01 * (1.0 + g4) + gM;
+        const double q4 = 1.0 + a4; // and from the last
+        const double R3 = q4 + g4;
+        const double Q3 = (1.0 + g3) * q4 + g4;
+        const double Q2 = (1.0 + g2) * Q3 + g3 * R3;
+        const double det = N01 * R3 + q4 * gM;
+        const double P3 = q4 * s[2] + g4 * s[3];
+        const double h = g2 * s[0] + m0 * s[1];
+        const double g12 = g1 * g2, g123 = g12 * g3;
+        const double G = g123 * a4; // the output's gain from u
+        const double D = a4 * (g3 * h + N01 * s[2]) + T * s[3];
 
-        // what the feedback chain says with no new input
+        // what the feedback chain says with no new input, after each of its sections: f = fbGain y + fs0
+        double fq[6];
         double fs0 = 0.0;
-        for (const auto& q : fb)
-            fs0 = q.b0 * fs0 + q.z;
+        for (int k = 0; k < 6; ++k)
+            fq[k] = fs0 = fb[k].b0 * fs0 + fb[k].z;
 
-        // y = gamma u + delta, u = xIn - K (fbGain y + fs0): the delay-free loop
+        // y = (G u + D) / det, u = xIn - K (fbGain y + fs0): the delay-free loop
         double xIn = x;
         for (auto& q : pre)
             xIn = q.step (xIn);
-        const double gamma = al4 * al3 * al2 * al1;
-        const double delta = be4 + al4 * (be3 + al3 * (be2 + al2 * be1));
-        const double y = (gamma * (xIn - K * fs0) + delta) / (1.0 + gamma * K * fbGain);
+        const double X = xIn - K * fs0, Kfb = K * fbGain;
+        const double invLoop = 1.0 / (det + Kfb * G), invDet = 1.0 / det;
+        const double y = (G * X + D) * invLoop;
+        const double u = (X * det - Kfb * D) * invLoop;
 
-        double f = y;
-        for (auto& q : fb)
-            f = q.step (f);
-        const double u = xIn - K * f;
-
-        v[0] = al1 * u + be1;
-        v[1] = al2 * v[0] + be2;
-        v[2] = al3 * v[1] + be3;
+        v[0] = (g1 * Q2 * invDet) * u + (Q2 * s[0] + g2 * (Q3 * s[1] + g3 * P3)) * invDet;
+        v[1] = (g12 * Q3 * invDet) * u + (Q3 * h + g3 * m0 * P3) * invDet;
+        v[2] = (g123 * q4 * invDet) * u + (g3 * q4 * h + N01 * P3) * invDet;
         v[3] = y;
         for (int i = 0; i < 4; ++i)
             s[i] = 2.0 * v[i] - s[i];
         uLast = u;
+
+        // the feedback chain takes y: section k's input is fbP[k-1] y + fq[k-1], its state z' = e x - a1 z
+        fb[0].z = fbE[0] * y - fb[0].a1 * fb[0].z;
+        for (int k = 1; k < 6; ++k)
+            fb[k].z = fbE[k] * (fbP[k - 1] * y + fq[k - 1]) - fb[k].a1 * fb[k].z;
 
         double out = 1.06 * y;
         for (auto& q : post)
@@ -167,13 +200,15 @@ public:
         return out;
     }
 
-    // tanh (x) / x; 7/6 Pade (as shaping/TanhPade.h) with the x's taken out, 1 / |x| past where it meets 1.
+    // tanh (x) / x; 7/6 Pade (as shaping/TanhPade.h) with the x's taken out, 1 / |x| past where it meets 1. No branch
+    // (a driven ladder crosses the knee at random) and the polynomials in two halves (Estrin): it is on the loop's path.
     static BIDOO_DSP_INLINE double conductance (double x) noexcept
     {
-        const double x2 = x * x;
-        if (x2 >= 24.7)
-            return 1.0 / std::sqrt (x2);
-        return (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2))) / (135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2)));
+        const double x2 = x * x, x4 = x2 * x2;
+        const double num = (135135.0 + 17325.0 * x2) + x4 * (378.0 + x2);
+        const double den = (135135.0 + 62370.0 * x2) + x4 * (3150.0 + 28.0 * x2);
+        const bool past = x2 >= 24.7;
+        return (past ? 1.0 : num) / (past ? std::abs (x) : den);
     }
 
     // Always true since process() recovers by itself; kept for the callers that still check.
@@ -198,11 +233,49 @@ private:
         }
     };
 
+    void design (double sampleRate) noexcept
+    {
+        fs = sampleRate;
+        const double c = 2.0 * sampleRate;
+        auto set = [c] (Section& q, double zero, double pole)
+        {
+            q.b0 = (c + zero) / (c + pole);
+            q.b1 = (zero - c) / (c + pole);
+            q.a1 = (pole - c) / (c + pole);
+        };
+        set (pre[0], 109.9, 578.1);
+        set (pre[1], 34.0, 97.5);
+        set (post[0], 0.0, 38.5);
+        set (post[1], 0.0, 20.0);
+        set (post[2], 0.0, 4.45);
+        static constexpr double fbZero[6] = { 0.0, 4.40, 0.0, 0.0, 46.5, 0.0 };
+        static constexpr double fbPole[6] = { 4.45, 7.41, 20.0, 38.5, 97.5, 578.1 };
+        fbGain = 1.0;
+        for (int k = 0; k < 6; ++k)
+        {
+            set (fb[k], fbZero[k], fbPole[k]);
+            fbGain *= fb[k].b0;
+            fbP[k] = fbGain;
+            // b1 - a1 b0 without its cancellation: the state's gain from the section's input
+            fbE[k] = 2.0 * c * (fbZero[k] - fbPole[k]) / ((c + fbPole[k]) * (c + fbPole[k]));
+        }
+    }
+
+    // g at a rate `times` the present one over g here, for the same cutoff
+    static double gainRatio (double g, double times) noexcept
+    {
+        if (! (g > 0.0 && g < 1.0e6))
+            return 1.0 / times;
+        const double t = kSqrt2 * g;
+        return std::tan (std::fmin (std::atan (t) / times, 1.5)) / t;
+    }
+
     double fs = 48000.0;
     double s[4] = {}, v[4] = {};
-    double uLast = 0.0;
+    double uLast = 0.0, xLast = 0.0, gLast = 0.0;
     double bend = 1.0, offset = 0.0, fbGain = 1.0;
     Section pre[2], post[3], fb[6];
+    double fbP[6] = {}, fbE[6] = {}; // the chain's gain up to each section, each section's e
 };
 // The ladder at the host's rate, its core at 8 x (384 kHz from 48 kHz). The diodes turn whatever reaches them into
 // harmonics of every order: at 1 x, driven (K 3, bend 8, asymmetry 0.3) they fold back to +11 dB against its own output
