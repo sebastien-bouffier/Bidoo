@@ -440,10 +440,10 @@ struct MixetteMeter : TransparentWidget {
 // tools/panels/mixette.py): the cap's gain in dB, the yellow line's, and the light in dB under 10 V, where an audio
 // interface clips. So the light is drawn on the fader's law (40 log10 of the position), not on the main meters' scale.
 struct MixetteFader : app::SliderKnob {
-	static constexpr float kSlotWidth = 11.f, kSlotHeight = 75.f;
+	static constexpr float kSlotWidth = 11.f, kSlotHeight = 102.5f;
 	static constexpr float kOverhang = 1.5f;                     // the cap is that much wider than the slot, each side
 	static constexpr float kCapHeight = 6.f, kCapMargin = 1.f;   // the cap stops 1 px short of the slot's ends
-	static constexpr float kTravel = kSlotHeight - 2.f * kCapMargin - kCapHeight;   // 67 px
+	static constexpr float kTravel = kSlotHeight - 2.f * kCapMargin - kCapHeight;   // 94.5 px
 	static constexpr float kShown = 0.01f;                       // the light shows from 10 mV
 	const float *level = nullptr;    // the track's peak after its filter (before its pan and its fader), in volts
 	std::function<float()> held;     // the level a LEVEL cable holds the track at, 0 to 1; under 0 without a cable
@@ -835,15 +835,16 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	// The same numbers as tools/panels/mixette.py. A mixer's strip is denser than the grid's 46 px rows (as ACnE's
 	// is), so a strip steps down from its filter knob, and the master's columns step from its first jack's.
 	static constexpr float kStripsWidth = 500.f;   // the 16 strips are the grid's columns over the left 500 px
-	static constexpr float kFilterY = 82.f;
-	// under the filter, in the order the sound goes: COMP and its gain-reduction light, the three sends, the pan
-	static constexpr float kToComp = 31.5f, kGrRight = 12.f;
-	static constexpr float kToAux = 56.5f, kAuxPitch = 17.f, kToPan = 117.f;
-	static constexpr float kToAssign = 143.f;
+	static constexpr float kFilterY = 73.f;
+	// under the filter, in the order the sound goes: COMP and its gain-reduction light, the three sends, the pan, 3 px
+	// between the rows; the rows' names are written once, upright, in the panel's left margin
+	static constexpr float kToComp = 24.5f, kGrRight = 13.5f;
+	static constexpr float kToAux = 44.5f, kAuxPitch = 17.f, kToPan = 98.5f;
+	static constexpr float kToAssign = 124.5f;
 	// the fader fills the strip's right half from the switch down to the bottom box; its slot is the track's meter.
 	// Cue, then mute, are at its left, beside the top of its travel; the scale's numbers are printed under them
-	static constexpr float kButtonsLeft = -8.f, kToCue = 161.5f, kToMute = 176.5f;
-	static constexpr float kToFader = 191.5f, kFaderRight = 7.5f;              // the fader's centre: its slot is y 236 to 311
+	static constexpr float kButtonsLeft = -8.f, kToCue = 143.f, kToMute = 158.f;
+	static constexpr float kToFader = 186.75f, kFaderRight = 7.5f;             // the fader's centre: its slot is y 208.5 to 311
 	// the number and the two jacks share the bottom row's box, on the strip's line, one gap above, between and below them all
 	static constexpr float kTinyJack = 15.f, kNumberCap = 1493.f / 2048.f * 6.5f;
 	static constexpr float kInGap = (theme::kBottomBoxBottom - theme::kBottomBoxTop - kNumberCap - 2.f * kTinyJack) / 4.f;
@@ -862,7 +863,7 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	for (int i = 0; i < MIXETTE::kTracks; i++) {
 		const theme::Pos filter = theme::specific(theme::col(i, MIXETTE::kTracks, kStripsWidth), kFilterY);
 		addParam(theme::param<BidooSmallBlueKnob>(filter, module, MIXETTE::FILTER_PARAMS + i));
-		MixetteSmallTrimpot *comp = theme::param<MixetteSmallTrimpot>(filter.down(kToComp), module, MIXETTE::COMP_PARAMS + i);
+		MixetteAuxTrimpot *comp = theme::param<MixetteAuxTrimpot>(filter.down(kToComp), module, MIXETTE::COMP_PARAMS + i);
 		comp->setColour(PINK_BIDOO);
 		addParam(comp);
 		addChild(theme::light<SmallLight<YellowLight>>(filter.offset(kGrRight, kToComp), module, MIXETTE::GR_LIGHTS + i));

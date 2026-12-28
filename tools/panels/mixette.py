@@ -3,6 +3,8 @@
 import os
 import re
 import panel_kit as k
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.transformPen import TransformPen
 
 PW = 660
 K = k.K
@@ -17,23 +19,23 @@ STRIPS_W = 500                      # strips at k.col(i, 16, 500) = 25 + 30 i
 # The title is centred on the panel, 5 px from strip 11's line and 4 px from its B: the strips' grid can't move
 # and neither can the title, so `make_all.py --align` names those five pairs. They are 50 px apart in height.
 SCREEN_H = 24                       # the tracks' screen: one cell a strip
-FILTER_Y = 82
-TO_FILTER_LABEL = -15               # a small knob under a 24 px screen: the theme's 18 would touch the screen
+FILTER_Y = 73                       # the filter knob (24 px) 3 px under the screen
 # Under the filter, in the order the sound goes: COMP (the track's compressor, its gain-reduction light at the
-# knob's right), the three aux sends, PAN. COMP and the sends are the strip's small trimpots (MixetteSmallTrimpot,
-# 5.3 mm), PAN the full one (6.3 mm). A label stands 2 px over the knob above it and 2.7 px over its own knob.
-TO_COMP_LABEL = 21
-TO_COMP = 31.5
-GR_LIGHT_RIGHT = 12                 # the light's centre, right of the strip's line: 1.2 px clear of the knob
-TO_AUX_LABEL = 46
-TO_AUX, AUX_PITCH = 56.5, 17
-TO_PAN_LABEL = 105                  # the pan's trimpot is 12 px under it
-TO_AB_LABEL = 133                   # A and B over the two ends of the assign switch
+# knob's right), the three aux sends, PAN. COMP and PAN are the strip's full trimpots (MixetteAuxTrimpot, 6.3 mm),
+# the sends the small ones (MixetteSmallTrimpot, 5.3 mm), 3 px between the rows. The rows' names are written once,
+# upright from the bottom, in the panel's left margin (ROW_CAPTION_X), level with the knobs they name: AUX once for
+# the three sends. Sixteen copies would stand in the 6 px between two filter knobs, touching both.
+TO_COMP = 24.5
+GR_LIGHT_RIGHT = 13.5               # the light's centre, right of the strip's line: 1.2 px clear of the knob
+TO_AUX, AUX_PITCH = 44.5, 17
+TO_PAN = 98.5
+ROW_CAPTION_X = 5                   # the captions' centre line: 2.6 px from the edge, 5.6 px from the filter knob
+TO_AB_LABEL = 114.5                 # A and B over the two ends of the assign switch, 2 px under the pan
 AB_STEP = 9
 # The fader: its slot is the track's meter (MixetteFader in src/MIXETTE.cpp), 2 px right of the strip's line, with the
 # cue and mute buttons at its left. The gain is the cap's position squared, so a tick stands at 10^(-dB/40) of the
 # cap's travel; the slot's light is drawn on the same law under 10 V, so one scale reads both.
-TO_SLOT, SLOT_H, SLOT_LEFT = 154, 75, 2
+TO_SLOT, SLOT_H, SLOT_LEFT = 135.5, 102.5, 2
 CAP_H, CAP_MARGIN = 6, 1            # the cap stops 1 px short of the slot's ends
 TRAVEL = SLOT_H - 2 * CAP_MARGIN - CAP_H
 SCALE = (0, 6, 12, 18, 24, 36, 48)  # dB under the top of the travel
@@ -93,7 +95,35 @@ def line(x0, y0, x1, y1, col, width):
 def dot(x, y, r, fill):
     return f'<circle cx="{x*K:.3f}" cy="{y*K:.3f}" r="{r*K:.3f}" style="fill:{fill};stroke:{DOT_EDGE};stroke-width:{0.8*K:.3f}"/>'
 
+def vtext(s, x, y, size, col):
+    # a caption upright from the bottom, its capitals centred on x, its length on y (the same paths as k.text)
+    sc = size * k.K / k._upm
+    w = sum(k._glyphs[k._cmap[ord(c)]].width for c in s) * sc
+    X = x * k.K + k.CAP_HEIGHT * size * k.K / 2     # the baseline, at the capitals' right
+    Y = y * k.K + w / 2                             # where the word starts, at its bottom
+    out = []
+    for c in s:
+        g = k._glyphs[k._cmap[ord(c)]]
+        p = SVGPathPen(k._glyphs)
+        g.draw(TransformPen(p, (0, -sc, -sc, 0, X, Y)))
+        d = p.getCommands()
+        if d:
+            out.append(f'<path style="fill:{col};stroke:none" d="{d}"/>')
+        Y -= g.width * sc
+    return ''.join(out), (y - w / 2 / k.K, y + w / 2 / k.K)
+
+def row_captions(out):
+    rows = (('FILTER', 0), ('COMP', TO_COMP), ('AUX', TO_AUX + AUX_PITCH), ('PAN', TO_PAN))
+    spans = []
+    for s, dy in rows:
+        svg, span = vtext(s, ROW_CAPTION_X, FILTER_Y + dy, SMALL, k.INK)
+        out.append(svg)
+        spans.append(span)
+    for a, b in zip(spans, spans[1:]):
+        assert b[0] - a[1] >= 1.5, ('row captions too close', a, b)
+
 def strips(out):
+    row_captions(out)
     out.append(k.screen(k.MARGIN, k.SCREEN_TOP, STRIPS_W - 2 * k.MARGIN, SCREEN_H))
     out.append(k.box(k.MARGIN, k.BOTTOM_TOP, STRIPS_W - 2 * k.MARGIN, k.BOTTOM_BOTTOM - k.BOTTOM_TOP, k.INPUT))
     for i in range(TRACKS):
@@ -101,10 +131,6 @@ def strips(out):
         if i:   # the cells of the screen
             x = cx - (STRIPS_W - 2 * k.MARGIN) / TRACKS / 2
             out.append(line(x, k.SCREEN_TOP + 1, x, k.SCREEN_TOP + SCREEN_H - 1, k.FRAME, 0.5))
-        out.append(k.text('FILTER', cx, FILTER_Y + TO_FILTER_LABEL, SMALL, k.INK))
-        out.append(k.text('COMP', cx, FILTER_Y + TO_COMP_LABEL, SMALL, k.INK))
-        out.append(k.text('AUX', cx, FILTER_Y + TO_AUX_LABEL, SMALL, k.INK))
-        out.append(k.text('PAN', cx, FILTER_Y + TO_PAN_LABEL, SMALL, k.INK))
         out.append(k.text('A', cx - AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))
         out.append(k.text('B', cx + AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))
         # the fader's scale, on the slot's left edge; its numbers in the column of the switch's A
