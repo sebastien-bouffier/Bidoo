@@ -56,6 +56,7 @@ static const std::map<std::string, std::pair<std::vector<int>, int>> kEffects = 
 	{"ziNC", {{0, 1}, 0}}, {"HCTIP", {{0}, 0}}, {"SPORE", {{0}, 0}}, {"FREIN", {{0}, 0}},
 	{"rabBIT", {{0, 1}, 0}}, {"BISTROT", {{0}, 0}}, {"MS", {{0, 1}, 2}}, {"COPIA", {{0, 1}, 0}},
 	{"DOSE", {{0}, 0}}, {"fLAME", {{0, 1}, 0}},
+	{"MIXETTE", {{0, 16}, 8}},   // track 1 left and right, MAIN L
 };
 
 // set before the NaN / inf check so the path under test runs: a compressor that compresses (ratio 4:1, -20 dB),

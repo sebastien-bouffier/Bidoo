@@ -26,7 +26,7 @@ ROWS = [
 	 ("Blank panel", ["VOID"])],
 	[("Filters", ["lIMbO", "pErCO", "FILTRE", "BAFIS", "ziNC"]),
 	 ("Reverbs and effects", ["REI", "RICOCHET", "HCTIP", "SPORE", "FREIN", "rabBIT", "BISTROT"]),
-	 ("Mixing and utilities", ["ACnE", "MS", "SIGMA", "DOSE"])],
+	 ("Mixing and utilities", ["ACnE", "MIXETTE", "MS", "SIGMA", "DOSE"])],
 ]
 
 def font():

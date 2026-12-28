@@ -26,6 +26,7 @@ void init(rack::Plugin *p) {
 	p->addModel(modelLAMBDA);
 	p->addModel(modelBANCAU);
 	p->addModel(modelACNE);
+	p->addModel(modelMIXETTE);
 	p->addModel(modelMS);
 	p->addModel(modelDUKE);
 	p->addModel(modelMOIRE);

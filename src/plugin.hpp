@@ -32,6 +32,7 @@ extern Model *modelCHUTE;
 extern Model *modelRATEAU;
 extern Model *modelLATE;
 extern Model *modelACNE;
+extern Model *modelMIXETTE;
 extern Model *modelMS;
 extern Model *modelOUAIVE;
 extern Model *modelEDSAROS;

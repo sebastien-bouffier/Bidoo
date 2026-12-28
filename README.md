@@ -5,7 +5,7 @@
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg?style=flat-square)
 ![Language](https://img.shields.io/badge/language-C++-yellow.svg?style=flat-square)
 
-Version **2.7.21**: 57 modules. What changed in each version: [changelog](changelog.md).
+Version **2.7.22**: 58 modules. What changed in each version: [changelog](changelog.md).
 
 ![All the modules of the plugin](docs/modules.png)
 
@@ -21,6 +21,8 @@ This program is free software: you can redistribute it and/or modify it under th
 
 All **graphics** in the `res` directory are copyright © 2019 Sébastien Bouffier (sebastien.bouffier@gmail.com) and licensed under [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).
 
+One picture comes from someone else's drawing: the blender behind mIXeTTe's panel (`res/MIXETTE.svg`, traced in `tools/panels/mixette_parts.svg`) is drawn from [Kitchen-mixer.png](https://commons.wikimedia.org/wiki/File:Kitchen-mixer.png) by Juhele (Openclipart 244711), which its author placed in the public domain under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
 ### Third-party code
 
 The plugin includes the following code, each under its own license, in `src/dep`:
@@ -35,7 +37,7 @@ The plugin includes the following code, each under its own license, in `src/dep`
 | [PFFFT](https://github.com/marton78/pffft) (bidoo-dsp's copy) | Julien Pommier, Hayati Ayguen, Dario Mambro | FFTPACK license, BSD-like (in `src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt`) | sOUNAiRe, fLAME, FiLTRe, HCTIP, liMonADe, EMILE, REI, cOPIA |
 | [LodePNG](https://github.com/lvandeve/lodepng) | Lode Vandevenne | zlib (in `lodepng.h`) | EMILE, liMonADe |
 | Resampler | Laurent de Soras | LGPL-2.1 (`resampler/license.txt`) | antN, eDsaroS, fLAME |
-| bidoo-dsp (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`bidoo-dsp/README.md`) | REI, rICOcHEt, cOPIA, aCiDe, bAFIs, lIMbO, fLAME, baR, mINIBar, zOù MAï, enCORE, póUPrè, maGma, oAï |
+| bidoo-dsp (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`bidoo-dsp/README.md`) | REI, rICOcHEt, cOPIA, aCiDe, bAFIs, lIMbO, fLAME, baR, mINIBar, zOù MAï, enCORE, póUPrè, maGma, oAï, mIXeTTe |
 | Potion voice filter (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`potion/README.md`) | FiLTRe |
 
 ## Donate
