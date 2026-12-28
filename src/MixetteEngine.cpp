@@ -293,6 +293,22 @@ struct Ladder {
 		tail = (std::int64_t) (4.5 * fs);
 		reset();
 	}
+	// The menu changed the core's factor while this ladder plays (F-1518): the core moves to its new rate with its
+	// state (bidoo-dsp's setRate, no reset: a fresh core took the coupling capacitors' 0.22 s to settle), and the
+	// half-bands the old factor left out start from silence. Control rate.
+	void setFactor(int times)
+	{
+		if (times == factor)
+			return;
+		core.setRate(rate * times);
+		if (factor < 2 && times >= 2)
+			up2 = down2 = {};
+		if (factor < 4 && times >= 4)
+			up4 = down4 = {};
+		if (factor < 8 && times >= 8)
+			up8 = down8 = {};
+		factor = times;
+	}
 	void reset()
 	{
 		idle.reset();
@@ -486,20 +502,28 @@ struct Unit {
 
 	void start(int wantType, int wantSide, float res, const Rates& r)
 	{
+		// a ladder that plays and only changes its factor (the menu) plays on; any other starts from silence
+		const bool playsOn = active && type == kLadder && wantType == kLadder && wantSide == side;
 		type = wantType;
 		side = wantSide;
 		ladderTimes = r.ladderTimes;
 		if (type == kLadder)
-			for (Chan& c : ch)
-				c.ladder.prepare(r.fs, ladderTimes);
+			for (Chan& c : ch) {
+				if (playsOn)
+					c.ladder.setFactor(ladderTimes);
+				else
+					c.ladder.prepare(r.fs, ladderTimes);
+			}
 		design(type, knob, res, r.fs, ladderTimes, tgt);
 		for (int i = 0; i < kMaxP; i++) {
 			cur[i] = tgt[i];
 			inc[i] = 0.f;
 		}
 		build(k, type, side, cur);
-		ch[0].reset(type);
-		ch[1].reset(type);
+		if (!playsOn) {
+			ch[0].reset(type);
+			ch[1].reset(type);
+		}
 		active = true;
 		moving = false;
 		feed = type == kComb ? 0.f : 1.f;
@@ -524,7 +548,8 @@ struct Unit {
 		const float d = knobTarget - knob;
 		knob = std::fabs(d) < 1e-4f ? knobTarget : knob + r.knobCoef * d;
 		const int wantSide = sided(wantType) ? (knob > 0.f ? 1 : 0) : 0;
-		// the menu changed the ladder's factor: as for another type, a new ladder starts and this one fades out under it
+		// the menu changed the ladder's factor: as for another type, the new one fades in and this one fades out under it
+		// (the new one plays on from this one's state, start ())
 		const bool otherCore = active && type == kLadder && wantType == kLadder && ladderTimes != r.ladderTimes;
 		float depth = 0.f;
 		if (!active) {

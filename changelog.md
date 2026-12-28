@@ -1,3 +1,8 @@
+### v2.7.24 (28/12/2026)
+Fixes
+- mIXeTTe and aCiDe: the ladder filter no longer starts again from rest when its oversampling changes (mIXeTTe's ladder option switched while a ladder plays, aCiDe at a note that moves it between 2 x and 4 x). For about a quarter second it answered as a fresh filter: in mIXeTTe a burst of what it holds back, up to 60 dB over it; in aCiDe a note's start 26 to 33 dB off its sound (46 to 49 dB now). It now plays on from where it was, and costs half the CPU, same sound (bidoo-dsp's DiodeLadder: 62 -> 30 ns per step).
+Saved patches and presets load as before.
+
 ### v2.7.23 (28/12/2026)
 The first release since 2.7.19: it also brings 2.7.20, 2.7.21 and 2.7.22 below, which were not released on their own.
 
