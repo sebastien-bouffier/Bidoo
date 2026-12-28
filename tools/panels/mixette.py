@@ -33,21 +33,29 @@ TRAVEL = SLOT_H - 2 * CAP_MARGIN - CAP_H
 SCALE = (0, 6, 12, 18, 24, 36, 48)  # dB under the top of the travel
 SCALE_NUMBERS = (12, 24, 48)        # no number at 0 and 6: the two buttons are there
 SCALE_SIZE = 5.5
-# the two jacks (L above R, no caption) share one row-high box with the track's number, on the strip's line under it,
-# so they can't sit on the master's jack row
-TO_JACK, JACK_PITCH, JACK_RIGHT = 253, 16, 0
+# The track's number and its two jacks (L above R, no caption) share the bottom row's box, on the strip's line, with
+# one gap above, between and below them all. The box stays level with the master's CLOCK box: the slot ends 6 px over it.
+TINY_JACK = 15
+NUMBER_CAP = k.CAP_HEIGHT * SMALL
+IN_GAP = (k.BOTTOM_BOTTOM - k.BOTTOM_TOP - NUMBER_CAP - 2 * TINY_JACK) / 4     # 1.8 px
+NUMBER_Y = k.BOTTOM_TOP + IN_GAP + NUMBER_CAP                                   # the number's baseline
+TO_JACK, JACK_PITCH, JACK_RIGHT = NUMBER_Y + IN_GAP + TINY_JACK / 2 - FILTER_Y, TINY_JACK + IN_GAP, 0
 
 # ---- the master: three families of columns over one span, so no two labels come close without sharing a line
 MASTER_LEFT, MASTER_W = 496, 154
 MASTER_SCREEN_H = 40
 def jack_x(i): return MASTER_LEFT + MASTER_W * (i + 0.5) / 5            # five jacks across the span
-# The CV row has six jacks between the outer columns, 2 px between two rings. Its second, fourth and fifth captions
-# come 4, 2 and 4 px from PRE's, SEND's and the returns' L columns: a 22.5 px jack can't stand on the buses' seven
-# columns, 20.5 px apart, so `make_all.py --align` names those three pairs too. They are 75 px apart in height.
+# The CV row has six jacks between the outer columns, 2 px between two rings.
 def cv_x(i): return jack_x(0) + (jack_x(4) - jack_x(0)) * i / 5
 KNOB_STEP = (jack_x(4) - jack_x(0)) / 3
 def knob_x(i): return jack_x(0) + KNOB_STEP * i                         # four knobs between the outer jacks
-def aux_x(i): return jack_x(0) + KNOB_STEP * i / 2                      # seven: the knobs' columns and their middles
+# The buses' seven columns (0 the dot, 1 PRE, 2 LEVEL, 3-4 RETURN, 5-6 SEND) fill the master's width, as the screen
+# above and the CV box below do: the send box ends on the right edge, over the outputs' box, and the dots stand as far
+# inside the left edge as a jack inside its box. They can't share the jacks' or the knobs' columns.
+DOT_R = 5.5
+BUS_STEP = (MASTER_W + k.BOX_GAP - DOT_R + TINY_JACK / 2) / 7          # 22.9 px
+BUS_HALF = BUS_STEP / 2 - k.BOX_GAP / 2                                 # a box's edge beyond its outer jacks: the boxes k.BOX_GAP apart
+def aux_x(i): return MASTER_LEFT + MASTER_W - BUS_HALF - BUS_STEP * (6 - i)
 KNOB_ROW, KNOB_ROW_PITCH = 104, 42
 CROSSFADER_Y = 175
 XFADE_AB_Y = CROSSFADER_Y + 3       # the crossfader's A and B, at its two ends
@@ -92,8 +100,8 @@ def strips(out):
             out.append(line(cx + SLOT_LEFT - length, y, cx + SLOT_LEFT, y, k.INK, 0.7))
             if db in SCALE_NUMBERS:
                 out.append(k.text(str(db), cx - AB_STEP, y + k.CAP_HEIGHT * SCALE_SIZE / 2, SCALE_SIZE, k.INK))
-        # the track's number on the strip's line and on the baseline of the master's bottom captions
-        out.append(k.jack_label(str(i + 1), cx, k.BOTTOM_ROW, SMALL))
+        # the track's number on the strip's line, over its jacks
+        out.append(k.text(str(i + 1), cx, NUMBER_Y, SMALL, k.WHITE))
 
 def master(out):
     out.append(k.screen(MASTER_LEFT, k.SCREEN_TOP, MASTER_W, MASTER_SCREEN_H))
@@ -105,14 +113,13 @@ def master(out):
     out.append(k.text('X-FADE', jack_x(2), CROSSFADER_Y - 11, MASTER, k.INK))
     out.append(k.text('A', knob_x(0), XFADE_AB_Y, 8, k.INK))
     out.append(k.text('B', knob_x(3), XFADE_AB_Y, 8, k.INK))
-    # the three buses: dot, PRE, LEVEL, then the sends and the returns in their boxes, a column of aux_x each
+    # the three buses: dot, PRE, LEVEL, then the returns and the sends in their boxes, a column of aux_x each
     top = AUX_BOX_BOTTOM - AUX_BOX_H
-    half = (aux_x(1) - aux_x(0) - k.BOX_GAP) / 2        # a box's edge beyond its outer jacks: the boxes k.BOX_GAP apart
-    width = aux_x(1) - aux_x(0) + 2 * half
-    out.append(k.box(aux_x(3) - half, top, width, AUX_BOX_H, k.OUTPUT))
-    out.append(k.box(aux_x(5) - half, top, width, AUX_BOX_H, k.INPUT))
-    out.append(k.text('SEND', (aux_x(3) + aux_x(4)) / 2, top + AUX_HEADER, SMALL, k.WHITE))
-    out.append(k.text('RETURN', (aux_x(5) + aux_x(6)) / 2, top + AUX_HEADER, SMALL, k.WHITE))
+    width = BUS_STEP + 2 * BUS_HALF
+    out.append(k.box(aux_x(3) - BUS_HALF, top, width, AUX_BOX_H, k.INPUT))
+    out.append(k.box(aux_x(5) - BUS_HALF, top, width, AUX_BOX_H, k.OUTPUT))
+    out.append(k.text('RETURN', (aux_x(3) + aux_x(4)) / 2, top + AUX_HEADER, SMALL, k.WHITE))
+    out.append(k.text('SEND', (aux_x(5) + aux_x(6)) / 2, top + AUX_HEADER, SMALL, k.WHITE))
     for i, ch in zip((3, 4, 5, 6), 'LRLR'):
         out.append(k.text(ch, aux_x(i), top + AUX_LETTERS, SMALL, k.WHITE))
     out.append(k.text('PRE', aux_x(1), top + AUX_LETTERS, SMALL, k.INK))

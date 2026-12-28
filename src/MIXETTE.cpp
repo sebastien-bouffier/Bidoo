@@ -739,7 +739,11 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	// Cue, then mute, are at its left, beside the top of its travel; the scale's numbers are printed under them
 	static constexpr float kButtonsLeft = -8.f, kToCue = 145.5f, kToMute = 160.5f;
 	static constexpr float kToFader = 183.5f, kFaderRight = 7.5f;              // the fader's centre: its slot is y 220 to 311
-	static constexpr float kToJack = 253.f, kJackPitch = 16.f, kJackRight = 0.f;  // two jacks in the bottom row's box, on the strip's line under the number
+	// the number and the two jacks share the bottom row's box, on the strip's line, one gap above, between and below them all
+	static constexpr float kTinyJack = 15.f, kNumberCap = 1493.f / 2048.f * 6.5f;
+	static constexpr float kInGap = (theme::kBottomBoxBottom - theme::kBottomBoxTop - kNumberCap - 2.f * kTinyJack) / 4.f;
+	static constexpr float kToJack = theme::kBottomBoxTop + kInGap + kNumberCap + kInGap + kTinyJack / 2.f - kFilterY;
+	static constexpr float kJackPitch = kTinyJack + kInGap, kJackRight = 0.f;
 	static constexpr float kLetterButton = 13.f, kPreButton = 14.f;
 	static const NVGcolor kAuxColour[MIXETTE::kAux] = {BLUE_BIDOO, GREEN_BIDOO, YELLOW_BIDOO};
 
@@ -796,12 +800,15 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 
 	// The master: a block of 154 px on the right, with three families of columns over one span, so that labels
 	// either share a line or stand well apart: five jacks across it (the bottom row; the CV row has six between the same outer columns), four knobs
-	// between the outer jacks, and the buses' seven columns, which are the knobs' and their middles.
+	// between the outer jacks, and the buses' seven columns over the block's whole width, the send box on its right edge.
 	static constexpr float kMasterLeft = 496.f, kMasterWidth = 154.f;
 	auto jackX = [](int i) { return kMasterLeft + kMasterWidth * (i + 0.5f) / 5.f; };
 	const float knobStep = (jackX(4) - jackX(0)) / 3.f;
 	auto knobX = [=](int i) { return jackX(0) + knobStep * i; };
-	auto auxX = [=](int i) { return jackX(0) + knobStep * 0.5f * i; };   // 0 the dot, 1 PRE, 2 LEVEL, 3-4 send, 5-6 return
+	static constexpr float kDotRadius = 5.5f;
+	static constexpr float kBusStep = (kMasterWidth + theme::kBoxGap - kDotRadius + kTinyJack / 2.f) / 7.f;
+	static constexpr float kBusHalf = kBusStep / 2.f - theme::kBoxGap / 2.f;   // a box's edge beyond its outer jacks
+	auto auxX = [](int i) { return kMasterLeft + kMasterWidth - kBusHalf - kBusStep * (6 - i); };   // 0 the dot, 1 PRE, 2 LEVEL, 3-4 return, 5-6 send
 	static constexpr float kKnobRowY = 104.f, kKnobRowPitch = 42.f;
 	static constexpr float kCrossfaderY = 175.f;
 	// the buses' rows count up from their boxes' bottom edge, kBoxGap above the CV row's box
@@ -847,10 +854,10 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 		MixetteAuxTrimpot *level = theme::param<MixetteAuxTrimpot>(theme::sameRow(row, auxX(2)), module, MIXETTE::RETURN_PARAMS + j);
 		level->setColour(kAuxColour[j]);
 		addParam(level);
-		addOutput(theme::output<TinyPJ301MPort>(theme::sameRow(row, auxX(3)), module, MIXETTE::SEND_L_OUTPUTS + j));
-		addOutput(theme::output<TinyPJ301MPort>(theme::sameRow(row, auxX(4)), module, MIXETTE::SEND_R_OUTPUTS + j));
-		addInput(theme::input<TinyPJ301MPort>(theme::sameRow(row, auxX(5)), module, MIXETTE::RETURN_L_INPUTS + j));
-		addInput(theme::input<TinyPJ301MPort>(theme::sameRow(row, auxX(6)), module, MIXETTE::RETURN_R_INPUTS + j));
+		addInput(theme::input<TinyPJ301MPort>(theme::sameRow(row, auxX(3)), module, MIXETTE::RETURN_L_INPUTS + j));
+		addInput(theme::input<TinyPJ301MPort>(theme::sameRow(row, auxX(4)), module, MIXETTE::RETURN_R_INPUTS + j));
+		addOutput(theme::output<TinyPJ301MPort>(theme::sameRow(row, auxX(5)), module, MIXETTE::SEND_L_OUTPUTS + j));
+		addOutput(theme::output<TinyPJ301MPort>(theme::sameRow(row, auxX(6)), module, MIXETTE::SEND_R_OUTPUTS + j));
 	}
 
 	static const int kCvInputs[6] = {MIXETTE::LEVELS_INPUT, MIXETTE::PANS_INPUT, MIXETTE::FILTERS_INPUT, MIXETTE::MUTES_INPUT, MIXETTE::XFADE_INPUT, MIXETTE::MFILTER_INPUT};
