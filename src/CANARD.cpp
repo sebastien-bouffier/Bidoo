@@ -746,7 +746,7 @@ struct CANARD : BidooModule {
 			json_t *nameJ = json_object_get(rootJ, "fileName");
 			std::lock_guard<std::mutex> lock(jobMutex);
 			lastPath.clear();
-			waveFileName = nameJ ? json_string_value(nameJ) : "";
+			waveFileName = json_is_string(nameJ) ? json_string_value(nameJ) : "";   // not a string: NULL, no name
 		}
 		else if (json_is_string(lastPathJ) && json_string_value(lastPathJ)[0])
 			post({LOAD, json_string_value(lastPathJ), rate, sl, engineRate()});

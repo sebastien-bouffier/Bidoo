@@ -17,6 +17,7 @@
 #include <vector>
 #define MINIMP3_IMPLEMENTATION
 #include "dep/minimp3/minimp3.h"
+// FAAD2 decodes the AAC streams. Code from FAAD2 is copyright (c) Nero AG, www.nero.com
 #include "dep/faad2/include/neaacdec.h"
 #define STB_VORBIS_HEADER_ONLY
 #define STB_VORBIS_NO_STDIO
@@ -1327,6 +1328,9 @@ struct ANTNWidget : BidooWidget {
 
   void appendContextMenu(ui::Menu *menu) override {
     BidooWidget::appendContextMenu(menu);
+    // the message FAAD2 asks to show with the program's notices (neaacdec.h, GPLv2 section 2c)
+    menu->addChild(new MenuSeparator());
+    menu->addChild(createMenuLabel("Code from FAAD2 is copyright (c) Nero AG, www.nero.com"));
     ANTN *m = dynamic_cast<ANTN*>(this->module);
     if (!m || antnStations.empty())
       return;

@@ -32,9 +32,10 @@ The plugin includes the following code, each under its own license, in `src/dep`
 | [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) and Signalsmith Linear | Geraint Luff / Signalsmith Audio | MIT (`signalsmith/*/LICENSE.txt`) | sOUNAiRe |
 | [dr_flac and dr_wav](https://github.com/mackron/dr_libs) | David Reid | Public domain or MIT-0 (in the headers) | dr_flac: sOUNAiRe, cOPIA, pARtiCuLeS (FLAC); dr_wav: sOUNAiRe, liMonADe, pARtiCuLeS, OUAIve, eDsaroS, póUPrè, maGma, oAï, cANARd (WAV and AIFF) |
 | [minimp3](https://github.com/lieff/minimp3) | lieff | CC0 1.0 (`minimp3/LICENSE`) | antN |
-| [FAAD2](https://github.com/knik0/faad2) 2.11.4 | M. Bakker, Nero AG and contributors | GPL-2.0-or-later (`faad2/COPYING`) | antN (AAC) |
+| [FAAD2](https://github.com/knik0/faad2) 2.11.4 | M. Bakker, Nero AG and contributors. Code from FAAD2 is copyright (c) Nero AG, www.nero.com | GPL-2.0-or-later (`faad2/COPYING`) | antN (AAC) |
 | [stb_vorbis](https://github.com/nothings/stb) 1.22 | Sean Barrett | Public domain or MIT (end of `stb_vorbis/stb_vorbis.c`) | antN (Ogg Vorbis) |
 | [PFFFT](https://github.com/marton78/pffft) (bidoo-dsp's copy) | Julien Pommier, Hayati Ayguen, Dario Mambro | FFTPACK license, BSD-like (in `src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt`) | sOUNAiRe, fLAME, FiLTRe, HCTIP, liMonADe, EMILE, REI, cOPIA |
+| [smbPitchShift](http://blogs.zynaptiq.com/bernsee) 1.2, the pitch shifter is derived from it | Stephan M. Bernsee | Wide Open License (at the top of `filters/pitchshifter.h`) | HCTIP |
 | [LodePNG](https://github.com/lvandeve/lodepng) | Lode Vandevenne | zlib (in `lodepng.h`) | EMILE, liMonADe |
 | Resampler | Laurent de Soras | LGPL-2.1 (`resampler/license.txt`) | antN, eDsaroS, fLAME |
 | bidoo-dsp (excerpt) | Sébastien Bouffier | GPL-3.0-or-later (`bidoo-dsp/README.md`) | REI, rICOcHEt, cOPIA, aCiDe, bAFIs, lIMbO, fLAME, baR, mINIBar, zOù MAï, enCORE, póUPrè, maGma, oAï, mIXeTTe |

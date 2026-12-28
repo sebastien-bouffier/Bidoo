@@ -434,10 +434,25 @@ struct SmallLEDBezelLight : VCVBezelLight<TBase> {
 	}
 };
 
+// Rack's own bezel (VCVBezel.svg, VCV's drawing under CC BY-NC 4.0: loaded from Rack, never copied into res, F-1556),
+// drawn at half its size, as the copy we shipped was.
+inline void addHalfVCVBezel(app::SvgSwitch *w) {
+	w->addFrame(Svg::load(asset::system("res/ComponentLibrary/VCVBezel.svg")));
+	math::Vec size = w->sw->box.size.div(2.f);
+	widget::TransformWidget *half = new widget::TransformWidget;
+	half->box.size = size;
+	half->scale(math::Vec(0.5f, 0.5f));
+	w->fb->removeChild(w->sw);
+	half->addChild(w->sw);
+	w->fb->addChild(half);
+	w->box.size = w->fb->box.size = w->shadow->box.size = size;
+	w->shadow->box.pos = math::Vec(0, size.y * 0.10f);
+}
+
 struct SmallLEDBezel : app::SvgSwitch {
 	SmallLEDBezel() {
 		momentary = true;
-		addFrame(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SmallLEDBezel.svg")));
+		addHalfVCVBezel(this);
 		this->box.size = math::Vec(10.63f, 10.63f);
 	}
 };
@@ -445,7 +460,7 @@ struct SmallLEDBezel : app::SvgSwitch {
 struct SmallLEDBezelSwitch : app::SvgSwitch {
 	SmallLEDBezelSwitch() {
 		momentary = false;
-		addFrame(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SmallLEDBezel.svg")));
+		addHalfVCVBezel(this);
 		this->box.size = math::Vec(10.63f, 10.63f);
 	}
 };
