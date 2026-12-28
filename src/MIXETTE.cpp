@@ -83,6 +83,7 @@ struct MIXETTE : BidooModule {
 	// the 16 compressors share their character and their attack and release
 	int compCharacter = mixette::kCompVca;
 	int compTimes = mixette::kCompMedium;
+	bool compAutoGain = true; // a patch saved before the option had the makeup: it loads with it on
 	int lightPhase = 0;
 
 	MIXETTE() {
@@ -97,7 +98,7 @@ struct MIXETTE : BidooModule {
 			configParam(FILTER_PARAMS + i, -1.f, 1.f, 0.f, "Track " + n + " filter (centre: off)", "%", 0.f, 100.f);
 			// equal power, the centre at 0 dB: a mono track moves between the sides, a stereo one leans (a balance)
 			configParam(PAN_PARAMS + i, -1.f, 1.f, 0.f, "Track " + n + " pan: from left to right", "%", 0.f, 100.f);
-			// one knob lowers the threshold and raises the ratio together; the makeup keeps the loudness
+			// one knob lowers the threshold and raises the ratio together; the makeup (auto gain) keeps the loudness
 			configParam(COMP_PARAMS + i, 0.f, 1.f, 0.f, "Track " + n + " compressor (0: off)", "%", 0.f, 100.f);
 			configLight(GR_LIGHTS + i, "Track " + n + " compressor gain reduction (full at 6 dB)");
 			configSwitch(TYPE_PARAMS + i, 0.f, mixette::kTypes - 1.f, 0.f, "Track " + n + " filter type", types);
@@ -165,6 +166,7 @@ struct MIXETTE : BidooModule {
 		ladderHigh = false;
 		compCharacter = mixette::kCompVca;
 		compTimes = mixette::kCompMedium;
+		compAutoGain = true;
 		engine.reset();
 		phase = 0;
 		tick = false;
@@ -178,6 +180,7 @@ struct MIXETTE : BidooModule {
 		json_object_set_new(rootJ, "ladderHigh", json_boolean(ladderHigh));
 		json_object_set_new(rootJ, "compCharacter", json_integer(compCharacter));
 		json_object_set_new(rootJ, "compTimes", json_integer(compTimes));
+		json_object_set_new(rootJ, "compAutoGain", json_boolean(compAutoGain));
 		return rootJ;
 	}
 
@@ -196,6 +199,9 @@ struct MIXETTE : BidooModule {
 		j = json_object_get(rootJ, "ladderHigh");
 		if (json_is_boolean(j))
 			ladderHigh = json_is_true(j);
+		j = json_object_get(rootJ, "compAutoGain");
+		if (json_is_boolean(j))
+			compAutoGain = json_is_true(j);
 		// the same for the compressors' settings, and one out of range is brought back into it
 		j = json_object_get(rootJ, "compCharacter");
 		if (json_is_integer(j))
@@ -274,6 +280,7 @@ struct MIXETTE : BidooModule {
 		c.ladderHigh = ladderHigh;
 		c.compCharacter = compCharacter;
 		c.compTimes = compTimes;
+		c.compAutoGain = compAutoGain;
 		engine.control(c);
 	}
 
@@ -658,7 +665,7 @@ struct MixetteAuxTrimpot : RoundKnob {
 	}
 };
 
-// The strip's small trimpot (5.3 mm against 6.3), for the aux sends and COMP: room for the compressor's row.
+// The strip's small trimpot (5.3 mm against 6.3), for the three aux sends stacked in the strip.
 // Its own copy of the background too, which only the small ones recolour.
 struct MixetteSmallTrimpot : MixetteAuxTrimpot {
 	MixetteSmallTrimpot() : MixetteAuxTrimpot("res/ComponentLibrary/MixetteSmallTrimpot.svg", "res/ComponentLibrary/MixetteSmallTrimpot-bg.svg") {}
@@ -824,6 +831,7 @@ struct MIXETTEWidget : BidooWidget {
 		menu->addChild(createIndexSubmenuItem("Attack and release", times,
 			[=]() { return (size_t) module->compTimes; },
 			[=](size_t i) { module->compTimes = (int) i; }));
+		menu->addChild(createBoolPtrMenuItem("Auto gain: a makeup set by COMP keeps the loudness", "", &module->compAutoGain));
 	}
 };
 

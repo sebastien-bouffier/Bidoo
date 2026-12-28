@@ -928,6 +928,136 @@ static void testComp()
 	}
 }
 
+// The drum loop's highest peak (its hat and kick meet above the 5 V of a hit alone), measured once.
+static float drumsPeak()
+{
+	static const float p = [] {
+		float m = 0.f;
+		for (long k = 0; k < 8 * 48000; k++)
+			m = std::max(m, std::fabs(drumLoop(k, 48000.0)));
+		return m;
+	}();
+	return p;
+}
+
+// A mix, mono: the drum loop and the pad together, scaled to the RMS asked for (in volts).
+static float mixAt(long i, double fs, float rmsVolts)
+{
+	// the RMS of drums + pad over their 8 s period, measured once
+	static const float own = [] {
+		double s = 0.0;
+		const long n = 8 * 48000;
+		for (long k = 0; k < n; k++) {
+			const double x = (double) drumLoop(k, 48000.0) + (double) padChord(k, 48000.0);
+			s += x * x;
+		}
+		return (float) std::sqrt(s / (double) n);
+	}();
+	return (drumLoop(i, fs) + padChord(i, fs)) * (rmsVolts / own);
+}
+
+// The auto gain (on by default): the makeup is a static gain set by COMP alone. On, the track keeps its loudness
+// within about 2 dB at the default character and times (over 8 s: two swells of the pad); off, the compressor only
+// lowers the track, sample by sample, so it never sends more into MAIN than the track itself; on against off is one
+// constant ratio over the whole render (nothing pumps); turning it off or on glides.
+static void testAutoGain()
+{
+	const size_t settled = 48000;
+	auto render = [](int ch, int tm, float amount, bool autoGain, const std::function<float(long)>& src, long samples) {
+		Rig r;
+		r.c.softLimit = false;
+		r.track(0);
+		r.c.compCharacter = ch;
+		r.c.compTimes = tm;
+		r.c.comp[0] = amount;
+		r.c.compAutoGain = autoGain;
+		r.source = [src](int, int, long i) { return src(i); };
+		r.run(samples);
+		return r.mainL;
+	};
+	const std::function<float(long)> drums = [](long i) { return drumLoop(i, kFs); };
+	const std::function<float(long)> pad = [](long i) { return padChord(i, kFs); };
+	const std::function<float(long)> mix = [](long i) { return mixAt(i, kFs, 10.f * 0.125893f); }; // -18 dBFS RMS, 10 V = 0 dBFS
+	const std::function<float(long)>* sources[3] = {&drums, &pad, &mix};
+	const char* names[3] = {"drums", "pad", "mix at -18 dBFS"};
+	for (int s = 0; s < 3; s++) {
+		const std::vector<float> dry = render(kCompVca, kCompMedium, 0.f, true, *sources[s], 9 * 48000);
+		const float ref = 20.f * std::log10(rms(dry, settled));
+		float worst = 0.f;
+		for (float amount : {0.1f, 0.25f, 0.5f, 0.75f, 1.f}) {
+			const std::vector<float> on = render(kCompVca, kCompMedium, amount, true, *sources[s], 9 * 48000);
+			worst = std::max(worst, std::fabs(20.f * std::log10(rms(on, settled)) - ref));
+		}
+		CHECK(worst < 2.25f, "auto gain: at the default character and times, the %s move by %.2f dB", names[s], worst);
+	}
+	for (int ch = 0; ch < kCompCharacters; ch++)
+		for (int tm = 0; tm < kCompTimesCount; tm++) {
+			const std::vector<float> on = render(ch, tm, 1.f, true, drums, 2 * 48000);
+			const std::vector<float> off = render(ch, tm, 1.f, false, drums, 2 * 48000);
+			float over = 0.f;
+			for (size_t i = 0; i < off.size(); i++)
+				over = std::max(over, std::fabs(off[i]) - std::fabs(drumLoop((long) i, kFs)));
+			CHECK(over <= 1e-5f, "auto gain off, %s %s: the track leaves %.3g V above its input", compCharacterName(ch), compTimesName(tm), over);
+			// on against off, by windows of 50 ms once the makeup is in place: one ratio, which is the makeup
+			float lo = 1e9f, hi = -1e9f;
+			for (size_t w = 4800; w + 2400 <= on.size(); w += 2400) {
+				double a = 0.0, b = 0.0;
+				for (size_t i = w; i < w + 2400; i++) {
+					a += (double) on[i] * on[i];
+					b += (double) off[i] * off[i];
+				}
+				const float db = 10.f * (float) std::log10(a / b);
+				lo = std::min(lo, db);
+				hi = std::max(hi, db);
+			}
+			CHECK(hi - lo < 0.01f && lo > 0.5f, "auto gain, %s %s: on against off moves from %+.3f to %+.3f dB", compCharacterName(ch),
+			      compTimesName(tm), lo, hi);
+		}
+	expectNoClick("auto gain turned off", [](Controls& c) { c.comp[0] = c.comp[1] = 1.f; c.compCharacter = kCompFet; },
+	              [](Controls& c) { c.compAutoGain = false; });
+	expectNoClick("auto gain turned on", [](Controls& c) { c.comp[0] = c.comp[1] = 1.f; c.compCharacter = kCompFet; c.compAutoGain = false; },
+	              [](Controls& c) { c.compAutoGain = true; });
+}
+
+// The levels with and without the auto gain (dBFS, 10 V = 0 dBFS as on VCV's audio interface): the RMS and the
+// highest peak on MAIN, the soft limiter off, then the samples over 10 V; and the highest peak with the limiter on.
+static void autoGainLevels()
+{
+	struct Src { const char* name; std::function<float(long)> f; };
+	const Src srcs[] = {
+		{"sine 1 kHz, 0 dBFS", [](long i) { return 10.f * std::sin(kTwoPi * 1000.f * (float) i / (float) kFs); }},
+		{"mix, -18 dBFS RMS", [](long i) { return mixAt(i, kFs, 10.f * 0.125893f); }},
+		{"drums, 0 dBFS peak", [](long i) { return drumLoop(i, kFs) * (10.f / drumsPeak()); }},
+	};
+	auto db = [](float v) { return 20.f * std::log10(std::max(1e-9f, v / 10.f)); };
+	for (const Src& s : srcs)
+		for (int ch : {kCompVca, kCompFet, kCompOpto, kCompVariMu})
+			for (float amount : {0.f, 0.25f, 0.5f, 1.f})
+				for (bool autoGain : {true, false}) {
+					if (amount == 0.f && !autoGain)
+						continue;
+					float lev[2], top[2];
+					long over = 0;
+					for (int lim = 0; lim < 2; lim++) {
+						Rig r;
+						r.c.softLimit = lim == 1;
+						r.track(0);
+						r.c.compCharacter = ch;
+						r.c.comp[0] = amount;
+						r.c.compAutoGain = autoGain;
+						r.source = [&s](int, int, long i) { return s.f(i); };
+						r.run(9 * 48000);
+						lev[lim] = db(rms(r.mainL, 48000));
+						top[lim] = db(peak(r.mainL, 48000));
+						if (lim == 0)
+							for (size_t i = 48000; i < r.mainL.size(); i++)
+								over += std::fabs(r.mainL[i]) > 10.f;
+					}
+					std::printf("%-19s %-7s COMP %.2f auto gain %-3s: RMS %6.1f dBFS, peak %+5.1f dBFS, %6ld samples over 0 dBFS; limiter on: peak %+5.1f\n",
+					            s.name, compCharacterName(ch), amount, autoGain ? "on" : "off", lev[0], top[0], over, top[1]);
+				}
+}
+
 static void measure()
 {
 	const float freqs[] = {50.f, 100.f, 1000.f, 5000.f};
@@ -1008,6 +1138,10 @@ int main(int argc, char** argv)
 		loudness();
 		return 0;
 	}
+	if (argc > 1 && std::strcmp(argv[1], "autogain") == 0) {
+		autoGainLevels();
+		return 0;
+	}
 	testNeutral();
 	testClicks();
 	testTypeChange();
@@ -1020,6 +1154,7 @@ int main(int argc, char** argv)
 	testRouting();
 	testPan();
 	testComp();
+	testAutoGain();
 	std::printf("mixette_engine_test: %d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 }
