@@ -1,4 +1,6 @@
 ### v2.7.23 (28/12/2026)
+The first release since 2.7.19: it also brings 2.7.20, 2.7.21 and 2.7.22 below, which were not released on their own.
+
 Improvements
 - mIXeTTe: new right-click option "Auto gain: a makeup set by COMP keeps the loudness", under Track compressors (COMP), on by default. On, each compressor has the makeup of 2.7.22: a static gain set by its COMP knob alone (from the threshold, the ratio and the character's knee, as in FabFilter Pro-C), never by the signal, so it does not pump; at the default character and times a track keeps its loudness within about 2 dB (a mix at -18 dBFS loses 8.4 dB at COMP 1 without it, 2.1 dB with it). Off, the makeup is 0 dB: the compressor only lowers the track, nothing comes out louder than what went in, and the peaks fall with it. Switching it glides, without a click, and costs no CPU. A patch saved before the option loads with it on, as it sounded.
 Saved patches and presets load as before.
@@ -23,9 +25,9 @@ Fixes
 - baR, mINIBar: an infinite value at the input or side chain no longer mutes the lane for good; it is read as 0.
 - fLAME: a NaN or infinite value at the input no longer locks AMP at 10 V.
 - HCTIP: the 16 lanes' FFT frames are now spread over time instead of all falling on the same sample (lower CPU peaks); no change of sound.
-- sOUNAiRe, cOPIA, pARtiCuLeS: recordings louder than 5 V are no longer clipped when saved as FLAC; the file stores a gain and comes back at its level. Older files load as before. Such a file played outside Bidoo (or by an older Bidoo) sounds quieter, by the stored gain.
+- sOUNAiRe, cOPIA, pARtiCuLeS: recordings louder than 5 V (10 V for pARtiCuLeS, whose buffer is saved at half level) are no longer clipped when saved as FLAC; the file stores a gain and comes back at its level. Older files load as before. Such a file played outside Bidoo (or by an older Bidoo) sounds quieter, by the stored gain.
 - cOPIA: a loop loaded while the other one is still fading out no longer overwrites it.
-- cOPIA: memory per instance is now sized to the sample rate (about 25 MB at 48 kHz instead of 49 MB). The longest capture is now 32 s at every rate (it was 64 s at 48 kHz). Saved patches load as before.
+- cOPIA: memory per instance is now sized to the sample rate (about 25 MB at 48 kHz instead of 49 MB). The longest capture is now 32 s at any rate up to 96 kHz and 16 s at 192 kHz (it was 64 s at 48 kHz). Saved patches load as before.
 - TIARE: while DIST moves, only the waves patched and the voices playing get their offset worked out again (less CPU); no change of sound.
 - TIARE: the waves' DC offset is worked out once per wave instead of once per voice when DIST comes from the knob, and its fixed parts are cached (less CPU); no change of sound.
 - cOPIA: installing a loop while the engine reads it now waits 50 ms at most, as meant (it could wait about 0.8 s on Windows).
