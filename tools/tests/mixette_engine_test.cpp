@@ -342,36 +342,155 @@ static void testBounds()
 	CHECK(allFinite(r.mainL) && rms(r.mainL, 12000) > 0.01f, "bounds: silent or broken after the bad input");
 }
 
-// The ladder's core runs 8, 4 or 2 times the host's rate, by the rate: the same corner and the same level at each.
+// The ladder's core runs 4, 2 or 1 times the host's rate, by the rate, and twice that with the menu's option: the
+// same corner and the same level at each, on both halves of the knob.
 static void testRates()
 {
-	float ref[2] = {};
-	for (double fs : {48000.0, 44100.0, 88200.0, 96000.0, 176400.0, 192000.0}) {
-		int k = 0;
-		for (double hz : {100.0, 2000.0}) {
-			Rig r;
-			r.e.prepare(fs);
-			r.track(0);
-			r.c.stereo[0] = true;
-			r.c.type[0] = kLadder;
-			r.c.filter[0] = -0.5f;
-			r.c.trackRes = 0.5f;
-			r.c.main = 1.f;
-			r.source = [=](int, int, long i) { return (float) (5.0 * std::sin(6.283185307179586 * hz * (double) i / fs)); };
-			r.run((long) fs);
-			const float got = rms(r.mainL, (size_t) (fs / 2));
-			CHECK(allFinite(r.mainL) && allFinite(r.mainR), "rates: the ladder's output is not a number at %.0f Hz", fs);
-			if (fs == 48000.0) {
-				ref[k] = got;
-				CHECK(got > 1e-4f, "rates: the ladder is silent at 48 kHz (%.0f Hz in)", hz);
+	for (int half = 0; half < 2; half++) {
+		float ref[2] = {};
+		for (double fs : {48000.0, 44100.0, 88200.0, 96000.0, 176400.0, 192000.0})
+			for (int high = 0; high < 2; high++) {
+				int k = 0;
+				for (double hz : {100.0, 4000.0}) {
+					Rig r;
+					r.e.prepare(fs);
+					r.track(0);
+					r.c.stereo[0] = true;
+					r.c.type[0] = kLadder;
+					r.c.filter[0] = half ? 0.5f : -0.5f;
+					r.c.trackRes = 0.5f;
+					r.c.ladderHigh = high != 0;
+					r.c.main = 1.f;
+					r.source = [=](int, int, long i) { return (float) (5.0 * std::sin(6.283185307179586 * hz * (double) i / fs)); };
+					r.run((long) fs);
+					const float got = rms(r.mainL, (size_t) (fs / 2));
+					const char* name = half ? "acid" : "clean";
+					CHECK(allFinite(r.mainL) && allFinite(r.mainR), "rates: the %s ladder's output is not a number at %.0f Hz", name, fs);
+					if (fs == 48000.0 && !high) {
+						ref[k] = got;
+						CHECK(got > 1e-4f, "rates: the %s ladder is silent at 48 kHz (%.0f Hz in)", name, hz);
+					}
+					else
+						CHECK(std::fabs(20.f * std::log10(got / ref[k])) < 1.f,
+						      "rates: %.0f Hz through the %s ladder at %.0f Hz%s is %.2f dB away from 48 kHz", hz, name, fs,
+						      high ? ", option on" : "", 20.f * std::log10(got / ref[k]));
+					k++;
+				}
 			}
-			else
-				CHECK(std::fabs(20.f * std::log10(got / ref[k])) < 1.f, "rates: %.0f Hz through the ladder at %.0f Hz is %.2f dB away from 48 kHz", hz,
-					fs, 20.f * std::log10(got / ref[k]));
-			k++;
-		}
+		CHECK(ref[1] < 0.5f * ref[0], "rates: the %s ladder does not cut above its corner (%.3f against %.3f V)", half ? "acid" : "clean", ref[1],
+		      ref[0]);
 	}
-	CHECK(ref[1] < 0.5f * ref[0], "rates: the ladder does not cut above its corner (%.3f against %.3f V)", ref[1], ref[0]);
+}
+
+// The menu's option doubles the ladder's oversampling while it plays: the ladder that ran fades out under the new
+// one, on a track and on the main output, in both directions. No sample jumps and the level comes back to what it
+// was. The new ladder starts from rest, as when the type changes: under a loud tone that it holds back, its bias
+// settles through its coupling capacitors (a quarter of a second) and shows as a slow bump, kept here under -28 dB
+// of the tone.
+static void testLadderOption()
+{
+	for (int master = 0; master < 2; master++)
+		for (int toHigh = 0; toHigh < 2; toHigh++)
+			for (int half = 0; half < 2; half++) {
+				Rig r;
+				// held back by the clean half, passed by the acid one: a jump shows on both
+				const float hz = half ? 200.f : 5000.f;
+				r.source = [hz](int, int, long i) { return 5.f * std::sin(kTwoPi * hz * (float) i / (float) kFs); };
+				r.track(0);
+				r.c.stereo[0] = true;
+				const float knob = half ? 0.5f : -0.9f;
+				if (master) {
+					r.c.masterType = kLadder;
+					r.c.masterFilter = knob;
+				}
+				else {
+					r.c.type[0] = kLadder;
+					r.c.filter[0] = knob;
+				}
+				r.c.ladderHigh = !toHigh;
+				r.run(96000);
+				r.clear();
+				r.run(4800);
+				const float before = std::max(peak(r.mainL), peak(r.mainR));
+				const float stepBefore = std::max(maxStep(r.mainL), maxStep(r.mainR));
+				r.clear();
+				r.c.ladderHigh = toHigh != 0;
+				r.run(4800);
+				const float during = std::max(peak(r.mainL), peak(r.mainR));
+				const float stepDuring = std::max(maxStep(r.mainL), maxStep(r.mainR));
+				r.run(91200);
+				r.clear();
+				r.run(4800);
+				const float after = std::max(peak(r.mainL), peak(r.mainR));
+				const float stepAfter = std::max(maxStep(r.mainL), maxStep(r.mainR));
+				const char* where = master ? " (main)" : "";
+				const char* way = toHigh ? "on" : "off";
+				if (std::getenv("MIXETTE_SHOW"))
+					std::printf("ladder option %s%s, %s half: %.4f V, %.4f V in the change, %.4f V; steps %.4f, %.4f, %.4f V\n", way, where,
+					            half ? "acid" : "clean", before, during, after, stepBefore, stepDuring, stepAfter);
+				CHECK(std::fabs(after - before) <= 0.1f * std::max(before, after) + 0.005f, "ladder option %s%s: the level moves from %.4f to %.4f V",
+				      way, where, before, after);
+				CHECK(during <= 1.1f * std::max(before, after) + 0.2f, "ladder option %s%s: %.3f V shows in the change (%.3f V before, %.3f V after)",
+				      way, where, during, before, after);
+				CHECK(stepDuring <= 1.5f * std::max(stepBefore, stepAfter) + 0.02f,
+				      "ladder option %s%s: a jump of %.3f V in the change (%.3f V before, %.3f V after)", way, where, stepDuring, stepBefore,
+				      stepAfter);
+			}
+}
+
+// A ladder rests on silence: fed exact zeros, it rings out, then gives exact zeros and no work; the rest takes
+// nothing audible away (the ringing is far under the noise by then) and the ladder that wakes answers as one that
+// never rested. The second rig is kept awake by a sample of 1e-30 V every second.
+static void testLadderRest()
+{
+	const long burst = 24000, silence = 5 * 48000, tail = (long) (4.5 * 48000);
+	for (int half = 0; half < 2; half++) {
+		Rig rested, awake;
+		for (Rig* r : {&rested, &awake}) {
+			r->track(0);
+			r->c.stereo[0] = true;
+			r->c.type[0] = kLadder;
+			r->c.filter[0] = half ? 1.f : -1.f; // the lowest corner: the longest ringing
+			r->c.trackRes = 1.f;
+		}
+		auto tone = [=](long i) {
+			const long at = i % (burst + silence);
+			return at < burst ? 5.f * std::sin(kTwoPi * 100.f * (float) at / (float) kFs) : 0.f;
+		};
+		rested.source = [=](int, int, long i) { return tone(i); };
+		awake.source = [=](int, int, long i) {
+			const long at = i % (burst + silence);
+			return at >= burst && (at - burst) % 48000 == 100 ? 1e-30f : tone(i);
+		};
+		rested.run(2 * (burst + silence));
+		awake.run(2 * (burst + silence));
+		const char* name = half ? "acid" : "clean";
+		const std::vector<float>& y = rested.mainL;
+		// the last 50 ms before the rest, the sample of the rest left out (the half-bands' delay is a few samples)
+		float residue = 0.f;
+		bool sounding = false;
+		for (long i = burst + tail - 2400; i < burst + tail - 64; i++) {
+			residue = std::max(residue, std::fabs(y[(size_t) i]));
+			sounding = sounding || y[(size_t) i] != 0.f;
+		}
+		bool zeros = true;
+		for (long i = burst + tail + 64; i < burst + silence; i++)
+			zeros = zeros && y[(size_t) i] == 0.f && rested.mainR[(size_t) i] == 0.f;
+		float gap = 0.f, level = 0.f;
+		for (long i = burst + silence; i < 2 * burst + silence; i++) {
+			gap = std::max(gap, std::fabs(y[(size_t) i] - awake.mainL[(size_t) i]));
+			level = std::max(level, std::fabs(y[(size_t) i]));
+		}
+		if (std::getenv("MIXETTE_SHOW"))
+			std::printf("ladder rest, %s half: %.3g V left before the rest, %s after it; awake again %.3g V away at %.3f V\n", name, residue,
+			            zeros ? "zeros" : "not zeros", gap, level);
+		CHECK(residue < 5e-6f, "ladder rest, %s half: %.3g V still rings when the ladder goes to rest", name, residue);
+		CHECK(sounding, "ladder rest, %s half: nothing is left 50 ms before the rest, the test proves nothing", name);
+		CHECK(zeros, "ladder rest, %s half: the rested ladder does not give exact zeros", name);
+		CHECK(level > 0.1f, "ladder rest, %s half: the ladder that wakes is silent (%.3g V)", name, level);
+		CHECK(gap < 1e-5f * std::max(level, 1.f), "ladder rest, %s half: the ladder that wakes is %.3g V away from one that never rested", name,
+		      gap);
+	}
 }
 
 static void testRouting()
@@ -656,6 +775,8 @@ int main(int argc, char** argv)
 	testSweep();
 	testBounds();
 	testRates();
+	testLadderOption();
+	testLadderRest();
 	testRouting();
 	testPan();
 	std::printf("mixette_engine_test: %d checks, %d failed\n", checks, failures);

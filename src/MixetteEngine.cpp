@@ -7,12 +7,14 @@
 // one fades out to the untouched signal and the new one starts from there. No click and no zipper noise.
 #include "MixetteEngine.hpp"
 
+#include "bidoo/dsp/core/IdleGate.h"
 #include "bidoo/dsp/filters/DiodeLadder.h"
 #include "bidoo/dsp/filters/VoiceFilters.h"
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <type_traits>
 #include <vector>
 
@@ -91,10 +93,14 @@ inline float ladderHz(float x) { return 20000.f * std::pow(30.f / 20000.f, trave
 // its bass (-5 dB at 60 Hz) and its top, as the bass machine it models does, and a mixer must not.
 inline float ladderFeedback(float x, float res) { return x > 0.f ? 6.f + 10.5f * res : 2.f + 10.f * res; }
 inline float ladderDrive(float x) { return x > 0.f ? 1.5f : 0.5f; }
-// The ladder's core runs at 352.8 kHz or more: 8 x from 44.1 and 48 kHz (bidoo-dsp's DiodeLadder8x, where its
-// fold-back was measured under -60 dB), 4 x from 88.2 and 96 kHz, 2 x above. A fixed 8 x would double the cost at
-// each doubling of the rate for nothing to hear.
-inline int ladderFactor(double fs) { return fs >= 176000.0 ? 2 : fs >= 88000.0 ? 4 : 8; }
+// The ladder's core runs at about 192 kHz at every host rate, as bidoo-dsp's acid voice runs it: 4 x at 44.1 and
+// 48 kHz, 2 x at 88.2 and 96 kHz, 1 x above. Each step of the core costs about 60 ns, so the factor is the filter's
+// cost. Measured at 48 kHz against 8 x (the strongest fold-back line under 20 kHz, against 5 V, tones of 110 Hz to
+// 18.8 kHz): the clean half is the same, -100 dB or less; the acid half is the same on saws and squares at 5 V and
+// on sines up to 9.4 kHz, -97 dB or less, and comes to -60 dB on a full-level sine of 12 to 19 kHz, where fiLTRe's
+// ladder and LIMBO's are at -23 and -28 dB. `high` doubles the factor (8, 4, 2: bidoo-dsp's DiodeLadder8x at 48 kHz)
+// for that last margin, at twice the cost.
+inline int ladderFactor(double fs, bool high) { return (fs >= 176000.0 ? 1 : fs >= 88000.0 ? 2 : 4) * (high ? 2 : 1); }
 inline float phaserHz(float x) { return 1000.f * std::pow(10.f, x > 0.f ? travel(x) : -travel(x)); }
 inline float combHz(float x) { return 400.f * std::pow(2.f, 3.5f * x); }
 inline float combRes(float x, float res) { return std::min(1.f, 3.f * travel(x)) * (0.55f + 0.45f * res); }
@@ -104,7 +110,7 @@ inline float screamRes(float res) { return 0.3f + 0.7f * res; }
 inline float svfG(const SvfC& c) { return c.a2 / c.a1; }
 
 // The numbers that describe the filter at this knob position. They are what glides from block to block.
-void design(int type, float x, float res, double fs, float* p)
+void design(int type, float x, float res, double fs, int ladderTimes, float* p)
 {
 	res = clamp01(res);
 	vf::Settings s;
@@ -133,7 +139,7 @@ void design(int type, float x, float res, double fs, float* p)
 		case kLadder: {
 			const float K = ladderFeedback(x, res);
 			const float drive = ladderDrive(x);
-			p[0] = (float) DiodeLadder::gainForResonance(ladderHz(x), fs * ladderFactor(fs));
+			p[0] = (float) DiodeLadder::gainForResonance(ladderHz(x), fs * ladderTimes);
 			p[1] = K;
 			p[2] = drive;
 			p[3] = (1.f + K) / (kLadderPass * drive); // the level below the corner stays the input's
@@ -258,25 +264,39 @@ inline void build(Kern& k, int type, int side, const float* p)
 	}
 }
 
-// One channel's filter memory, for every type.
 // bidoo-dsp's diode ladder core between its half-bands, as DiodeLadder8x chains them (the same filters in the same
-// order: at 8 x it computes what DiodeLadder8x does), with the factor the rate asks for.
+// order: at 8 x it computes what DiodeLadder8x does), with the factor asked for. Like DiodeLadder8x it rests on
+// silence: after 4.5 s of exact zeros (the core's slowest pole, 20 times over) zeros in give zeros out and no work.
 struct Ladder {
 	using C8 = bidoo::dsp::IirHalfBandCoefs<8, 40>;
 	using C4 = bidoo::dsp::IirHalfBandCoefs<4, 250>;
 	DiodeLadder core;
 	bidoo::dsp::IirHalfBand<8> up2, down2;
 	bidoo::dsp::IirHalfBand<4> up4, down4, up8, down8;
-	int factor = 8;
+	bidoo::dsp::IdleGate idle;
+	std::int64_t tail = 0;
+	double rate = 0.0;
+	int factor = 0;
 
-	void prepare(double fs)
+	// At the host's rate fs, the core `times` faster (1, 2, 4 or 8). Control rate: the core's sections are set again
+	// when either changed. The ladder starts from silence.
+	void prepare(double fs, int times)
 	{
-		factor = ladderFactor(fs);
-		core.prepare(fs * factor);
-		core.setNonlinearity(kLadderBend, kLadderAsymmetry);
+		if (fs != rate || times != factor) {
+			rate = fs;
+			factor = times;
+			core.prepare(fs * factor);
+			core.setNonlinearity(kLadderBend, kLadderAsymmetry);
+		}
+		tail = (std::int64_t) (4.5 * fs);
 		reset();
 	}
 	void reset()
+	{
+		idle.reset();
+		clear();
+	}
+	void clear()
 	{
 		core.reset();
 		up2 = {};
@@ -288,6 +308,12 @@ struct Ladder {
 	}
 	inline float process(float x, double g, double K)
 	{
+		if (idle.skip(&x, nullptr, 1, tail))
+			return 0.f;
+		if (idle.fellAsleep())
+			clear(); // what is left is under -170 dB: it wakes as a fresh one
+		if (factor == 1)
+			return (float) core.process(x, g, K);
 		float a[2], b[4], u[8];
 		float* w = a;
 		up2.up(C8::c, x, a[0], a[1]);
@@ -313,6 +339,7 @@ struct Ladder {
 	}
 };
 
+// One channel's filter memory, for every type.
 struct Chan {
 	SvfS s[2];
 	Phaser6::State phaser;
@@ -376,6 +403,7 @@ struct Rates {
 	float gainCoef = 1.f;  // 5 ms, per block
 	float knobCoef = 1.f;  // 10 ms, per block
 	float mixStep = 1.f;   // the dry/filtered blend crosses its whole range in 5 ms
+	int ladderTimes = 4;   // the ladder's core against the host's rate, for a ladder that starts now
 	float meterFall = 0.f; // per block
 };
 
@@ -413,6 +441,7 @@ struct Ramp {
 // One filter: a track's or the main bus's. Two channels share the settings.
 struct Unit {
 	int type = kDj12, side = 0; // the filter that runs now
+	int ladderTimes = 4;        // its core's factor, when it is a ladder
 	bool active = false;        // false: the samples pass untouched
 	bool moving = false;        // the settings glide in this block
 	float knob = 0.f, lastKnob = 0.f, lastRes = 0.f;
@@ -457,7 +486,11 @@ struct Unit {
 	{
 		type = wantType;
 		side = wantSide;
-		design(type, knob, res, r.fs, tgt);
+		ladderTimes = r.ladderTimes;
+		if (type == kLadder)
+			for (Chan& c : ch)
+				c.ladder.prepare(r.fs, ladderTimes);
+		design(type, knob, res, r.fs, ladderTimes, tgt);
 		for (int i = 0; i < kMaxP; i++) {
 			cur[i] = tgt[i];
 			inc[i] = 0.f;
@@ -489,18 +522,20 @@ struct Unit {
 		const float d = knobTarget - knob;
 		knob = std::fabs(d) < 1e-4f ? knobTarget : knob + r.knobCoef * d;
 		const int wantSide = sided(wantType) ? (knob > 0.f ? 1 : 0) : 0;
+		// the menu changed the ladder's factor: as for another type, a new ladder starts and this one fades out under it
+		const bool otherCore = active && type == kLadder && wantType == kLadder && ladderTimes != r.ladderTimes;
 		float depth = 0.f;
 		if (!active) {
 			depth = depthOf(wantType, knob);
 			if (depth > 0.f) // the knob left the centre zone: start from silence inside the filter
 				start(wantType, wantSide, res, r);
 		}
-		else if (wantType != type || wantSide != side) {
+		else if (wantType != type || wantSide != side || otherCore) {
 			if (moving) {
 				build(k, type, side, cur);
 				moving = false;
 			}
-			const float wantDepth = wantType != type ? depthOf(wantType, knob) : 0.f;
+			const float wantDepth = (wantType != type || otherCore) ? depthOf(wantType, knob) : 0.f;
 			if (wantDepth > 0.f) {
 				// another type, and its filter is to sound: the new one starts now and this one fades out under it.
 				// While an earlier change still fades, this one waits and nothing moves
@@ -524,7 +559,7 @@ struct Unit {
 		}
 		else {
 			if (knob != lastKnob || res != lastRes) {
-				design(type, knob, res, r.fs, tgt);
+				design(type, knob, res, r.fs, ladderTimes, tgt);
 				for (int i = 0; i < n; i++)
 					inc[i] = (tgt[i] - cur[i]) * (1.f / kBlock);
 				moving = true;
@@ -668,7 +703,7 @@ void Engine::prepare(double sampleRate)
 		for (Chan& ch : u.ch) {
 			Comb::attach(ch.comb, memory, fs);
 			memory += length;
-			ch.ladder.prepare(fs);
+			ch.ladder.prepare(fs, ladderFactor(fs, false));
 		}
 	}
 	reset();
@@ -692,6 +727,7 @@ void Engine::reset()
 void Engine::control(const Controls& c)
 {
 	Impl& m = *impl;
+	m.r.ladderTimes = ladderFactor(m.r.fs, c.ladderHigh);
 	const Rates& r = m.r;
 	const bool snap = m.first;
 	m.first = false;

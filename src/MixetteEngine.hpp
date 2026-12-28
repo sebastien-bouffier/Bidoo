@@ -46,6 +46,7 @@ struct Controls {
 	bool cueSolo = false;
 	bool splitCue = false;
 	bool softLimit = true;
+	bool ladderHigh = false; // the ladder's core at twice its usual factor, for twice its cost
 };
 
 // One sample, in volts.

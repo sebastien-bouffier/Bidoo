@@ -77,6 +77,7 @@ struct MIXETTE : BidooModule {
 	bool cueSolo = false;
 	bool splitCue = false;
 	bool softLimit = true;
+	bool ladderHigh = false;
 
 	MIXETTE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -152,6 +153,7 @@ struct MIXETTE : BidooModule {
 		cueSolo = false;
 		splitCue = false;
 		softLimit = true;
+		ladderHigh = false;
 		engine.reset();
 		phase = 0;
 		tick = false;
@@ -162,6 +164,7 @@ struct MIXETTE : BidooModule {
 		json_object_set_new(rootJ, "cueSolo", json_boolean(cueSolo));
 		json_object_set_new(rootJ, "splitCue", json_boolean(splitCue));
 		json_object_set_new(rootJ, "softLimit", json_boolean(softLimit));
+		json_object_set_new(rootJ, "ladderHigh", json_boolean(ladderHigh));
 		return rootJ;
 	}
 
@@ -177,6 +180,9 @@ struct MIXETTE : BidooModule {
 		j = json_object_get(rootJ, "softLimit");
 		if (json_is_boolean(j))
 			softLimit = json_is_true(j);
+		j = json_object_get(rootJ, "ladderHigh");
+		if (json_is_boolean(j))
+			ladderHigh = json_is_true(j);
 	}
 
 	int typeOf(int param) {
@@ -244,6 +250,7 @@ struct MIXETTE : BidooModule {
 		c.cueSolo = cueSolo;
 		c.splitCue = splitCue;
 		c.softLimit = softLimit;
+		c.ladderHigh = ladderHigh;
 		engine.control(c);
 	}
 
@@ -330,11 +337,30 @@ static void mixetteTypeClick(MIXETTE *module, int param, const std::string &titl
 		mixetteTypeMenu(module, param, title);
 }
 
+// The meters' colours (ACnE's): green, amber from 2.5 V, red at 10 V, where an audio interface clips.
+static const NVGcolor kMixetteGreen = nvgRGB(0x1d, 0x9e, 0x75), kMixetteAmber = nvgRGB(0xef, 0x9f, 0x27);
+static const NVGcolor kMixetteRed = nvgRGB(0xe2, 0x4b, 0x4a), kMixettePeakLine = nvgRGB(0xe0, 0xe0, 0xe0);
+
+// A meter's peak line: it holds the peak one second, then falls 20 dB a second.
+struct MixettePeakHold {
+	float peak = 0.f, held = 0.f;
+
+	float update(float v, float dt) {
+		if (v >= peak) {
+			peak = v;
+			held = 0.f;
+		}
+		else if ((held += dt) > 1.f)
+			peak = std::max(v, peak * std::pow(10.f, -20.f * dt / 20.f));
+		return peak;
+	}
+};
+
 // ACnE's level meter (green, amber from -6 dB, red at clipping, a peak line that holds one second), for a float the
-// engine keeps. Its own copy: ACnE's is local to ACNE.cpp.
+// engine keeps: the main output's two meters. Its own copy: ACnE's is local to ACNE.cpp.
 struct MixetteMeter : TransparentWidget {
 	const float *level = nullptr;
-	float peak = 0.f, held = 0.f;
+	MixettePeakHold hold;
 
 	// 5 V is 0 dB; the scale runs from -48 dB to +6 dB (10 V, where an audio interface clips)
 	static float pos(float v) {
@@ -353,13 +379,7 @@ struct MixetteMeter : TransparentWidget {
 		nvgFillColor(args.vg, nvgRGBA(0, 0, 0, 110));
 		nvgFill(args.vg);
 		const float v = level ? *level : 0.f;
-		const float dt = APP->window->getLastFrameDuration();
-		if (v >= peak) {
-			peak = v;
-			held = 0.f;
-		}
-		else if ((held += dt) > 1.f)
-			peak = std::max(v, peak * std::pow(10.f, -20.f * dt / 20.f));
+		const float peak = hold.update(v, APP->window->getLastFrameDuration());
 		const float amberAt = pos(2.5f), redAt = pos(10.f) - 0.04f;
 		const float p = pos(v);
 		auto segment = [&](float from, float to, NVGcolor colour) {
@@ -370,24 +390,116 @@ struct MixetteMeter : TransparentWidget {
 			nvgFillColor(args.vg, colour);
 			nvgFill(args.vg);
 		};
-		segment(0.f, std::min(p, amberAt), nvgRGB(0x1d, 0x9e, 0x75));
-		segment(amberAt, std::min(p, redAt), nvgRGB(0xef, 0x9f, 0x27));
+		segment(0.f, std::min(p, amberAt), kMixetteGreen);
+		segment(amberAt, std::min(p, redAt), kMixetteAmber);
 		if (v >= 10.f)
-			segment(redAt, 1.f, nvgRGB(0xe2, 0x4b, 0x4a));
+			segment(redAt, 1.f, kMixetteRed);
 		if (peak > 1e-3f) {
 			const float y = h * (1.f - pos(peak));
 			nvgBeginPath(args.vg);
 			nvgRect(args.vg, 0, std::min(y, h - 1.f), w, 1.f);
-			nvgFillColor(args.vg, peak >= 10.f ? nvgRGB(0xe2, 0x4b, 0x4a) : nvgRGB(0xe0, 0xe0, 0xe0));
+			nvgFillColor(args.vg, peak >= 10.f ? kMixetteRed : kMixettePeakLine);
 			nvgFill(args.vg);
 		}
 	}
 };
 
-// The short slide pot, without its steps: a level fader moves freely.
-struct MixetteFader : BidooSlidePotShort {
+// A track's fader: a long slot that is also the track's meter. The cap slides over the meter's light, and a yellow
+// line shows the level a cable in LEVEL holds the track at. The panel prints one scale for the three (the ticks of
+// tools/panels/mixette.py): the cap's gain in dB, the yellow line's, and the light in dB under 10 V, where an audio
+// interface clips. So the light is drawn on the fader's law (40 log10 of the position), not on the main meters' scale.
+struct MixetteFader : app::SliderKnob {
+	static constexpr float kSlotWidth = 11.f, kSlotHeight = 91.f;
+	static constexpr float kOverhang = 1.5f;                     // the cap is that much wider than the slot, each side
+	static constexpr float kCapHeight = 6.f, kCapMargin = 1.f;   // the cap stops 1 px short of the slot's ends
+	static constexpr float kTravel = kSlotHeight - 2.f * kCapMargin - kCapHeight;   // 83 px
+	static constexpr float kShown = 0.01f;                       // the light shows from 10 mV
+	const float *level = nullptr;    // the track's peak after its filter (before its pan and its fader), in volts
+	std::function<float()> held;     // the level a LEVEL cable holds the track at, 0 to 1; under 0 without a cable
+	MixettePeakHold hold;
+
 	MixetteFader() {
-		snap = false;
+		speed = 2.f; // as Rack's SvgSlider
+		box.size = Vec(kSlotWidth + 2.f * kOverhang, kSlotHeight);
+	}
+
+	// Where a position of 0 to 1 is in the slot: the cap's centre, the yellow line and the top of the light
+	static float yOf(float at) {
+		return kSlotHeight - kCapMargin - 0.5f * kCapHeight - kTravel * at;
+	}
+
+	// 10 V is the top of the scale
+	static float atVolts(float volts) {
+		return std::sqrt(clamp(volts * 0.1f, 0.f, 1.f));
+	}
+
+	float capY() {
+		engine::ParamQuantity *pq = getParamQuantity();
+		return yOf(pq ? clamp(pq->getScaledValue(), 0.f, 1.f) : 0.75f);
+	}
+
+	// The slot and the cap: they dim with the room, the light and the yellow line do not
+	void draw(const DrawArgs &args) override {
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, kOverhang, 0.f, kSlotWidth, kSlotHeight, 1.5f);
+		nvgFillColor(args.vg, theme::kScreenBlack);
+		nvgFill(args.vg);
+		const float y = capY();
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, 0.4f, y - 0.5f * kCapHeight + 0.4f, box.size.x - 0.8f, kCapHeight - 0.8f, 1.5f);
+		nvgFillColor(args.vg, theme::kButtonWhite);
+		nvgFill(args.vg);
+		nvgStrokeColor(args.vg, theme::kScreenBlack);
+		nvgStrokeWidth(args.vg, 0.8f);
+		nvgStroke(args.vg);
+		nvgBeginPath(args.vg);
+		nvgRect(args.vg, 1.5f, y - 0.5f, box.size.x - 3.f, 1.f);
+		nvgFillColor(args.vg, theme::kScreenBlack);
+		nvgFill(args.vg);
+	}
+
+	void drawLayer(const DrawArgs &args, int layer) override {
+		if (layer != 1) {
+			Widget::drawLayer(args, layer);
+			return;
+		}
+		const float capTop = capY() - 0.5f * kCapHeight, capBottom = capTop + kCapHeight;
+		// the light from y0 down to y1, but for what the cap hides
+		auto bar = [&](float y0, float y1, NVGcolor colour) {
+			auto part = [&](float from, float to) {
+				if (to <= from)
+					return;
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, kOverhang + 1.f, from, kSlotWidth - 2.f, to - from);
+				nvgFillColor(args.vg, colour);
+				nvgFill(args.vg);
+			};
+			part(y0, std::min(y1, capTop));
+			part(std::max(y0, capBottom), y1);
+		};
+		const float v = level ? *level : 0.f;
+		const float peak = hold.update(v, APP->window->getLastFrameDuration());
+		const float bottom = kSlotHeight - 1.f, amber = yOf(atVolts(2.5f)), top = yOf(1.f);
+		if (v >= kShown) {
+			const float y = yOf(atVolts(v));
+			bar(std::max(y, amber), bottom, kMixetteGreen);
+			bar(y, amber, kMixetteAmber);
+			if (v >= 10.f)
+				bar(1.f, top, kMixetteRed);   // above the scale's 0
+		}
+		if (peak >= kShown) {
+			const bool clipped = peak >= 10.f;
+			const float y = clipped ? 1.5f : yOf(atVolts(peak));
+			bar(y - 0.5f, y + 0.5f, clipped ? kMixetteRed : kMixettePeakLine);
+		}
+		// over the cap too: with 10 V in LEVEL the line is the cap's own
+		const float cable = held ? held() : -1.f;
+		if (cable >= 0.f) {
+			nvgBeginPath(args.vg);
+			nvgRect(args.vg, kOverhang, yOf(clamp(cable, 0.f, 1.f)) - 0.8f, kSlotWidth, 1.6f);
+			nvgFillColor(args.vg, YELLOW_BIDOO);
+			nvgFill(args.vg);
+		}
 	}
 };
 
@@ -608,6 +720,7 @@ struct MIXETTEWidget : BidooWidget {
 		menu->addChild(createBoolPtrMenuItem("CUE = solo: a cued track silences the others on MAIN", "", &module->cueSolo));
 		menu->addChild(createBoolPtrMenuItem("Split cue: cue in the left ear, main in the right", "", &module->splitCue));
 		menu->addChild(createBoolPtrMenuItem("Soft limiter on MAIN", "", &module->softLimit));
+		menu->addChild(createBoolPtrMenuItem("LADDER at twice the oversampling (twice its CPU)", "", &module->ladderHigh));
 	}
 };
 
@@ -622,12 +735,12 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	static constexpr float kFilterY = 82.f;
 	static constexpr float kToAux = 33.f, kAuxPitch = 20.f, kToPan = 101.f;
 	static constexpr float kToAssign = 127.f;
-	// cue and mute share a row: the mute is the larger one, on the right, and the cue is in the column of the switch's A
-	static constexpr float kToButtons = 146.5f, kCueLeft = -9.f, kMuteRight = 6.f;
-	static constexpr float kToFader = 195.f, kFaderLeft = -3.f;                // the fader's centre; the meter is on its right
-	static constexpr float kToMeterTop = 161.f, kMeterLeft = 8.5f, kMeterWidth = 4.f, kMeterHeight = 68.f;
-	static constexpr float kToJack = 253.f, kJackPitch = 16.f, kJackRight = 3.f;  // two jacks in the bottom row's box, under the number
-	static constexpr float kCueButton = 11.f, kMuteButton = 17.f, kPreButton = 14.f;
+	// the fader fills the strip's right half from the switch down to the bottom box; its slot is the track's meter.
+	// Cue, then mute, are at its left, beside the top of its travel; the scale's numbers are printed under them
+	static constexpr float kButtonsLeft = -8.f, kToCue = 145.5f, kToMute = 160.5f;
+	static constexpr float kToFader = 183.5f, kFaderRight = 7.5f;              // the fader's centre: its slot is y 220 to 311
+	static constexpr float kToJack = 253.f, kJackPitch = 16.f, kJackRight = 0.f;  // two jacks in the bottom row's box, on the strip's line under the number
+	static constexpr float kLetterButton = 13.f, kPreButton = 14.f;
 	static const NVGcolor kAuxColour[MIXETTE::kAux] = {BLUE_BIDOO, GREEN_BIDOO, YELLOW_BIDOO};
 
 	{
@@ -650,9 +763,9 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 		addParam(pan);
 		addParam(theme::param<CKSSThreeHorizontal>(filter.down(kToAssign), module, MIXETTE::ASSIGN_PARAMS + i));
 
-		const theme::Pos cueAt = filter.offset(kCueLeft, kToButtons), muteAt = filter.offset(kMuteRight, kToButtons);
+		const theme::Pos cueAt = filter.offset(kButtonsLeft, kToCue), muteAt = filter.offset(kButtonsLeft, kToMute);
 		MixetteLetterButton *cue = createParamCentered<MixetteLetterButton>(cueAt, module, MIXETTE::CUE_PARAMS + i);
-		cue->box.size = Vec(kCueButton, kCueButton);
+		cue->box.size = Vec(kLetterButton, kLetterButton);
 		cue->inner = 0.78f;   // room for the letter in the small button
 		cue->letter = "C";
 		if (module)
@@ -660,7 +773,8 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 		addParam(theme::place(cue, cueAt));
 
 		MixetteLetterButton *mute = createParamCentered<MixetteLetterButton>(muteAt, module, MIXETTE::MUTE_PARAMS + i);
-		mute->box.size = Vec(kMuteButton, kMuteButton);
+		mute->box.size = Vec(kLetterButton, kLetterButton);
+		mute->inner = 0.78f;
 		mute->letter = "M";
 		if (module)
 			mute->litBy = [=]() {
@@ -668,11 +782,12 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 			};
 		addParam(theme::place(mute, muteAt));
 
-		addParam(theme::param<MixetteFader>(filter.offset(kFaderLeft, kToFader), module, MIXETTE::LEVEL_PARAMS + i));
-		MixetteMeter *meter = new MixetteMeter;
-		meter->level = module ? &module->engine.trackMeter[i] : nullptr;
-		meter->box = theme::specificRect(filter.x + kMeterLeft, filter.y + kToMeterTop, kMeterWidth, kMeterHeight);
-		addChild(meter);
+		MixetteFader *fader = theme::param<MixetteFader>(filter.offset(kFaderRight, kToFader), module, MIXETTE::LEVEL_PARAMS + i);
+		if (module) {
+			fader->level = &module->engine.trackMeter[i];
+			fader->held = [=]() { return module->inputs[MIXETTE::LEVELS_INPUT].getChannels() > i ? module->controls.level[i] : -1.f; };
+		}
+		addParam(fader);
 
 		const theme::Pos jack = filter.offset(kJackRight, kToJack);
 		addInput(theme::input<TinyPJ301MPort>(jack, module, MIXETTE::IN_L_INPUTS + i));

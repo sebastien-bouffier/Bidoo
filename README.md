@@ -21,6 +21,8 @@ This program is free software: you can redistribute it and/or modify it under th
 
 All **graphics** in the `res` directory are copyright © 2019 Sébastien Bouffier (sebastien.bouffier@gmail.com) and licensed under [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).
 
+One picture comes from someone else's drawing: the blender behind mIXeTTe's panel (`res/MIXETTE.svg`, traced in `tools/panels/mixette_parts.svg`) is drawn from [Kitchen-mixer.png](https://commons.wikimedia.org/wiki/File:Kitchen-mixer.png) by Juhele (Openclipart 244711), which its author placed in the public domain under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
 ### Third-party code
 
 The plugin includes the following code, each under its own license, in `src/dep`:

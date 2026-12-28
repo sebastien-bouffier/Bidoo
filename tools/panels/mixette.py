@@ -12,7 +12,7 @@ SMALL = 6.5                         # the strips' labels: 30 px a strip can't ho
 MASTER = 7                          # the master's knob labels: 41 px a column can't hold the theme's 8.5
 CAPTION = 6                         # the master's jack captions: five or six jacks in 154 px
 
-# ---- the strips: one column each, everything on the strip's centre line but the jacks and the fader
+# ---- the strips: one column each, everything on the strip's centre line but the fader and its two buttons
 STRIPS_W = 500                      # strips at k.col(i, 16, 500) = 25 + 30 i
 # The title is centred on the panel, 5 px from strip 11's line and 4 px from its B: the strips' grid can't move
 # and neither can the title, so `make_all.py --align` names those five pairs. They are 50 px apart in height.
@@ -24,8 +24,18 @@ TO_AUX, AUX_PITCH = 33, 20
 TO_PAN_LABEL = 89                   # the pan's trimpot is 12 px under it, as the first aux is under AUX
 TO_AB_LABEL = 117                   # A and B over the two ends of the assign switch
 AB_STEP = 9
-# the two jacks share one row-high box with the track's number, so they can't sit on the master's jack row
-TO_JACK, JACK_PITCH, JACK_RIGHT = 253, 16, 3
+# The fader: its slot is the track's meter (MixetteFader in src/MIXETTE.cpp), 2 px right of the strip's line, with the
+# cue and mute buttons at its left. The gain is the cap's position squared, so a tick stands at 10^(-dB/40) of the
+# cap's travel; the slot's light is drawn on the same law under 10 V, so one scale reads both.
+TO_SLOT, SLOT_H, SLOT_LEFT = 138, 91, 2
+CAP_H, CAP_MARGIN = 6, 1            # the cap stops 1 px short of the slot's ends
+TRAVEL = SLOT_H - 2 * CAP_MARGIN - CAP_H
+SCALE = (0, 6, 12, 18, 24, 36, 48)  # dB under the top of the travel
+SCALE_NUMBERS = (12, 24, 48)        # no number at 0 and 6: the two buttons are there
+SCALE_SIZE = 5.5
+# the two jacks (L above R, no caption) share one row-high box with the track's number, on the strip's line under it,
+# so they can't sit on the master's jack row
+TO_JACK, JACK_PITCH, JACK_RIGHT = 253, 16, 0
 
 # ---- the master: three families of columns over one span, so no two labels come close without sharing a line
 MASTER_LEFT, MASTER_W = 496, 154
@@ -75,12 +85,15 @@ def strips(out):
         out.append(k.text('PAN', cx, FILTER_Y + TO_PAN_LABEL, SMALL, k.INK))
         out.append(k.text('A', cx - AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))
         out.append(k.text('B', cx + AB_STEP, FILTER_Y + TO_AB_LABEL, SMALL, k.INK))
+        # the fader's scale, on the slot's left edge; its numbers in the column of the switch's A
+        for db in SCALE:
+            y = FILTER_Y + TO_SLOT + SLOT_H - CAP_MARGIN - CAP_H / 2 - TRAVEL * 10 ** (-db / 40)
+            length = 3 if db == 0 or db in SCALE_NUMBERS else 2
+            out.append(line(cx + SLOT_LEFT - length, y, cx + SLOT_LEFT, y, k.INK, 0.7))
+            if db in SCALE_NUMBERS:
+                out.append(k.text(str(db), cx - AB_STEP, y + k.CAP_HEIGHT * SCALE_SIZE / 2, SCALE_SIZE, k.INK))
         # the track's number on the strip's line and on the baseline of the master's bottom captions
         out.append(k.jack_label(str(i + 1), cx, k.BOTTOM_ROW, SMALL))
-        for r, ch in enumerate('LR'):
-            y = FILTER_Y + TO_JACK + JACK_PITCH * r
-            # beside its jack, at mid-height, in the column of the switch's A
-            out.append(k.text(ch, cx - AB_STEP, y + k.CAP_HEIGHT * SMALL / 2, SMALL, k.WHITE))
 
 def master(out):
     out.append(k.screen(MASTER_LEFT, k.SCREEN_TOP, MASTER_W, MASTER_SCREEN_H))
