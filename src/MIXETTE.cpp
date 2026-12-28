@@ -503,35 +503,86 @@ struct MixetteFader : app::SliderKnob {
 	}
 };
 
-// The crossfader: the long slide pot lying on its side (A on the left). Rack has no horizontal slider artwork, so
-// the vertical one is drawn turned a quarter.
+// The crossfader: the track faders' slot lying across the master, A on the left and B on the right, with their cap
+// turned a quarter. The slot also shows CURVE: its two lines are the gains of A and B over the travel (the engine's
+// law, Engine::crossfaderGains), an X for a blend, a flat top with steep ends for a cut. A cable in X-FADE moves the
+// sound away from the cap: a yellow line shows where it holds the crossfader, as on the track faders. The centre
+// mark and the ticks under the slot are the panel's (tools/panels/mixette.py).
 struct MixetteCrossfader : app::SliderKnob {
-	static constexpr float kLength = 96.f, kThickness = 18.f, kHandle = 12.f;
-	std::shared_ptr<window::Svg> slot, handle;
+	static constexpr float kSlotLength = 136.f, kSlotThickness = MixetteFader::kSlotWidth;
+	static constexpr float kOverhang = MixetteFader::kOverhang;
+	static constexpr float kCapWidth = MixetteFader::kCapHeight, kCapMargin = MixetteFader::kCapMargin;
+	static constexpr float kTravel = kSlotLength - 2.f * kCapMargin - kCapWidth;   // 128 px
+	static constexpr int kSteps = 128;   // a point of the gain lines a pixel of travel
+	std::function<float()> curve;   // CURVE, 0 (blend) to 1 (cut); a blend without a module
+	std::function<float()> held;    // where an X-FADE cable holds the crossfader, 0 to 1; under 0 without a cable
 
 	MixetteCrossfader() {
 		horizontal = true;
 		speed = 2.f; // as Rack's SvgSlider
-		slot = Svg::load(asset::plugin(pluginInstance, "res/ComponentLibrary/bidooSlidePotLong.svg"));
-		handle = Svg::load(asset::plugin(pluginInstance, "res/ComponentLibrary/bidooSlidePotHandle.svg"));
-		box.size = Vec(kLength, kThickness);
+		box.size = Vec(kSlotLength, kSlotThickness + 2.f * kOverhang);
 	}
 
-	void drawTurned(const DrawArgs &args, const std::shared_ptr<window::Svg> &svg, float x) {
-		if (!svg)
-			return;
-		nvgSave(args.vg);
-		nvgTranslate(args.vg, x, kThickness);
-		nvgRotate(args.vg, -0.5f * M_PI);
-		svg->draw(args.vg);
-		nvgRestore(args.vg);
+	// Where a position of 0 (A) to 1 (B) is along the slot: the cap's centre and the yellow line
+	static float xOf(float at) {
+		return kCapMargin + 0.5f * kCapWidth + kTravel * at;
 	}
 
+	// The slot, the gain lines and the cap: they dim with the room, the yellow line does not
 	void draw(const DrawArgs &args) override {
+		const float top = kOverhang, bottom = kOverhang + kSlotThickness;
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, 0.f, top, kSlotLength, kSlotThickness, 1.5f);
+		nvgFillColor(args.vg, theme::kScreenBlack);
+		nvgFill(args.vg);
+		// full level 2 px under the slot's top, silence 2 px over its bottom
+		const float full = top + 2.f, silent = bottom - 2.f;
+		const float c = curve ? clamp(curve(), 0.f, 1.f) : 0.f;
+		for (int side = 0; side < 2; side++) {
+			nvgBeginPath(args.vg);
+			for (int i = 0; i <= kSteps; i++) {
+				const float at = float(i) / kSteps;
+				float a, b;
+				mixette::Engine::crossfaderGains(at, c, a, b);
+				const float y = silent + (full - silent) * (side ? b : a);
+				if (i)
+					nvgLineTo(args.vg, xOf(at), y);
+				else
+					nvgMoveTo(args.vg, xOf(at), y);
+			}
+			nvgStrokeColor(args.vg, theme::kScreenFrame);
+			nvgStrokeWidth(args.vg, 0.8f);
+			nvgLineJoin(args.vg, NVG_ROUND);
+			nvgStroke(args.vg);
+		}
 		engine::ParamQuantity *pq = getParamQuantity();
-		const float at = pq ? clamp(pq->getScaledValue(), 0.f, 1.f) : 0.5f;
-		drawTurned(args, slot, 0.f);
-		drawTurned(args, handle, at * (kLength - kHandle));
+		const float x = xOf(pq ? clamp(pq->getScaledValue(), 0.f, 1.f) : 0.5f);
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, x - 0.5f * kCapWidth + 0.4f, 0.4f, kCapWidth - 0.8f, box.size.y - 0.8f, 1.5f);
+		nvgFillColor(args.vg, theme::kButtonWhite);
+		nvgFill(args.vg);
+		nvgStrokeColor(args.vg, theme::kScreenBlack);
+		nvgStrokeWidth(args.vg, 0.8f);
+		nvgStroke(args.vg);
+		nvgBeginPath(args.vg);
+		nvgRect(args.vg, x - 0.5f, 1.5f, 1.f, box.size.y - 3.f);
+		nvgFillColor(args.vg, theme::kScreenBlack);
+		nvgFill(args.vg);
+	}
+
+	void drawLayer(const DrawArgs &args, int layer) override {
+		if (layer != 1) {
+			Widget::drawLayer(args, layer);
+			return;
+		}
+		// over the cap too: with no voltage in X-FADE the line is the cap's own
+		const float cable = held ? held() : -1.f;
+		if (cable >= 0.f) {
+			nvgBeginPath(args.vg);
+			nvgRect(args.vg, xOf(clamp(cable, 0.f, 1.f)) - 0.8f, kOverhang, 1.6f, kSlotThickness);
+			nvgFillColor(args.vg, YELLOW_BIDOO);
+			nvgFill(args.vg);
+		}
 	}
 };
 
@@ -810,7 +861,7 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 	static constexpr float kBusHalf = kBusStep / 2.f - theme::kBoxGap / 2.f;   // a box's edge beyond its outer jacks
 	auto auxX = [](int i) { return kMasterLeft + kMasterWidth - kBusHalf - kBusStep * (6 - i); };   // 0 the dot, 1 PRE, 2 LEVEL, 3-4 return, 5-6 send
 	static constexpr float kKnobRowY = 104.f, kKnobRowPitch = 42.f;
-	static constexpr float kCrossfaderY = 175.f;
+	static constexpr float kCrossfaderY = 176.f;
 	// the buses' rows count up from their boxes' bottom edge, kBoxGap above the CV row's box
 	static constexpr float kAuxLastRowY = theme::kSecondBoxTop - theme::kBoxGap - 11.f, kAuxRowPitch = 19.5f;
 
@@ -844,7 +895,14 @@ MIXETTEWidget::MIXETTEWidget(MIXETTE *module) {
 		addParam(sync);
 	}
 
-	addParam(theme::param<MixetteCrossfader>(theme::specific(jackX(2), kCrossfaderY), module, MIXETTE::XFADE_PARAM));
+	{
+		MixetteCrossfader *xfade = theme::param<MixetteCrossfader>(theme::specific(jackX(2), kCrossfaderY), module, MIXETTE::XFADE_PARAM);
+		if (module) {
+			xfade->curve = [=]() { return module->params[MIXETTE::CURVE_PARAM].getValue(); };
+			xfade->held = [=]() { return module->inputs[MIXETTE::XFADE_INPUT].isConnected() ? module->controls.xfade : -1.f; };
+		}
+		addParam(xfade);
+	}
 
 	for (int j = 0; j < MIXETTE::kAux; j++) {
 		const theme::Pos row = theme::specific(auxX(1), kAuxLastRowY - kAuxRowPitch * (MIXETTE::kAux - 1 - j));

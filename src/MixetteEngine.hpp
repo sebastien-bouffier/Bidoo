@@ -81,6 +81,9 @@ public:
 	static float responseDb(int type, float knob, float res, float hz);
 	// True when the knob is in the centre zone, where the signal is intact.
 	static bool neutral(float knob);
+	// The crossfader's law: the gains of the A and B sides at a position (0 = A, 1 = B) for a CURVE (0 = blend,
+	// 1 = cut). The panel draws them in the crossfader's slot.
+	static void crossfaderGains(float xfade, float curve, float& a, float& b);
 
 private:
 	struct Impl;

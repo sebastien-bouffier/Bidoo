@@ -57,8 +57,15 @@ BUS_STEP = (MASTER_W + k.BOX_GAP - DOT_R + TINY_JACK / 2) / 7          # 22.9 px
 BUS_HALF = BUS_STEP / 2 - k.BOX_GAP / 2                                 # a box's edge beyond its outer jacks: the boxes k.BOX_GAP apart
 def aux_x(i): return MASTER_LEFT + MASTER_W - BUS_HALF - BUS_STEP * (6 - i)
 KNOB_ROW, KNOB_ROW_PITCH = 104, 42
-CROSSFADER_Y = 175
-XFADE_AB_Y = CROSSFADER_Y + 3       # the crossfader's A and B, at its two ends
+# The crossfader: the track faders' slot lying down (MixetteCrossfader), as long as the master's width allows once
+# its A and B stand at the two edges; the centre mark and the quarters under it.
+CROSSFADER_Y = 176
+XF_LENGTH, XF_THICK, XF_CAP = 136, 11, 6
+XF_TRAVEL = XF_LENGTH - 2 * CAP_MARGIN - XF_CAP     # 128 px
+def xf_x(at): return jack_x(2) - XF_LENGTH / 2 + CAP_MARGIN + XF_CAP / 2 + XF_TRAVEL * at
+XFADE_LABEL_Y = CROSSFADER_Y - 12
+XFADE_AB_Y = CROSSFADER_Y + 3       # the A and B, the slot's height
+XFADE_AB_HALF = 5.5 / 2             # half an A or B at 8 px: they sit on the master's edges
 AUX_BOX_BOTTOM = k.SECOND_TOP - k.BOX_GAP
 AUX_BOX_H = 77
 AUX_ROW_PITCH = 19.5
@@ -110,9 +117,12 @@ def master(out):
         out.append(k.text(s, knob_x(i), KNOB_ROW - k.KNOB_LABEL_ABOVE, MASTER, k.INK))
     for i, s in enumerate(('CUE MIX', 'PHONES', 'CURVE', 'SYNC')):
         out.append(k.text(s, knob_x(i), KNOB_ROW + KNOB_ROW_PITCH - k.SMALL_LABEL_ABOVE, MASTER, k.INK))
-    out.append(k.text('X-FADE', jack_x(2), CROSSFADER_Y - 11, MASTER, k.INK))
-    out.append(k.text('A', knob_x(0), XFADE_AB_Y, 8, k.INK))
-    out.append(k.text('B', knob_x(3), XFADE_AB_Y, 8, k.INK))
+    out.append(k.text('X-FADE', jack_x(2), XFADE_LABEL_Y, MASTER, k.INK))
+    out.append(k.text('A', MASTER_LEFT + XFADE_AB_HALF, XFADE_AB_Y, 8, k.INK))
+    out.append(k.text('B', MASTER_LEFT + MASTER_W - XFADE_AB_HALF, XFADE_AB_Y, 8, k.INK))
+    slot_bottom = CROSSFADER_Y + XF_THICK / 2
+    for q in range(5):
+        out.append(line(xf_x(q / 4), slot_bottom, xf_x(q / 4), slot_bottom + (3.5 if q == 2 else 2), k.INK, 0.7 if q != 2 else 1))
     # the three buses: dot, PRE, LEVEL, then the returns and the sends in their boxes, a column of aux_x each
     top = AUX_BOX_BOTTOM - AUX_BOX_H
     width = BUS_STEP + 2 * BUS_HALF

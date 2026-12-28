@@ -752,11 +752,8 @@ void Engine::control(const Controls& c)
 		anyCue = anyCue || (effCue[t] && c.connected[t]);
 	}
 
-	// The crossfader: an equal-power blend, squeezed towards the two ends as CURVE goes to "cut".
-	const float p = clamp01(c.xfade);
-	const float edge = 1.f - 0.94f * clamp01(c.curve);
-	const float gA = std::cos(kHalfPi * clamp01((p - (1.f - edge)) / edge));
-	const float gB = std::cos(kHalfPi * clamp01((1.f - p - (1.f - edge)) / edge));
+	float gA, gB;
+	crossfaderGains(c.xfade, c.curve, gA, gB);
 
 	for (int t = 0; t < kTracks; t++) {
 		Track& k = m.tr[t];
@@ -918,6 +915,16 @@ void Engine::process(Frame& f)
 }
 
 bool Engine::neutral(float knob) { return std::fabs(knob) <= kDead; }
+
+// An equal-power blend, squeezed towards the two ends as CURVE goes to "cut": each side fades over the last part of
+// the travel towards the other end, the whole travel for a blend, 6 % of it for a cut.
+void Engine::crossfaderGains(float xfade, float curve, float& a, float& b)
+{
+	const float p = clamp01(xfade);
+	const float edge = 1.f - 0.94f * clamp01(curve);
+	a = std::cos(kHalfPi * clamp01((p - (1.f - edge)) / edge));
+	b = std::cos(kHalfPi * clamp01((1.f - p - (1.f - edge)) / edge));
+}
 
 // An analog sketch of the filter, good enough to show on the screen where it cuts and where it rings.
 float Engine::responseDb(int type, float x, float res, float hz)
