@@ -9,6 +9,9 @@
 
 using namespace std;
 
+// process's steps are inlined into it, as BAFIS_INLINE does (a call per step, 16 for the controls, cost more)
+#define PILOT_STEP inline __attribute__((always_inline))
+
 enum waitEOMType { waitExt, hesitate, whatever};
 enum controlType { cv, cvJump, gate, voJump, voSlide};
 
@@ -267,15 +270,15 @@ struct PILOT : BidooModule {
 	}
 
   void process(const ProcessArgs &args) override;
-	// process, step by step (defined after it)
-	void applyRequests();
-	void readModes(float resetIn, bool control);
-	void nextMove(float moveIn);
-	void readScenes();
-	void editScenes();
-	void recordLights(const ProcessArgs &args);
-	void updateMorph(float goTopIn, float goBottomIn);
-	void playControl(const ProcessArgs &args, int i, bool control, bool arrived, float curveMorph);
+	// process, step by step (defined after it); always inlined, so process costs what it cost in one piece
+	PILOT_STEP void applyRequests();
+	PILOT_STEP void readModes(float resetIn, bool control);
+	PILOT_STEP void nextMove(float moveIn);
+	PILOT_STEP void readScenes();
+	PILOT_STEP void editScenes();
+	PILOT_STEP void recordLights(const ProcessArgs &args);
+	PILOT_STEP void updateMorph(float goTopIn, float goBottomIn);
+	PILOT_STEP void playControl(const ProcessArgs &args, int i, bool control, bool arrived, float curveMorph);
 
 	void syncWritten() {
 		for (int i = 0; i < 16; i++)
