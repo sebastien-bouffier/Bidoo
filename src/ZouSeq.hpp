@@ -15,6 +15,9 @@
 
 using namespace std;
 
+// process's steps are inlined into it, as BAFIS_INLINE does (a call per step, 8 for the tracks, cost more)
+#define ZOUSEQ_STEP inline __attribute__((always_inline))
+
 // The engine of zOu MAi (ZOUMAI): 16 patterns of 8 tracks of 64 trigs; its data
 // (one trig, one track) is in ZouSeqData.hpp, its widgets and menus in ZouSeqWidgets.hpp. TRAITS (ZouTraits.hpp) holds its constants. Two clock modes (context menu):
 // Step, one clock a step and the playhead also moving between clocks; Fast
@@ -1406,14 +1409,14 @@ struct ZouSeq : BidooModule {
 	}
 
 	void process(const ProcessArgs &args) override;
-	// process, step by step (defined after it, at the end of this file)
-	void readExpander();
-	void readFill();
-	void applyEdits(bool control);
-	void updateLights();
-	bool runStep(float resetIn, bool runStarted, long ms, bool &patternStart);
-	void playTrack(int i, bool step, bool runStarted, bool patternStart, float trackResetIn, float g1In, float g2In);
-	void polyOutputs();
+	// process, step by step (defined after it, at the end of this file); always inlined, so process costs what it cost in one piece
+	ZOUSEQ_STEP void readExpander();
+	ZOUSEQ_STEP void readFill();
+	ZOUSEQ_STEP void applyEdits(bool control);
+	ZOUSEQ_STEP void updateLights();
+	ZOUSEQ_STEP bool runStep(float resetIn, bool runStarted, long ms, bool &patternStart);
+	ZOUSEQ_STEP void playTrack(int i, bool step, bool runStarted, bool patternStart, float trackResetIn, float g1In, float g2In);
+	ZOUSEQ_STEP void polyOutputs();
 
 	// What undo keeps of a trig or a track: the edited data, not what playback
 	// keeps in the same words.

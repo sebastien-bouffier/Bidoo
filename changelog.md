@@ -1,7 +1,6 @@
 ### v2.7.25 (29/12/2026)
 Improvements
-- zOù MAï, enCORE, PILOT and rEgIStRE: their sources are laid out in smaller parts (zOù MAï and enCORE's data, engine and panel; their engine's and PILOT's process cut into steps; rEgIStRE's screen, keyboard, mouse and drawing in their own files). Nothing changes on the panel or in the sound.
-Saved patches and presets load as before.
+- zOù MAï, enCORE, PILOT and rEgIStRE: their sources are laid out in smaller parts (zOù MAï and enCORE's data, engine and panel; their engine's and PILOT's process cut into steps; rEgIStRE's screen, keyboard, mouse and drawing in their own files). Nothing changes on the panel or in the sound. Saved patches and presets load as before.
 
 ### v2.7.24 (28/12/2026)
 Improvements
