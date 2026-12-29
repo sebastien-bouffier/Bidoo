@@ -1,3 +1,7 @@
+### v2.7.25 (29/12/2026)
+Improvements
+- zOù MAï, enCORE, PILOT and rEgIStRE: their sources are laid out in smaller parts (zOù MAï and enCORE's data, engine and panel; their engine's and PILOT's process cut into steps; rEgIStRE's screen, keyboard, mouse and drawing in their own files). Nothing changes on the panel or in the sound. Saved patches and presets load as before.
+
 ### v2.7.24 (28/12/2026)
 Improvements
 - aCiDe, antN, baR, mINIBar, cOPIA, fLAME, mIXeTTe, pARtiCuLeS, REI, RICOCHET: bidoo-dsp brought up to date (9a66c49). The guards that turn a NaN or an infinity into 0 use a cheaper test with the same result, and the library's code is laid out in smaller files (cOPIA's effects, the reverbs' process loop); same sound.
