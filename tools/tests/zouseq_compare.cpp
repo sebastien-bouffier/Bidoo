@@ -5,7 +5,9 @@
 // (gate, V/O, CV1, CV2 of the 8 tracks and the 4 polyphonic ones) must be equal on every sample.
 //
 // Build (MSYS2 MinGW64, after a plugin build for quantizer.cpp.o), from the plugin's folder:
-//   mkdir -p <dir>/base && git show <commit>:src/ZouSeq.hpp | sed '/^#include/d;/^#pragma once/d' > <dir>/base/ZouSeq_base.hpp
+//   mkdir -p <dir>/base && { git show <commit>:src/ZouSeqData.hpp 2>/dev/null; git show <commit>:src/ZouSeq.hpp; } |
+//       sed '/^#include/d;/^#pragma once/d' > <dir>/base/ZouSeq_base.hpp
+//   (from Bidoo 2.7.25 the data is in ZouSeqData.hpp; before, ZouSeq.hpp held it)
 //   g++ -std=c++17 -O2 -Isrc/dep -I<SDK>/include -I<SDK>/dep/include -I<dir>/base -D_USE_MATH_DEFINES
 //       -march=nehalem -funsafe-math-optimizations tools/tests/zouseq_compare.cpp build/src/dep/quantizer.cpp.o
 //       -L<SDK> -lRack -static-libstdc++ -o <dir>/zouseq_compare.exe

@@ -1,7 +1,7 @@
 # The panels of the two ZouSeq sequencers (zOù MAï and enCORE, 31 HP) and of their expanders (17 HP), migrated from the
 # hand-drawn ones. Each pair differs only in its title and its picture, so both come from here and stay the same by
 # construction: zoumai.py, encore.py, zoumai_expander.py and encore_expander.py give the title and the parts file.
-# The positions are the same in src/ZouSeq.hpp (ZouSeqWidget) and src/ZouSeqExpander.hpp (ZouSeqExpanderWidget).
+# The positions are the same in src/ZouSeqWidgets.hpp (ZouSeqWidget) and src/ZouSeqExpander.hpp (ZouSeqExpanderWidget).
 #
 # The sequencer keeps its arrangement: the five global inputs down the left with the pattern knob under them, the eight
 # track rows (reset and on/off inputs, on/off and select buttons), the two screens the widget draws with their knobs,
@@ -45,10 +45,10 @@ def header(s, x0, x1, y):
     # a group's name, a rule under it from x0 to x1 (as the old TRACKS IN & CTRL, TRACKS OUT and PAGE)
     return [k.text(s, (x0 + x1) / 2, y, k.BOX_LABEL_SIZE, k.INK), hline(x0, x1, y + 3)]
 
-# ---- The sequencer, 31 HP. Every value below is a centre in px, the same in src/ZouSeq.hpp (ZouSeqWidget)
+# ---- The sequencer, 31 HP. Every value below is a centre in px, the same in src/ZouSeqWidgets.hpp (ZouSeqWidget)
 PW = 465
 W = PW * k.K
-LEFT_X = 10 + JACK_HALF            # CLK, RST, GTE1, GTE2, PTRN and FILL: old corner x 10 (src/ZouSeq.hpp left)
+LEFT_X = 10 + JACK_HALF            # CLK, RST, GTE1, GTE2, PTRN and FILL: old corner x 10 (src/ZouSeqWidgets.hpp left)
 LEFT_Y0, LEFT_PITCH = 30 + JACK_HALF, 45.0   # old corners 30, 75, 120, 165, 210 (left, kLeftPitch): 45 px apart,
                                    # so their boxes are 3 px apart, not the theme's 4
 LEFT_BOX_W = 28.0                  # one box per full jack, as the old ones (28)

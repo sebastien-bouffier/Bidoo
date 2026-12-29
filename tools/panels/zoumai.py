@@ -1,5 +1,5 @@
 # zOù MAï's panel (31 HP): the ZouSeq sequencer's panel of zouseq_panel.py with its title and its old picture
-# (zoumai_parts.svg). enCORE's (encore.py) is the same with its own. The widget is src/ZouSeq.hpp (ZouSeqWidget).
+# (zoumai_parts.svg). enCORE's (encore.py) is the same with its own. The widget is src/ZouSeqWidgets.hpp (ZouSeqWidget).
 import panel_kit as k
 import zouseq_panel
 

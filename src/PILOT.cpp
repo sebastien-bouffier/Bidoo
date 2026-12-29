@@ -267,6 +267,15 @@ struct PILOT : BidooModule {
 	}
 
   void process(const ProcessArgs &args) override;
+	// process, step by step (defined after it)
+	void applyRequests();
+	void readModes(float resetIn, bool control);
+	void nextMove(float moveIn);
+	void readScenes();
+	void editScenes();
+	void recordLights(const ProcessArgs &args);
+	void updateMorph(float goTopIn, float goBottomIn);
+	void playControl(const ProcessArgs &args, int i, bool control, bool arrived, float curveMorph);
 
 	void syncWritten() {
 		for (int i = 0; i < 16; i++)
@@ -519,6 +528,40 @@ void PILOT::process(const ProcessArgs &args) {
 	const float goTopIn = lateGoTop.process(inputs[GOTOP_INPUT], late);
 	const float goBottomIn = lateGoBottom.process(inputs[GOBOTTOM_INPUT], late);
 
+	applyRequests();
+	readModes(resetIn, control);
+
+	float mt = clamp(params[SPEED_PARAM].getValue() + inputs[SPEED_INPUT].getVoltage() / 10.0f, 0.0f, 1.0f);
+	if (mt != moveTimeIn) {
+		moveTimeIn = mt;
+		moveTime = 60.f * std::pow(1.f / 60000.f, mt);
+	}
+	speed = args.sampleTime / moveTime;
+
+	length = params[LENGTH_PARAM].getValue();
+
+	nextMove(moveIn);
+	readScenes();
+	editScenes();
+	if (control)
+		recordLights(args);
+	updateMorph(goTopIn, goBottomIn);
+
+	// yellow WAIT: a gate control fires once when MORPH reaches an end
+	bool atEnd = (morph == 0.0f) || (morph == 1.0f);
+	bool arrived = atEnd && !wasAtEnd;
+	wasAtEnd = atEnd;
+
+	// CURVE: the same shape for every control
+	const float curveMorph = curve ? getYBez(morph) : 0.0f;
+
+	for (int i = 0; i < 16; i++)
+		playControl(args, i, control, arrived, curveMorph);
+	outputs[POLY_OUTPUT].setChannels(16);
+}
+
+// What the menus asked for: a bank copy, a control fill, a scene paste or full random.
+void PILOT::applyRequests() {
 	if (copyBankArmed) {
 		if (copyBankId >= 0) {
 			for (int i=0; i<16;i++) {
@@ -541,7 +584,10 @@ void PILOT::process(const ProcessArgs &args) {
 		else
 			frandomizeScene(sceneReq % 16);
 	}
+}
 
+// The move type, reset, wait mode, curve and record buttons; the wait and curve lights at control rate.
+void PILOT::readModes(float resetIn, bool control) {
 	if (moveTypeTrigger.process(params[MOVETYPE_PARAM].getValue())) {
 		moveType = (moveType+1)%6;
 	}
@@ -573,16 +619,10 @@ void PILOT::process(const ProcessArgs &args) {
 			recordingStatus=1;
 		}
 	}
+}
 
-	float mt = clamp(params[SPEED_PARAM].getValue() + inputs[SPEED_INPUT].getVoltage() / 10.0f, 0.0f, 1.0f);
-	if (mt != moveTimeIn) {
-		moveTimeIn = mt;
-		moveTime = 60.f * std::pow(1.f / 60000.f, mt);
-	}
-	speed = args.sampleTime / moveTime;
-
-	length = params[LENGTH_PARAM].getValue();
-
+// A reset, or a move: the scene to go to, chosen by the move type, and the move started.
+void PILOT::nextMove(float moveIn) {
 	if ((reset) && (moveType==0)) {
 			params[BOTTOMSCENE_PARAM].setValue(0);
 			params[TOPSCENE_PARAM].setValue(int(params[BOTTOMSCENE_PARAM].getValue()+1.0f)%(length+1));
@@ -698,8 +738,10 @@ void PILOT::process(const ProcessArgs &args) {
 			}
 		}
 	}
+}
 
-
+// The top and bottom scenes, from their inputs or their buttons.
+void PILOT::readScenes() {
 	if (inputs[TOPSCENE_INPUT].isConnected()) {
 		topScene = clamp(floor(inputs[TOPSCENE_INPUT].getVoltage() * 1.6f), 0.0f, (float)length);
 	}
@@ -755,8 +797,10 @@ void PILOT::process(const ProcessArgs &args) {
 			if (!controlOverrideTypes[i]) controlFocused[i] = false;
 		}
 	}
+}
 
-
+// The random and save buttons of both scenes.
+void PILOT::editScenes() {
 	if (rndTopTrigger.process(params[RNDTOP_PARAM].getValue())) {
 		randomizeScene(topScene);
 	}
@@ -788,31 +832,35 @@ void PILOT::process(const ProcessArgs &args) {
 		}
 		currentFocus = -1;
 	}
+}
 
-	if (control) {
-		const float lightTime = args.sampleTime * CONTROL_DIV;
-		if (recordingStatus == 1) {
-			lights[RECORD_LIGHT].setBrightness(0);
-			lights[RECORD_LIGHT+1].setBrightness(0);
-			lights[RECORD_LIGHT+2].setBrightness(lights[RECORD_LIGHT+2].getBrightness()<0.1f ? 1 : lights[RECORD_LIGHT+2].getBrightness()-lights[RECORD_LIGHT+2].getBrightness()*2.0f*lightTime);
-		}
-		else if (recordingStatus == 2) {
-			lights[RECORD_LIGHT].setBrightness(lights[RECORD_LIGHT].getBrightness()<0.1f ? 1 : lights[RECORD_LIGHT].getBrightness()-lights[RECORD_LIGHT].getBrightness()*4.0f*lightTime);
-			lights[RECORD_LIGHT+1].setBrightness(lights[RECORD_LIGHT+1].getBrightness()<0.1f ? 1 : lights[RECORD_LIGHT+1].getBrightness()-lights[RECORD_LIGHT+1].getBrightness()*4.0f*lightTime);
-			lights[RECORD_LIGHT+2].setBrightness(0);
-		}
-		else if (recordingStatus == 3) {
-			lights[RECORD_LIGHT].setBrightness(1);
-			lights[RECORD_LIGHT+1].setBrightness(0);
-			lights[RECORD_LIGHT+2].setBrightness(0);
-		}
-		else {
-			lights[RECORD_LIGHT].setBrightness(0);
-			lights[RECORD_LIGHT+1].setBrightness(0);
-			lights[RECORD_LIGHT+2].setBrightness(0);
-		}
+// The record light, at control rate.
+void PILOT::recordLights(const ProcessArgs &args) {
+	const float lightTime = args.sampleTime * CONTROL_DIV;
+	if (recordingStatus == 1) {
+		lights[RECORD_LIGHT].setBrightness(0);
+		lights[RECORD_LIGHT+1].setBrightness(0);
+		lights[RECORD_LIGHT+2].setBrightness(lights[RECORD_LIGHT+2].getBrightness()<0.1f ? 1 : lights[RECORD_LIGHT+2].getBrightness()-lights[RECORD_LIGHT+2].getBrightness()*2.0f*lightTime);
 	}
+	else if (recordingStatus == 2) {
+		lights[RECORD_LIGHT].setBrightness(lights[RECORD_LIGHT].getBrightness()<0.1f ? 1 : lights[RECORD_LIGHT].getBrightness()-lights[RECORD_LIGHT].getBrightness()*4.0f*lightTime);
+		lights[RECORD_LIGHT+1].setBrightness(lights[RECORD_LIGHT+1].getBrightness()<0.1f ? 1 : lights[RECORD_LIGHT+1].getBrightness()-lights[RECORD_LIGHT+1].getBrightness()*4.0f*lightTime);
+		lights[RECORD_LIGHT+2].setBrightness(0);
+	}
+	else if (recordingStatus == 3) {
+		lights[RECORD_LIGHT].setBrightness(1);
+		lights[RECORD_LIGHT+1].setBrightness(0);
+		lights[RECORD_LIGHT+2].setBrightness(0);
+	}
+	else {
+		lights[RECORD_LIGHT].setBrightness(0);
+		lights[RECORD_LIGHT+1].setBrightness(0);
+		lights[RECORD_LIGHT+2].setBrightness(0);
+	}
+}
 
+// MORPH: from its input, the go buttons, or the move going on.
+void PILOT::updateMorph(float goTopIn, float goBottomIn) {
 	if (inputs[MORPH_INPUT].isConnected()) {
 		morph = clamp(inputs[MORPH_INPUT].getVoltage()/10.0f + params[MORPH_PARAM].getValue(), 0.0f, 1.0f);
 
@@ -846,112 +894,104 @@ void PILOT::process(const ProcessArgs &args) {
 
 		morph = params[MORPH_PARAM].getValue();
 	}
+}
 
-	// yellow WAIT: a gate control fires once when MORPH reaches an end
-	bool atEnd = (morph == 0.0f) || (morph == 1.0f);
-	bool arrived = atEnd && !wasAtEnd;
-	wasAtEnd = atEnd;
+// One control: an outside move, recording, its type and range buttons and lights, its value and its output.
+void PILOT::playControl(const ProcessArgs &args, int i, bool control, bool arrived, float curveMorph) {
+	// an outside move takes the control over, as a mouse grab does
+	if (!controlFocused[i] && std::fabs(params[CONTROLS_PARAMS+i].getValue() - lastWritten[i]) > 1e-4f) {
+		controlFocused[i] = true;
+		currentFocus = i;
+	}
 
-	// CURVE: the same shape for every control
-	const float curveMorph = curve ? getYBez(morph) : 0.0f;
-
-	for (int i = 0; i < 16; i++) {
-		// an outside move takes the control over, as a mouse grab does
-		if (!controlFocused[i] && std::fabs(params[CONTROLS_PARAMS+i].getValue() - lastWritten[i]) > 1e-4f) {
-			controlFocused[i] = true;
-			currentFocus = i;
+	if (recordingStatus==3 && i==currentFocus) {
+		if (params[MORPH_PARAM].getValue() == 0.0f) {
+			scenes[bank][bottomScene][i]=params[CONTROLS_PARAMS+i].getValue();
 		}
-
-		if (recordingStatus==3 && i==currentFocus) {
-			if (params[MORPH_PARAM].getValue() == 0.0f) {
-				scenes[bank][bottomScene][i]=params[CONTROLS_PARAMS+i].getValue();
-			}
-			else if (params[MORPH_PARAM].getValue() == 1.0f) {
-				scenes[bank][topScene][i]=params[CONTROLS_PARAMS+i].getValue();
-			}
+		else if (params[MORPH_PARAM].getValue() == 1.0f) {
+			scenes[bank][topScene][i]=params[CONTROLS_PARAMS+i].getValue();
 		}
+	}
 
-		if (typeTriggers[i].process(params[TYPE_PARAMS + i].getValue())) {
-			controlTypes[i] = (controlTypes[i]+1)%5;
-		}
-		if (voltageTriggers[i].process(params[VOLTAGE_PARAMS + i].getValue())) {
-			voltageTypes[i] = voltageTypes[i] == 0 ? 1 : 0;
-		}
+	if (typeTriggers[i].process(params[TYPE_PARAMS + i].getValue())) {
+		controlTypes[i] = (controlTypes[i]+1)%5;
+	}
+	if (voltageTriggers[i].process(params[VOLTAGE_PARAMS + i].getValue())) {
+		voltageTypes[i] = voltageTypes[i] == 0 ? 1 : 0;
+	}
 
-		if (control) {
-			lights[TYPE_LIGHTS+ i*3].setBrightness((controlTypes[i] == cvJump) || (controlTypes[i] == voJump) || (controlTypes[i] == voSlide) ? 1 : 0);
-			lights[TYPE_LIGHTS+ i*3 + 1].setBrightness((controlTypes[i] == cvJump) || (controlTypes[i] == gate) ? 1 : ((controlTypes[i] == voSlide) ? 0.5f : 0));
-			lights[TYPE_LIGHTS+ i*3 + 2].setBrightness(controlTypes[i] == cv ? 1 : 0);
-			lights[VOLTAGE_LIGHTS+ i*3].setBrightness(voltageTypes[i] == 1 ? 1 : 0);
-			lights[VOLTAGE_LIGHTS+ i*3 + 1].setBrightness(voltageTypes[i] == 1 ? 1 : 0);
-			lights[VOLTAGE_LIGHTS+ i*3 + 2].setBrightness(voltageTypes[i] == 0 ? 1 : 0);
-		}
+	if (control) {
+		lights[TYPE_LIGHTS+ i*3].setBrightness((controlTypes[i] == cvJump) || (controlTypes[i] == voJump) || (controlTypes[i] == voSlide) ? 1 : 0);
+		lights[TYPE_LIGHTS+ i*3 + 1].setBrightness((controlTypes[i] == cvJump) || (controlTypes[i] == gate) ? 1 : ((controlTypes[i] == voSlide) ? 0.5f : 0));
+		lights[TYPE_LIGHTS+ i*3 + 2].setBrightness(controlTypes[i] == cv ? 1 : 0);
+		lights[VOLTAGE_LIGHTS+ i*3].setBrightness(voltageTypes[i] == 1 ? 1 : 0);
+		lights[VOLTAGE_LIGHTS+ i*3 + 1].setBrightness(voltageTypes[i] == 1 ? 1 : 0);
+		lights[VOLTAGE_LIGHTS+ i*3 + 2].setBrightness(voltageTypes[i] == 0 ? 1 : 0);
+	}
 
-		if (!controlFocused[i]) {
-			if ((controlTypes[i] == cv) || (controlTypes[i] == voSlide)) {
-				if (!curve) {
-					if (scenes[bank][bottomScene][i] != scenes[bank][topScene][i]) {
-						params[CONTROLS_PARAMS+i].setValue(clamp(rescale(morph,0.0f,1.0f,scenes[bank][bottomScene][i],scenes[bank][topScene][i]),0.0f,1.0f));
-					}
-					else {
-						params[CONTROLS_PARAMS+i].setValue(scenes[bank][bottomScene][i]);
-					}
+	if (!controlFocused[i]) {
+		if ((controlTypes[i] == cv) || (controlTypes[i] == voSlide)) {
+			if (!curve) {
+				if (scenes[bank][bottomScene][i] != scenes[bank][topScene][i]) {
+					params[CONTROLS_PARAMS+i].setValue(clamp(rescale(morph,0.0f,1.0f,scenes[bank][bottomScene][i],scenes[bank][topScene][i]),0.0f,1.0f));
 				}
 				else {
-					if (scenes[bank][bottomScene][i] != scenes[bank][topScene][i]) {
-						params[CONTROLS_PARAMS+i].setValue(rescale(curveMorph,0.0f,1.0f,scenes[bank][bottomScene][i],scenes[bank][topScene][i]));
-					}
-					else {
-						params[CONTROLS_PARAMS+i].setValue(scenes[bank][bottomScene][i]);
-					}
+					params[CONTROLS_PARAMS+i].setValue(scenes[bank][bottomScene][i]);
 				}
 			}
 			else {
-				if (morph == 1.0f || (changeDir && (waitEOM==whatever) && forward)) {
-					params[CONTROLS_PARAMS+i].setValue(scenes[bank][topScene][i]);
+				if (scenes[bank][bottomScene][i] != scenes[bank][topScene][i]) {
+					params[CONTROLS_PARAMS+i].setValue(rescale(curveMorph,0.0f,1.0f,scenes[bank][bottomScene][i],scenes[bank][topScene][i]));
 				}
-				else if (morph == 0.0f || (changeDir && (waitEOM==whatever) && !forward)) {
+				else {
 					params[CONTROLS_PARAMS+i].setValue(scenes[bank][bottomScene][i]);
 				}
 			}
 		}
-		lastWritten[i] = params[CONTROLS_PARAMS+i].getValue();
-
-		pulses[i] = gatePulses[i].process(args.sampleTime) && (params[CONTROLS_PARAMS+i].getValue()>0.0f);
-
-		if ((changeDir && waitEOM!=hesitate) || (waitEOM==hesitate && arrived)) {
-			if (params[CONTROLS_PARAMS+i].getValue()>0.0f)  {
-				gatePulses[i].trigger(powf(params[CONTROLS_PARAMS+i].getValue(),8.0f));
+		else {
+			if (morph == 1.0f || (changeDir && (waitEOM==whatever) && forward)) {
+				params[CONTROLS_PARAMS+i].setValue(scenes[bank][topScene][i]);
 			}
-			else {
-				gatePulses[i].reset();
-				pulses[i] = false;
+			else if (morph == 0.0f || (changeDir && (waitEOM==whatever) && !forward)) {
+				params[CONTROLS_PARAMS+i].setValue(scenes[bank][bottomScene][i]);
 			}
 		}
+	}
+	lastWritten[i] = params[CONTROLS_PARAMS+i].getValue();
 
-		if (controlTypes[i] >= voJump) {
-			if (controlFocused[i] || (controlTypes[i] == voSlide)) {
-				outputs[CV_OUTPUTS + i].setVoltage(quantizeCached(qCur[i], params[CONTROLS_PARAMS+i].getValue()*10.0f-4.0f, controlRootNotes[i], controlScales[i]));
-			}
-			else {
-				if ((scenes[bank][bottomScene][i]==scenes[bank][topScene][i]) || (bottomScene==topScene)) {
-					outputs[CV_OUTPUTS + i].setVoltage(quantizeCached(qBot[i], scenes[bank][bottomScene][i]*10.0f-4.0f, controlRootNotes[i], controlScales[i]));
-				}
-				else {
-					outputs[CV_OUTPUTS + i].setVoltage(rescale(params[CONTROLS_PARAMS+i].getValue(),scenes[bank][bottomScene][i],scenes[bank][topScene][i],
-					quantizeCached(qBot[i], scenes[bank][bottomScene][i]*10.0f-4.0f, controlRootNotes[i], controlScales[i]),quantizeCached(qTop[i], scenes[bank][topScene][i]*10.0f-4.0f, controlRootNotes[i], controlScales[i])));
-				}
-			}
-		}
-		else if (controlTypes[i] == gate) {
-			outputs[CV_OUTPUTS + i].setVoltage(pulses[i] ? 10.0f-5.0f*voltageTypes[i] : 0.0f);
+	pulses[i] = gatePulses[i].process(args.sampleTime) && (params[CONTROLS_PARAMS+i].getValue()>0.0f);
+
+	if ((changeDir && waitEOM!=hesitate) || (waitEOM==hesitate && arrived)) {
+		if (params[CONTROLS_PARAMS+i].getValue()>0.0f)  {
+			gatePulses[i].trigger(powf(params[CONTROLS_PARAMS+i].getValue(),8.0f));
 		}
 		else {
-			outputs[CV_OUTPUTS + i].setVoltage(params[CONTROLS_PARAMS+i].getValue()*10.0f-5.0f*voltageTypes[i]);
+			gatePulses[i].reset();
+			pulses[i] = false;
 		}
-		outputs[POLY_OUTPUT].setVoltage(outputs[CV_OUTPUTS + i].getVoltage(), i);
 	}
-	outputs[POLY_OUTPUT].setChannels(16);
+
+	if (controlTypes[i] >= voJump) {
+		if (controlFocused[i] || (controlTypes[i] == voSlide)) {
+			outputs[CV_OUTPUTS + i].setVoltage(quantizeCached(qCur[i], params[CONTROLS_PARAMS+i].getValue()*10.0f-4.0f, controlRootNotes[i], controlScales[i]));
+		}
+		else {
+			if ((scenes[bank][bottomScene][i]==scenes[bank][topScene][i]) || (bottomScene==topScene)) {
+				outputs[CV_OUTPUTS + i].setVoltage(quantizeCached(qBot[i], scenes[bank][bottomScene][i]*10.0f-4.0f, controlRootNotes[i], controlScales[i]));
+			}
+			else {
+				outputs[CV_OUTPUTS + i].setVoltage(rescale(params[CONTROLS_PARAMS+i].getValue(),scenes[bank][bottomScene][i],scenes[bank][topScene][i],
+				quantizeCached(qBot[i], scenes[bank][bottomScene][i]*10.0f-4.0f, controlRootNotes[i], controlScales[i]),quantizeCached(qTop[i], scenes[bank][topScene][i]*10.0f-4.0f, controlRootNotes[i], controlScales[i])));
+			}
+		}
+	}
+	else if (controlTypes[i] == gate) {
+		outputs[CV_OUTPUTS + i].setVoltage(pulses[i] ? 10.0f-5.0f*voltageTypes[i] : 0.0f);
+	}
+	else {
+		outputs[CV_OUTPUTS + i].setVoltage(params[CONTROLS_PARAMS+i].getValue()*10.0f-5.0f*voltageTypes[i]);
+	}
+	outputs[POLY_OUTPUT].setVoltage(outputs[CV_OUTPUTS + i].getVoltage(), i);
 }
 
 struct PILOTLabelDisplay : SvgWidget {
