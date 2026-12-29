@@ -294,7 +294,8 @@ public:
     {
         ladder.prepare (sampleRate * kFactor);
         // idle path (F-1277): the slowest state is the coupling capacitors' pole at 4.45 rad/s (0.22 s), 20 time constants;
-        // the ladder's own poles and its loop (K under 17) ring out in milliseconds
+        // the ladder's own poles and its loop (K under 17) ring out in milliseconds; from K 17 up the loop sings and holds,
+        // so it never rests (idleTailSamples (K), F-1794: it was cut after 4.5 s of silence, then restarted with a click)
         idleTail = (std::int64_t) (4.5 * sampleRate);
         reset();
     }
@@ -339,7 +340,7 @@ public:
     // instance: the gate only sees the blocks.
     void processBlock (const float* in, float* out, int n, double g, double K) noexcept
     {
-        if (idle.skip (in, nullptr, n, idleTail))
+        if (idle.skip (in, nullptr, n, idleTailSamples (K)))
         {
             for (int i = 0; i < n; ++i)
                 out[i] = 0.0f;
@@ -350,7 +351,11 @@ public:
     }
 
     bool idleAsleep() const noexcept { return idle.asleep(); }
-    std::int64_t idleTailSamples() const noexcept { return idleTail; }
+    // The silence after which a ladder played at K rests: never from the oscillation gain up (the loop sings on its own).
+    std::int64_t idleTailSamples (double K) const noexcept
+    {
+        return K >= DiodeLadder::kOscillationGain ? IdleGate::kNever : idleTail;
+    }
     bool isFinite() const noexcept { return ladder.isFinite(); }
 
 private:

@@ -983,8 +983,8 @@ struct FormantBank
 // (fresh, reset, or after `tail` samples of silent input) is answered with zeros and no work, any other block is
 // computed by the unchanged kernel (output bit for bit as before). Tails are worked from the coefficients: a loop of
 // gain fb needs ln (1e-8) / ln (fb) passes of its delay; fb at 1 or more (a loop that sings and holds) never sleeps
-// once it has sounded (kIdleNever).
-constexpr std::int64_t kIdleNever = std::int64_t (1) << 60;
+// once it has sounded (kIdleNever: the gate counts no silence meanwhile, so the tail starts when the loop is let go).
+constexpr std::int64_t kIdleNever = IdleGate::kNever;
 
 inline double idlePasses (double fb)
 {
@@ -1080,11 +1080,16 @@ struct IdleTail<Scream<Band>>
 // A voice filter's block entry with its idle path. One per channel (the gate sees one channel's input):
 //     IdleBlock<F> idle;  idle.prepare (c, rate);  ...  idle.process (st, c, in, out, n);   // reset() with st.reset()
 // A filter without a tail (IdleTail<F>::samples missing) is never gated: process() just loops the kernel.
+// The tail follows the coefficients block by block (F-1794: worked out at prepare() alone, RES or MORPH raised after it
+// still rested the filter that sang, after the tail of the setting it was prepared with, and it restarted with a click).
+// While the silence runs, the longest tail since the last sound holds: RES lowered (or a cutoff raised) during a decay
+// would otherwise find the silence already past its shorter tail and cut the ring at once.
 template <class F>
 struct IdleBlock
 {
     void prepare (const typename F::Coeffs& c, double rate)
     {
+        tailRate = rate;
         tail = 0;
         if constexpr (requires { IdleTail<F>::samples (c, rate); })
             tail = IdleTail<F>::samples (c, rate);
@@ -1098,6 +1103,11 @@ struct IdleBlock
     bool gated() const noexcept { return tail > 0; }
     void process (typename F::State& st, const typename F::Coeffs& c, const float* in, float* out, int n)
     {
+        if constexpr (requires { IdleTail<F>::samples (c, tailRate); })
+        {
+            const std::int64_t now = IdleTail<F>::samples (c, tailRate); // the coefficients this block plays (one formula per block)
+            tail = (gate.silentRun() == 0 || now >= IdleGate::kNever) ? now : std::max (tail, now);
+        }
         if (tail > 0 && gate.skip (in, nullptr, n, tail))
         {
             std::fill (out, out + n, 0.0f);
@@ -1116,6 +1126,7 @@ struct IdleBlock
 
     IdleGate gate;
     std::int64_t tail = 0;    // 0: not gated
+    double tailRate = 48000.0; // the rate of prepare(), for the tail of each block's coefficients
     std::int64_t skipped = 0; // samples answered with zeros since the last computed block (a carrier's phase advances over them)
 };
 } // namespace bidoo::dsp::voicefilters

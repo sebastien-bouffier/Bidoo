@@ -36,6 +36,7 @@
 #include "../../shaping/AdaaTanhTable.h"
 #include "../../synth/KaiserBlep.h"
 #include "../../time/Clock.h"
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -229,6 +230,8 @@ public:
             for (auto& b : v)
                 b.prepare (tonalMax + 4);
         bidoo::dsp::KaiserBlepTables::get(); // built here, never on the audio thread (Ring)
+        (void) paramDef (Fx::Repeat, 0);     // the parameter table and the filter's range each block reads, built
+        (void) freqMap();                    // here and not by the first process, on the audio thread (F-1809)
         reverb.prepare (sampleRate);
         pitchGuide.prepare (sampleRate);
         pitchL.prepare (sampleRate);
@@ -404,6 +407,18 @@ public:
             }
             default:            return 0;
         }
+    }
+
+    // The most latency() can give at this rate, after prepare: what the slot's dry delay must hold (F-1796).
+    int longestLatency() const
+    {
+        int most = std::max ({ spectralKit.latencySamples(), (int) pitchGuide.latency(), (int) kDriveFoldLatency,
+                               (int) kDriveDegradeLatency });
+#ifndef BIDOO_DSP_GLITCH_LITE
+        most = std::max ({ most, texture.latencySamples(), crossMod.latencySamples() + crossMod.vocoderExtraLatencySamples(),
+                           resonator.latencySamples(), modal.latencySamples() });
+#endif
+        return most;
     }
 
     // A slot at rest: Texture keeps recording what comes in, so that the next block has something

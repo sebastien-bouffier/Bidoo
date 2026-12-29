@@ -1,6 +1,7 @@
 ### v2.7.25 (29/12/2026)
 Improvements
 - zOù MAï, enCORE, PILOT and rEgIStRE: their sources are laid out in smaller parts (zOù MAï and enCORE's data, engine and panel; their engine's and PILOT's process cut into steps; rEgIStRE's screen, keyboard, mouse and drawing in their own files). Nothing changes on the panel or in the sound. Saved patches and presets load as before.
+- aCiDe, cOPIA, fiLTRe, liMonADe, mIXeTTe, pARtiCuLeS, REI, TIARE: bidoo-dsp brought up to date (8d19389). cOPIA, REI and pARtiCuLeS no longer work out tables on the audio thread the first time they play: cOPIA's parameter table and filter range, the reverb's line spread and pARtiCuLeS's read kernel are built when the module starts or the sample rate changes. cOPIA's dry signal now waits as long as its slowest effect at every sample rate (it was early between 50 and 51 kHz and between 100 and 102 kHz, rates Rack does not offer). Same sound.
 
 ### v2.7.24 (28/12/2026)
 Improvements

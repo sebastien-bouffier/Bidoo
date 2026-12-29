@@ -153,6 +153,7 @@ class KaiserBlepCorrector
 public:
     static constexpr int kBuf = 32, kMask = kBuf - 1;
     static constexpr int kHalf = kKaiserBlepHalf, kRes = kKaiserBlepRes;
+    static constexpr int kLatency = kKaiserBlepHalf; // pull() is this many samples behind (KaiserBlepOscillator)
 
     KaiserBlepCorrector() : tables (&KaiserBlepTables::get()) {}
 

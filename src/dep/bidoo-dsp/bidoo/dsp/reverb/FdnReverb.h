@@ -186,13 +186,6 @@ private:
         const double stretch = 1.0 + 2.0 * std::max (0.0, 1.0 - space / 0.3);
         ratio *= stretch;
         float tgtLen[kLines];
-        static const std::array<double, kLines> rankJitter = [] // the sines of the length spread: the same at every update
-        {
-            std::array<double, kLines> t {};
-            for (int j = 0; j < kLines; ++j)
-                t[(size_t) j] = 0.45 * std::sin (1.7 * j + 0.3);
-            return t;
-        }();
         for (int j = 0; j < kLines; ++j)
         {
             const int rank = (j < 8) ? 2 * j : 2 * (j - 8) + 1;
@@ -230,11 +223,8 @@ private:
             fdn.setLfoRate (j, 0.22 + 0.06 * ((j * 7) % 16));
         fdn.updateRotation (0.06 + 0.5 * cA, 1.0, len, first);
 
-        // the two blocks cross-feed a little (two separate halves would each have half the modal density)
-        const double theta = 0.5;
-        static const float cosTheta = (float) std::cos (theta), sinTheta = (float) std::sin (theta); // theta is a constant
-        cosT = cosTheta;
-        sinT = sinTheta;
+        // the two blocks cross-feed a little (two separate halves would each have half the modal density):
+        // cosT, sinT, a constant angle set at construction
         side = (float) std::clamp (p.width, 0.0, 1.0);
         lateGain = modelLateGain;
 
@@ -313,7 +303,18 @@ private:
     double modelT1k = 1.0, cachedTime = 0.0, cachedBrightness = 0.0;
     float modelLateGain = 0.0f; // kTrim * modelT1k^-0.15, with the model
     float glide = 0.0f, diffG = 0.55f, inCoef = 0.0f, inLp[2] {}, modDepth = 0.0f, modDepthT = 0.0f, lastFitMod = -1.0f;
-    float cosT = 0.7f, sinT = 0.7f, side = 1.0f, lateGain = 0.5f, freezeAmt = 0.0f, lastFreeze = -1.0f;
+    // The sines of the length spread, the same at every update: worked out at construction, not by a
+    // function-local static on the first update, on the audio thread (F-1809).
+    static std::array<double, kLines> makeRankJitter()
+    {
+        std::array<double, kLines> t {};
+        for (int j = 0; j < kLines; ++j)
+            t[(size_t) j] = 0.45 * std::sin (1.7 * j + 0.3);
+        return t;
+    }
+    std::array<double, kLines> rankJitter = makeRankJitter();
+    float cosT = (float) std::cos (0.5), sinT = (float) std::sin (0.5); // the cross-feed angle, 0.5 rad
+    float side = 1.0f, lateGain = 0.5f, freezeAmt = 0.0f, lastFreeze = -1.0f;
     IdleGate idle;
     int subPos = 0;
     bool first = true, modelValid = false;

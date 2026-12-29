@@ -136,7 +136,9 @@ struct Smooth
 constexpr int kControl = 32;
 
 // The slot's input, kept for the few milliseconds an effect with latency (Texture, Cross Mod, Resonator, Modal,
-// Pitch: the longest, 31 ms) is late, so that the slot's dry signal can be delayed by as much and the two stay in phase.
+// Pitch, the spectral kit) is late, so that the slot's dry signal can be delayed by as much and the two stay in phase.
+// Slot::prepare sizes it to the effect's longest latency at that rate (F-1796: the spectral kit's frame and hop grow by
+// powers of two with the rate, past 40 ms from 50 001 to 51 150 Hz and from 100 001 to 102 350 Hz, where the dry was early).
 class DryDelay
 {
 public:
@@ -249,7 +251,7 @@ public:
         effect.seedNoise (0x21u + 0x9E3779B1u * (uint32_t) (index + 1)); // (F-067) each slot's own random draws
 #endif
         effect.prepare (sampleRate);
-        dryDelay.prepare (sampleRate);
+        dryDelay.prepare (sampleRate, std::max (0.04, (double) effect.longestLatency() / safeSampleRate (sampleRate)));
         filter.reset();
         fade = 0.0f;
         playing = false;

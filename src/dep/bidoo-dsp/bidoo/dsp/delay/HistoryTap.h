@@ -83,12 +83,13 @@ public:
         for (auto& d : decimators)
             d = Decimator {};
         kernels = nullptr;
+        good = &ResampleKernel::shared (ResampleQuality::Good); // built here, not by the first readFast (F-1809)
         if (levelCount == 1)
             return;
 
         // The half-band of Resampler.h's MipChain for the Good kernel (transition 0.09 wide, 90 dB):
         // its taps at odd distances from the centre, oldest first, after zeros up to kOddTaps.
-        const auto& g = ResampleKernel::shared (ResampleQuality::Good);
+        const auto& g = *good;
         const auto h = fir::halfBand (StepKernels::halfBandWidth (g), g.stopbandDb());
         half = ((int) h.size() - 1) / 2;
         centreTap = (float) h[(size_t) half];
@@ -251,7 +252,7 @@ public:
     {
         if (kernels == nullptr)
         {
-            readKernel (ResampleKernel::shared (ResampleQuality::Good), pos, newest, l, r);
+            readKernel (good != nullptr ? *good : ResampleKernel::shared (ResampleQuality::Good), pos, newest, l, r); // shared: never prepared
             return;
         }
         static constexpr double scale[kMaxCopies + 1] = { 1.0, 0.5, 0.25, 0.125 };
@@ -456,6 +457,7 @@ private:
     bool clearing = false; // a clear()'s memory is still being zeroed (zeroForgotten)
     double levelStop = 0.41;
     const StepKernels* kernels = nullptr;
+    const ResampleKernel* good = nullptr; // readFast's kernel without copies, taken at prepare
 };
 
 // ---------------------------------------------------------------------------------------------
