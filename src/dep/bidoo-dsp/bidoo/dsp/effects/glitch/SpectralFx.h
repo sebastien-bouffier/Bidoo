@@ -137,10 +137,10 @@ public:
         }
         // a non-finite setting is ignored, the last finite one holds: Spread's phase and the moved peaks' turns
         // would keep a NaN, a capture period of infinity would never capture again (F-1096)
-        if (std::isfinite (params.a)) settings.a = params.a;
-        if (std::isfinite (params.b)) settings.b = params.b;
-        if (std::isfinite (params.c)) settings.c = params.c;
-        if (std::isfinite (params.d)) settings.d = params.d;
+        if (isFiniteFast (params.a)) settings.a = params.a;
+        if (isFiniteFast (params.b)) settings.b = params.b;
+        if (isFiniteFast (params.c)) settings.c = params.c;
+        if (isFiniteFast (params.d)) settings.d = params.d;
         const bool clean = bidoo::dsp::blockSumFinite (inL, n) && bidoo::dsp::blockSumFinite (inR, n);
         if (startDue || stale || k != kind)
         {

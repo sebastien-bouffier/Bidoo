@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <bidoo/dsp/core/SampleRate.h>
+#include <bidoo/dsp/core/IsFinite.h>
 
 namespace bidoo::dsp::reverb
 {
@@ -47,7 +48,7 @@ public:
         duckScale = std::pow (10.0f, -duckDb * 1.25f / 20.0f);
         gateOn = gateIn;
         // (a NaN hold reads as 5 ms: (int) NaN is undefined; an inf one as 60 s)
-        holdSamples = (int) (std::clamp (std::isfinite (holdMs) ? holdMs : 5.0f, 5.0f, 60000.0f) * 0.001f * sr);
+        holdSamples = (int) (std::clamp (isFiniteFast (holdMs) ? holdMs : 5.0f, 5.0f, 60000.0f) * 0.001f * sr);
     }
 
     // the wet gain for this sample, from the dry input's two channels

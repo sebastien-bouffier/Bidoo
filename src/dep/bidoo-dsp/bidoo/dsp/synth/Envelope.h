@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <bidoo/dsp/core/SampleRate.h>
+#include <bidoo/dsp/core/IsFinite.h>
 
 namespace bidoo::dsp
 {
@@ -27,7 +28,7 @@ namespace detail
     {
         return s >= 2.0e9 ? 2000000000 : (s <= -2.0e9 ? -2000000000 : (int) s);
     }
-    inline float finiteOr (float x, float fallback) noexcept { return std::isfinite (x) ? x : fallback; }
+    inline float finiteOr (float x, float fallback) noexcept { return isFiniteFast (x) ? x : fallback; }
 } // namespace detail
 
 struct AhdsrParams
@@ -185,10 +186,10 @@ public:
     void setParameters (double attackSeconds, double decaySeconds, double sustainLevel, double releaseSeconds) noexcept
     {
         // A NaN or infinite value is ignored (it would stay in the level): the last one holds.
-        if (std::isfinite (attackSeconds)) attack = attackSeconds;
-        if (std::isfinite (decaySeconds)) decay = decaySeconds;
-        if (std::isfinite (sustainLevel)) sustain = std::clamp (sustainLevel, 0.0, 1.0);
-        if (std::isfinite (releaseSeconds)) release = releaseSeconds;
+        if (isFiniteFast (attackSeconds)) attack = attackSeconds;
+        if (isFiniteFast (decaySeconds)) decay = decaySeconds;
+        if (isFiniteFast (sustainLevel)) sustain = std::clamp (sustainLevel, 0.0, 1.0);
+        if (isFiniteFast (releaseSeconds)) release = releaseSeconds;
         updateCoefficients();
     }
 
@@ -448,13 +449,16 @@ public:
     float stageProgress() const { return std::min (1.0f, x); }
 
     // Advances by `dt` and returns the new value. A NaN or infinite dt, time, level or curve leaves the
-    // envelope where it was (it would stay in the stage's progress or the level otherwise).
+    // envelope where it was (it would stay in the stage's progress or the level otherwise; an infinite
+    // dt, a rate of 0 as n / 0, would end an attack, decay or release at once: a jump, F-1747).
     float advance (float dt, const DahdsrParams& p)
     {
+        if (! isFiniteFast (dt))
+            return value;
         const Stage stage0 = stage;
         const float value0 = value, start0 = start, x0 = x;
         const float v = step (dt, p);
-        if (std::isfinite (v + x))
+        if (isFiniteFast (v + x))
             return v;
         stage = stage0;
         value = detail::finiteOr (value0, 0.0f);
@@ -552,9 +556,10 @@ using DahdsrRetourEnvelope = BasicDahdsrEnvelope<DahdsrRetourPolicy>;  // Retour
 
 
 // ---------------------------------------------------------------------------------------------
-//  ExpEnvelope: FadaBox's per-sample envelope. Delay, attack (linear), hold, then decay and release
-//  as one-pole exponentials (-60 dB over the given time). In AHD mode the decay runs to zero and
-//  note-off is ignored unless hold is "until note off" (a negative hold time).
+//  ExpEnvelope: FadaBox's per-sample envelope. Delay (holding the level the note starts from), attack
+//  (linear), hold, then decay and release as one-pole exponentials (-60 dB over the given time). In AHD
+//  mode the decay runs to zero and note-off is ignored unless hold is "until note off" (a negative hold
+//  time).
 // ---------------------------------------------------------------------------------------------
 class ExpEnvelope
 {
@@ -567,11 +572,11 @@ public:
     {
         // A NaN or infinite value is ignored (an endless stage, or (int) NaN): the last one holds.
         ahd = false;
-        if (std::isfinite (delaySec)) delaySamples = detail::envelopeSamples (delaySec * sampleRate);
-        if (std::isfinite (atkSec)) setAttack (atkSec);
-        if (std::isfinite (decSec)) decayCoef = coefFor (decSec);
-        if (std::isfinite (sus)) sustain = std::min (1.0f, std::max (0.0f, sus));
-        if (std::isfinite (relSec)) releaseCoef = coefFor (relSec);
+        if (isFiniteFast (delaySec)) delaySamples = detail::envelopeSamples (delaySec * sampleRate);
+        if (isFiniteFast (atkSec)) setAttack (atkSec);
+        if (isFiniteFast (decSec)) decayCoef = coefFor (decSec);
+        if (isFiniteFast (sus)) sustain = std::min (1.0f, std::max (0.0f, sus));
+        if (isFiniteFast (relSec)) releaseCoef = coefFor (relSec);
     }
 
     // holdSec < 0 means hold until note off
@@ -579,18 +584,19 @@ public:
     {
         ahd = true;
         delaySamples = 0;
-        if (std::isfinite (atkSec)) setAttack (atkSec); // a NaN or infinite value is ignored, as in setAdsr
-        if (std::isfinite (holdSec))
+        if (isFiniteFast (atkSec)) setAttack (atkSec); // a NaN or infinite value is ignored, as in setAdsr
+        if (isFiniteFast (holdSec))
         {
             holdUntilNoteOff = holdSec < 0;
             holdSamples = holdSec < 0 ? 0 : detail::envelopeSamples (holdSec * sampleRate);
         }
-        if (std::isfinite (decSec)) decayCoef = coefFor (decSec);
+        if (isFiniteFast (decSec)) decayCoef = coefFor (decSec);
         releaseCoef = decayCoef;
         sustain = 0;
     }
 
-    // startLevel: carry on from a previous note's level instead of restarting from zero
+    // startLevel: carry on from a previous note's level instead of restarting from zero (held through
+    // the delay, then the attack climbs on from it)
     void noteOn (float startLevel = 0.0f)
     {
         gate = true;
@@ -610,15 +616,13 @@ public:
                 stage = Decay;
             return;
         }
-        if (stage == Delay)
-            stage = Idle;
-        else
-            stage = Release;
+        // a key up in the delay: no note, unless it started from a level, which then releases
+        stage = stage == Delay && level <= 0.0f ? Idle : Release;
     }
 
     void fastRelease (float sec)
     {
-        releaseCoef = std::isfinite (sec) ? coefFor (sec) : 0.0f; // a NaN or infinite time: at once
+        releaseCoef = isFiniteFast (sec) ? coefFor (sec) : 0.0f; // a NaN or infinite time: at once
         decayCoef = releaseCoef;
         ahd = false;
         gate = false;
@@ -640,7 +644,7 @@ public:
                     stage = Attack;
                     counter = 0;
                 }
-                return 0.0f;
+                return level; // the level the note started from (0, or a previous note's): no jump
             case Attack:
                 level += attackInc;
                 if (level >= 1.0f)

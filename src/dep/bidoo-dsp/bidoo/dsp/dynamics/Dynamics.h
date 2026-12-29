@@ -27,7 +27,7 @@ public:
     // (NaN, or -inf dB for silence) leaves the follower where it is: it would stay in y for good (F-1096).
     void set (float attackMs, float releaseMs, double sr)
     {
-        if (! (std::isfinite (attackMs) && std::isfinite (releaseMs) && std::isfinite (sr)))
+        if (! (isFiniteFast (attackMs) && isFiniteFast (releaseMs) && isFiniteFast (sr)))
             return;
         a = timeCoeff (attackMs, sr);
         r = timeCoeff (releaseMs, sr);
@@ -232,12 +232,12 @@ public:
     // A non-finite time or rate is ignored, a non-finite input leaves the level where it is (F-1096).
     void setRelease (float ms, double sr)
     {
-        if (std::isfinite (ms) && std::isfinite (sr))
+        if (isFiniteFast (ms) && isFiniteFast (sr))
             r = timeCoeff (ms, sr);
     }
     inline float process (float x)
     {
-        if (! std::isfinite (x))
+        if (! isFiniteFast (x))
             return y;
         x = std::abs (x);
         y = x > y ? x : x + r * (y - x);
@@ -256,12 +256,12 @@ public:
     // A non-finite time or rate is ignored, a non-finite input leaves the level where it is (F-1096).
     void set (float ms, double sr)
     {
-        if (std::isfinite (ms) && std::isfinite (sr))
+        if (isFiniteFast (ms) && isFiniteFast (sr))
             c = timeCoeff (ms, sr);
     }
     inline float process (float x)
     {
-        if (! std::isfinite (x))
+        if (! isFiniteFast (x))
             return y;
         y = x * x + c * (y - x * x);
         return y;

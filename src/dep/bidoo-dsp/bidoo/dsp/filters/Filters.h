@@ -23,7 +23,7 @@ struct BiquadCoeffs
     double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0; // a0 normalised to 1
 
     // every coefficient finite (a design from a NaN or an infinite frequency, Q or gain is not)
-    bool finite() const noexcept { return std::isfinite (b0) && std::isfinite (b1) && std::isfinite (b2) && std::isfinite (a1) && std::isfinite (a2); }
+    bool finite() const noexcept { return isFiniteFast (b0) && isFiniteFast (b1) && isFiniteFast (b2) && isFiniteFast (a1) && isFiniteFast (a2); }
 
     // |H(e^jw)| at frequency f.
     double magnitude (double f, double sampleRate) const
@@ -344,7 +344,7 @@ public:
     // A NaN or an infinite f or rate is ignored; a non-finite input reads as 0 (F-1096).
     void setLowPass (float f, float sr)
     {
-        if (std::isfinite (f) && std::isfinite (sr) && sr > 0.0f)
+        if (isFiniteFast (f) && isFiniteFast (sr) && sr > 0.0f)
             b = std::exp (-2.0f * (float) kPi * std::clamp (f, 1.0f, sr * 0.49f) / sr);
     }
     void reset (float v = 0.0f) { z = finiteOrZero (v); } // a NaN or inf start reads as 0 (F-1096)

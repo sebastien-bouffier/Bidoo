@@ -9,7 +9,11 @@
 //    (from Crame), with cur and step public for hand-unrolled loops.
 
 #include "Inline.h"
+#include "Math.h" // isFiniteFast
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include <bidoo/dsp/core/SampleRate.h>
 
 namespace bidoo::dsp
@@ -26,7 +30,7 @@ public:
     // Ramp length in seconds at this sample rate; jumps to the target.
     void reset (double sampleRate, double rampLengthSeconds) noexcept
     {
-        if (! std::isfinite (rampLengthSeconds * sampleRate))
+        if (! isFiniteFast (rampLengthSeconds * sampleRate))
             return;
         reset ((int) std::floor (rampLengthSeconds * sampleRate));
     }
@@ -41,7 +45,7 @@ public:
     // A NaN or an infinite value is ignored everywhere here (it would stay in current, F-1096).
     void setCurrentAndTargetValue (T v) noexcept
     {
-        if (! std::isfinite (v))
+        if (! isFiniteFast (v))
             return;
         target = current = v;
         countdown = 0;
@@ -49,7 +53,7 @@ public:
 
     void setTargetValue (T v) noexcept
     {
-        if (v == target || ! std::isfinite (v))
+        if (v == target || ! isFiniteFast (v))
             return;
         if (stepsToTarget <= 0)
         {
@@ -129,6 +133,9 @@ using LinearRamp = detail::Ramp<T, false>;
 template <typename T>
 using MultiplicativeRamp = detail::Ramp<T, true>;
 
+// One thread: the setters and next() run on the thread that plays it (the audio thread), as the kit's ParamSmooth
+// and Bourriho do. A setter called from another thread could be lost to the still flag (F-1602) and the value stay
+// short of its target.
 template <typename T>
 class OnePoleSmoother
 {
@@ -139,39 +146,45 @@ public:
     void prepare (double sampleRate, double timeMs) noexcept
     {
         sampleRate = safeSampleRate (sampleRate); // a NaN, an infinite, a zero or a negative rate reads as 48 kHz (F-1096)
-        if (! (std::isfinite (timeMs) && std::isfinite (sampleRate)))
+        if (! (isFiniteFast (timeMs) && isFiniteFast (sampleRate)))
             return;
         coeff = timeMs <= 0.0 ? (T) 0 : (T) std::exp (-1.0 / (0.001 * timeMs * sampleRate));
+        moving = 1;
     }
 
     void setCurrentAndTarget (T v) noexcept
     {
-        if (std::isfinite (v))
+        if (isFiniteFast (v))
+        {
             value = targetValue = v;
+            moving = 1;
+        }
     }
-    void setTarget (T v) noexcept
+    BIDOO_DSP_INLINE void setTarget (T v) noexcept
     {
-        if (std::isfinite (v))
+        if (bitsOf (v) != bitsOf (targetValue) && isFiniteFast (v))
+        {
             targetValue = v;
+            moving = 1;
+        }
     }
 
     BIDOO_DSP_INLINE T next() noexcept
     {
-        value = targetValue + coeff * (value - targetValue);
-        // The exponential never arrives: within 1e-6 of the target (relative, 1e-9 absolute) it is there
-        const T d = value - targetValue;
-        const T mag = (T) (targetValue < 0 ? -targetValue : targetValue);
-        if ((d < 0 ? -d : d) <= (T) 1.0e-6 * mag + (T) 1.0e-9)
-            value = targetValue;
+        if (moving != 0)
+            step();
         return value;
     }
 
     // Moves toward `target` and returns the new value.
     BIDOO_DSP_INLINE T next (T target) noexcept
     {
-        if (std::isfinite (target))
-            targetValue = target;
-        return next();
+        // One test inline for the usual call, a still smoother given its own target again, and the
+        // moving step out of line (F-1602: two tests, the snap's arithmetic on every call or the whole
+        // step inline cost Bourriho 5-20 % more than the plain step of 7106547).
+        if (((bitsOf (target) ^ bitsOf (targetValue)) | moving) != 0)
+            moveTo (target);
+        return value;
     }
 
     T getCurrentValue() const noexcept { return value; }
@@ -180,19 +193,62 @@ public:
     // The value alone (the target is left as it is), for peak followers that write their own state.
     void setCurrentValue (T v) noexcept
     {
-        if (std::isfinite (v))
+        if (isFiniteFast (v))
+        {
             value = v;
+            moving = 1;
+        }
     }
     // The pole: value moves to target + coefficient * (value - target) each step. 0 = no smoothing.
     T getCoefficient() const noexcept { return coeff; }
     void setCoefficient (T c) noexcept
     {
-        if (std::isfinite (c))
+        if (bitsOf (c) != bitsOf (coeff) && isFiniteFast (c))
+        {
             coeff = c;
+            moving = 1;
+        }
     }
 
 private:
+    static_assert (sizeof (T) == 4 || sizeof (T) == 8, "float or double");
+    using Bits = std::conditional_t<sizeof (T) == 4, std::uint32_t, std::uint64_t>;
+
+    // the bits (a numeric compare would take a -0 for a +0); a NaN differs from every finite value
+    static BIDOO_DSP_INLINE Bits bitsOf (T x) noexcept
+    {
+        Bits b;
+        std::memcpy (&b, &x, sizeof (T));
+        return b;
+    }
+
+    BIDOO_DSP_NOINLINE void moveTo (T target) noexcept
+    {
+        if (isFiniteFast (target))
+            targetValue = target;
+        step();
+    }
+
+    BIDOO_DSP_INLINE void step() noexcept
+    {
+        T v = targetValue + coeff * (value - targetValue);
+        // The exponential never arrives: within 1e-6 of the target (relative, 1e-9 absolute) it is there
+        if (std::fabs (v - targetValue) <= (T) 1.0e-6 * std::fabs (targetValue) + (T) 1.0e-9)
+            v = targetValue;
+        // A step under half a unit in the last place rounds back to the value, short of the target (in float, 0.007 %
+        // at 50 ms, 0.3 % at 2 s): from there it goes on one unit at a time until the line above takes it (F-1613).
+        // A coefficient of 1 or more never moves it (1 holds).
+        else if (v == value && coeff < (T) 1)
+            v = std::nextafter (value, targetValue);
+        // Still once a step gives back the bits it started from: the step depends on value, target
+        // and coeff alone, so with the same target and coefficient every next step gives them again,
+        // and next() skips it until one changes.
+        moving = bitsOf (v) ^ bitsOf (value);
+        value = v;
+    }
+
     T coeff {}, value {}, targetValue {};
+    Bits moving = 1; // 0: still, next() would give `value` again (see step())
 };
 
 // The other one-pole form, z += a (x - z) with a = 1 - exp (-1 / (tau fs)): the arithmetic of the
@@ -238,7 +294,7 @@ public:
     // z for good (F-1096).
     void setCoefficient (T c) noexcept
     {
-        if (std::isfinite (c))
+        if (isFiniteFast (c))
             a = c;
     }
     T getCoefficient() const noexcept { return a; }
@@ -246,14 +302,14 @@ public:
 
     void setCurrentValue (T v) noexcept
     {
-        if (std::isfinite (v))
+        if (isFiniteFast (v))
             z = v;
     }
     T getCurrentValue() const noexcept { return z; }
 
     BIDOO_DSP_INLINE T next (T x) noexcept
     {
-        if (! std::isfinite (x))
+        if (! isFiniteFast (x))
             return z;
         z += a * (x - z);
         if (snapEps > (T) 0 && std::abs (x - z) < snapEps)
@@ -285,7 +341,7 @@ struct BlockRamp
     // A NaN or an infinite target is ignored: the ramp holds on the last one.
     void setTarget (float t, int n) noexcept
     {
-        if (! std::isfinite (t))
+        if (! isFiniteFast (t))
             t = target;
         cur = target;
         target = t;
@@ -321,7 +377,7 @@ struct ControlGlide
 
     float advance (float host, int len) noexcept
     {
-        if (! std::isfinite (host))
+        if (! isFiniteFast (host))
             return value;
         if (! (tauSamples > 0.0f))
             return value = host;

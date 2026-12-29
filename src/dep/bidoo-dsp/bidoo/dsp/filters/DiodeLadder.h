@@ -36,6 +36,7 @@
 #include "../oversampling/IirHalfBand.h"
 #include <cmath>
 #include <bidoo/dsp/core/SampleRate.h>
+#include <bidoo/dsp/core/IsFinite.h>
 
 namespace bidoo::dsp
 {
@@ -195,7 +196,7 @@ public:
         // A NaN or an infinity (in the input, or in g / K) would stay in every node: the ladder goes
         // back to silence by itself and plays on from there, as a reset one. Every state feeds the
         // output, so checking it is enough; finite audio is untouched.
-        if (! std::isfinite (out))
+        if (! isFiniteFast (out))
             return resetToSilence();
         return out;
     }
@@ -212,7 +213,7 @@ public:
     }
 
     // Always true since process() recovers by itself; kept for the callers that still check.
-    bool isFinite() const noexcept { return std::isfinite (v[3]) && std::isfinite (s[0]) && std::isfinite (post[2].z); }
+    bool isFinite() const noexcept { return isFiniteFast (v[3]) && isFiniteFast (s[0]) && isFiniteFast (post[2].z); }
 
 private:
     BIDOO_DSP_NOINLINE double resetToSilence() noexcept

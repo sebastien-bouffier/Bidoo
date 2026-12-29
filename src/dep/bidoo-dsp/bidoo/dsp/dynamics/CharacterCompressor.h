@@ -96,10 +96,10 @@ public:
     // so are non-finite times (an infinite one would freeze the gain); a NaN ratio reads as 1.
     void setParams (float thresholdDb, float ratioIn, float attackMs, float releaseMs)
     {
-        if (std::isfinite (thresholdDb))
+        if (isFiniteFast (thresholdDb))
             threshold = thresholdDb;
         ratio = std::max (1.0f, ratioIn);
-        if (! (std::isfinite (attackMs) && std::isfinite (releaseMs)))
+        if (! (isFiniteFast (attackMs) && isFiniteFast (releaseMs)))
             return;
 
         float atk;
@@ -129,7 +129,7 @@ public:
     {
         // a NaN or inf detector reads as silence (F-1096): the Opto cell's power is recursive, and log2Approx reads
         // NaN as about +770 dB (a full gain reduction released for seconds)
-        float det = std::isfinite (detectorLin) ? detectorLin : 0.0f;
+        float det = isFiniteFast (detectorLin) ? detectorLin : 0.0f;
         if (type == Opto)
         {
             power = powerCoeff * power + (1.0f - powerCoeff) * det * det;

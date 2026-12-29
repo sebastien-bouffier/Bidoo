@@ -24,7 +24,7 @@ public:
     // (a non-finite length is ignored: std::max (2, NaN) keeps 2, but inf would read out of the line)
     void setTarget (float samples)
     {
-        if (std::isfinite (samples))
+        if (isFiniteFast (samples))
             target = std::max (2.0f, samples);
     }
     void snap()
@@ -38,7 +38,7 @@ public:
         const float before = len;
         const float next = len + glide * (target - len);
         // a non-finite glide holds the length (a NaN length would index the line out of bounds)
-        if (std::isfinite (next))
+        if (isFiniteFast (next))
             len = next;
         float v;
         if (len < before || len > before)
@@ -64,7 +64,7 @@ public:
             v = wt[0] * p[0] + wt[1] * p[1] + wt[2] * p[2] + wt[3] * p[3];
         }
         const float u = x + g * v;
-        if (std::isfinite (u))
+        if (isFiniteFast (u))
         {
             d.push (u);
             return v - g * u;

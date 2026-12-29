@@ -5,10 +5,12 @@
 
 #include "Inline.h"
 #include "SampleRate.h" // safeSampleRate, kFallbackSampleRate (F-1096)
+#include "IsFinite.h"   // isFiniteFast (F-1614)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace bidoo::dsp
 {
@@ -26,11 +28,11 @@ BIDOO_DSP_INLINE T clamp (T v, T lo, T hi) noexcept { return v < lo ? lo : (v > 
 template <typename T>
 BIDOO_DSP_INLINE T lerp (T a, T b, T t) noexcept { return a + (b - a) * t; }
 
-// NaN and +-inf become 0, finite values pass unchanged (bit for bit). For the input of a
-// detector whose state would otherwise hold a NaN forever (Ballistics, SlidingMax, an IIR):
-// one bad side-chain sample must not leave a gate or compressor stuck.
+// NaN and +-inf become +0, finite values pass unchanged (bit for bit, -0 and denormals included).
+// For the input of a detector whose state would otherwise hold a NaN forever (Ballistics,
+// SlidingMax, an IIR): one bad side-chain sample must not leave a gate or compressor stuck.
 template <typename T>
-BIDOO_DSP_INLINE T finiteOrZero (T x) noexcept { return std::isfinite (x) ? x : (T) 0; }
+BIDOO_DSP_INLINE T finiteOrZero (T x) noexcept { return isFiniteFast (x) ? x : (T) 0; }
 
 // The block version, for a plugin's inputs: NaN and +-inf in `numChannels` channels of `n` samples
 // become 0, so one bad sample from the host never reaches the DSP's state. A sum per block (a NaN or
@@ -47,7 +49,7 @@ inline bool blockSumFinite (const float* x, int n) noexcept
             s[k] += x[i + k];
     for (; i < n; ++i)
         s[0] += x[i];
-    return std::isfinite (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])));
+    return isFiniteFast (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])));
 }
 
 inline int zeroNonFinite (float* const* channels, int numChannels, int n) noexcept
@@ -59,7 +61,7 @@ inline int zeroNonFinite (float* const* channels, int numChannels, int n) noexce
         if (blockSumFinite (x, n))
             continue;
         for (int i = 0; i < n; ++i)
-            if (! std::isfinite (x[i]))
+            if (! isFiniteFast (x[i]))
             {
                 x[i] = 0.0f;
                 ++replaced;

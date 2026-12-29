@@ -41,6 +41,7 @@
 #include "../oversampling/FirDesign.h"
 #include "../synth/KernelRead.h"
 #include "../synth/StepKernels.h"
+#include "../core/IsFinite.h"
 #include <limits>
 #include <algorithm>
 #include <array>
@@ -61,7 +62,7 @@ public:
     void prepare (double sampleRate, double seconds, int decimatedCopies = 0)
     {
         sampleRate = safeSampleRate (sampleRate); // (F-1096)
-        if (! std::isfinite (seconds)) // an infinite length would never end the loop below (F-1096)
+        if (! isFiniteFast (seconds)) // an infinite length would never end the loop below (F-1096)
             seconds = 0.0;
         size_t size = 1;
         while ((double) size < sampleRate * seconds)
@@ -136,12 +137,12 @@ public:
             lv.data[1][at] = r[i];
             sum += l[i] + r[i];
         }
-        if (! std::isfinite (sum))
+        if (! isFiniteFast (sum))
             for (int i = 0; i < n; ++i)
             {
                 const auto at = (size_t) ((lv.written + i) & lv.mask);
                 for (auto& c : lv.data)
-                    if (! std::isfinite (c[at]))
+                    if (! isFiniteFast (c[at]))
                         c[at] = 0.0f;
             }
         if (levelCount == 1)
@@ -468,9 +469,9 @@ public:
     // A NaN or infinite position or rate is ignored, the last one holds: `pos += rate` would keep it (F-1096).
     void jump (double newPos, double newRate, int crossfade)
     {
-        if (! std::isfinite (newPos))
+        if (! isFiniteFast (newPos))
             newPos = pos;
-        if (! std::isfinite (newRate))
+        if (! isFiniteFast (newRate))
             newRate = rate;
         if (valid && crossfade > 0)
         {

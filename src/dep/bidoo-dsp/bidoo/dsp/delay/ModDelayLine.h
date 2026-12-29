@@ -10,6 +10,7 @@
 // For fixed whole-sample delays (latency compensation) DelayLine in dynamics/Dynamics.h is simpler.
 
 #include "../core/Inline.h"
+#include "../core/Math.h" // finiteOrZero
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -46,7 +47,7 @@ public:
     BIDOO_DSP_INLINE void push (float x) noexcept
     {
         writePos = (writePos + 1) & mask;
-        buffer[(size_t) writePos] = std::isfinite (x) ? x : 0.0f; // a NaN in a feedback loop would stay (F-1096)
+        buffer[(size_t) writePos] = finiteOrZero (x); // a NaN in a feedback loop would stay (F-1096)
     }
 
     BIDOO_DSP_INLINE float at (int age) const noexcept { return buffer[(size_t) ((writePos - age) & mask)]; }

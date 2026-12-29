@@ -28,6 +28,7 @@
 #include <array>
 #include <cmath>
 #include <bidoo/dsp/core/SampleRate.h>
+#include <bidoo/dsp/core/IsFinite.h>
 #if (defined(_M_X64) || defined(__x86_64__)) && (defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__))
  #define BIDOO_FDN16_AVX2 1
  #include <immintrin.h>
@@ -106,25 +107,25 @@ public:
     void setLengthTargets (const float* samples)
     {
         for (int j = 0; j < kLines; ++j)
-            if (std::isfinite (samples[j]))
+            if (isFiniteFast (samples[j]))
                 tgtLen[(size_t) j] = samples[j];
     }
     void setLoopAllpass (int j, float samples)
     {
-        if (! std::isfinite (samples))
+        if (! isFiniteFast (samples))
             return;
         tgtAp[(size_t) j] = samples;
         loopAp[(size_t) j].setTarget (samples);
     }
     void setLoopGain (float g)
     {
-        if (std::isfinite (g))
+        if (isFiniteFast (g))
             loopG = g;
     }
     // The LFO of line j turns at hz (its phasor kept on the unit circle).
     void setLfoRate (int j, double hz)
     {
-        if (! std::isfinite (hz))
+        if (! isFiniteFast (hz))
             return;
         const double w = 2.0 * kPi * hz / sr;
         lfoRc[(size_t) j] = (float) std::cos (w);
@@ -484,8 +485,8 @@ public:
 #if defined(BIDOO_FDN16_AVX2)
         static const bool has = []
         {
-            int r[4] {};
  #if defined(_MSC_VER) && ! defined(__clang__)
+            int r[4] {};
             __cpuid (r, 0);
             if (r[0] < 7) return false;
             __cpuid (r, 1);

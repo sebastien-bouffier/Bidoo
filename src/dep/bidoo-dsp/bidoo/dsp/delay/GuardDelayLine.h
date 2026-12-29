@@ -13,6 +13,7 @@
 // past (0 = the one just pushed), read (d) == ModDelayLine::readHermite (d) for d >= 1.
 
 #include "../core/Inline.h"
+#include "../core/IsFinite.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -43,7 +44,7 @@ public:
     // A NaN or infinite sample is pushed as 0: in a feedback loop it would come round for good (F-1096).
     inline void push (float x)
     {
-        x = std::isfinite (x) ? x : 0.0f;
+        x = isFiniteFast (x) ? x : 0.0f;
         buf[(size_t) w] = x;
         if (w < kGuard)
             buf[(size_t) (w + mask + 1)] = x;

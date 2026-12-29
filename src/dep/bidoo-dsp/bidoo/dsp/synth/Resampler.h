@@ -25,6 +25,7 @@
 // content above it is attenuated by the stopband figure, in sources pitched up or down alike.
 
 #include "../oversampling/FirDesign.h"
+#include "../core/IsFinite.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -137,7 +138,7 @@ public:
         levels[0].data.assign ((size_t) n + 2 * (size_t) pad, 0.0f);
         // a NaN or infinite sample is kept as 0 (each loop pass would play it, every level would spread it) (F-1096)
         for (int j = 0; j < n; ++j)
-            levels[0].data[(size_t) (pad + j)] = std::isfinite (x[j]) ? x[j] : 0.0f;
+            levels[0].data[(size_t) (pad + j)] = isFiniteFast (x[j]) ? x[j] : 0.0f;
         levelCount = 1;
 
         while (levelCount < kMaxLevels && levels[(size_t) levelCount - 1].length / 2 >= 2 * taps)
@@ -284,9 +285,9 @@ inline float read (const MipChain& chain, const ResampleKernel& kernel, double p
 inline void render (const MipChain& chain, const ResampleKernel& kernel, double& position, double step, float* out, int n) noexcept
 {
     // a NaN or infinite step stops the read, a non-finite position starts again at 0: `position += step` would keep them (F-1096)
-    if (! std::isfinite (step))
+    if (! isFiniteFast (step))
         step = 0.0;
-    if (! std::isfinite (position))
+    if (! isFiniteFast (position))
         position = 0.0;
     for (int j = 0; j < n; ++j)
     {

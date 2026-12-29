@@ -41,6 +41,74 @@ inline double rt60FromCombRoom (double room01)
     return -3.0 * 0.0306 / std::log10 (0.7 + 0.28 * std::clamp (room01, 0.0, 1.0));
 }
 
+// The block loop both FDN reverbs share (FdnReverb, FdnEcoReverb): sub-blocks of kSub samples on a fixed grid,
+// `update` at the start of each, the input cleaned of NaN and infinity, silence while idle, the tail started
+// again (`reset`) when the state overflows. `run` renders one sub-block through the network; subPos, idle and
+// freezeAmt are the reverb's own members (freezeAmt read after each update).
+template <int kSub, class Update, class Run, class Reset>
+inline void processFdnBlocks (const float* inL, const float* inR, float* outL, float* outR, int n, const FdnReverbParams& p,
+                              int& subPos, IdleGate& idle, const float& freezeAmt, Update&& update, Run&& run, Reset&& reset)
+{
+    int done = 0;
+    while (done < n)
+    {
+        if (subPos == 0)
+            update (p, kSub);
+        const int len = std::min (kSub - subPos, n - done);
+        float inPeak = 0.0f, inSum = 0.0f;
+        for (int i = 0; i < len; ++i)
+        {
+            inPeak = std::max (inPeak, std::abs (inL[done + i]) + std::abs (inR[done + i]));
+            inSum += inL[done + i] + inR[done + i];
+        }
+        // A NaN or an infinity would stay in the network for good: it hears silence in its place.
+        // A sum per sub-block, so finite audio goes through untouched, bit for bit.
+        float cleanL[kSub], cleanR[kSub];
+        const float* subL = inL + done;
+        const float* subR = inR + done;
+        if (! isFiniteFast (inSum))
+        {
+            inPeak = 0.0f;
+            for (int i = 0; i < len; ++i)
+            {
+                cleanL[i] = finiteOrZero (subL[i]);
+                cleanR[i] = finiteOrZero (subR[i]);
+                inPeak = std::max (inPeak, std::abs (cleanL[i]) + std::abs (cleanR[i]));
+            }
+            subL = cleanL;
+            subR = cleanR;
+        }
+        const bool frozen = p.freeze || freezeAmt > 0.0f;
+        if (idle.skip (inPeak, frozen))
+        {
+            // nothing in and the tail is gone (under -120 dB): no network, silence
+            std::fill (outL + done, outL + done + len, 0.0f);
+            std::fill (outR + done, outR + done + len, 0.0f);
+        }
+        else
+        {
+            run (subL, subR, outL + done, outR + done, len);
+            float outPeak = 0.0f, outSum = 0.0f;
+            for (int i = 0; i < len; ++i)
+            {
+                outPeak = std::max (outPeak, std::max (std::abs (outL[done + i]), std::abs (outR[done + i])));
+                outSum += outL[done + i] + outR[done + i];
+            }
+            if (! isFiniteFast (outSum)) // the state overflowed (finite input, but far too loud): start the tail again
+            {
+                reset();
+                std::fill (outL + done, outL + done + len, 0.0f);
+                std::fill (outR + done, outR + done + len, 0.0f);
+                done += len;
+                continue;
+            }
+            idle.ran (len, inPeak, outPeak, frozen);
+        }
+        subPos = (subPos + len) % kSub;
+        done += len;
+    }
+}
+
 class FdnReverb
 {
 public:
@@ -80,64 +148,9 @@ public:
     // kSubBlock samples whatever the host's block size.
     void process (const float* inL, const float* inR, float* outL, float* outR, int n, const FdnReverbParams& p)
     {
-        int done = 0;
-        while (done < n)
-        {
-            if (subPos == 0)
-                update (p, kSubBlock);
-            const int len = std::min (kSubBlock - subPos, n - done);
-            float inPeak = 0.0f, inSum = 0.0f;
-            for (int i = 0; i < len; ++i)
-            {
-                inPeak = std::max (inPeak, std::abs (inL[done + i]) + std::abs (inR[done + i]));
-                inSum += inL[done + i] + inR[done + i];
-            }
-            // A NaN or an infinity would stay in the network for good: it hears silence in its place.
-            // A sum per sub-block, so finite audio goes through untouched, bit for bit.
-            float cleanL[kSubBlock], cleanR[kSubBlock];
-            const float* subL = inL + done;
-            const float* subR = inR + done;
-            if (! std::isfinite (inSum))
-            {
-                inPeak = 0.0f;
-                for (int i = 0; i < len; ++i)
-                {
-                    cleanL[i] = finiteOrZero (subL[i]);
-                    cleanR[i] = finiteOrZero (subR[i]);
-                    inPeak = std::max (inPeak, std::abs (cleanL[i]) + std::abs (cleanR[i]));
-                }
-                subL = cleanL;
-                subR = cleanR;
-            }
-            const bool frozen = p.freeze || freezeAmt > 0.0f;
-            if (idle.skip (inPeak, frozen))
-            {
-                // nothing in and the tail is gone (under -120 dB): no network, silence
-                std::fill (outL + done, outL + done + len, 0.0f);
-                std::fill (outR + done, outR + done + len, 0.0f);
-            }
-            else
-            {
-                run (subL, subR, outL + done, outR + done, len);
-                float outPeak = 0.0f, outSum = 0.0f;
-                for (int i = 0; i < len; ++i)
-                {
-                    outPeak = std::max (outPeak, std::max (std::abs (outL[done + i]), std::abs (outR[done + i])));
-                    outSum += outL[done + i] + outR[done + i];
-                }
-                if (! std::isfinite (outSum)) // the state overflowed (finite input, but far too loud): start the tail again
-                {
-                    reset();
-                    std::fill (outL + done, outL + done + len, 0.0f);
-                    std::fill (outR + done, outR + done + len, 0.0f);
-                    done += len;
-                    continue;
-                }
-                idle.ran (len, inPeak, outPeak, frozen);
-            }
-            subPos = (subPos + len) % kSubBlock;
-            done += len;
-        }
+        processFdnBlocks<kSubBlock> (
+            inL, inR, outL, outR, n, p, subPos, idle, freezeAmt, [this] (const FdnReverbParams& q, int len) { update (q, len); },
+            [this] (const float* l, const float* r, float* oL, float* oR, int len) { run (l, r, oL, oR, len); }, [this] { reset(); });
     }
 
     float lineLength (int j) const { return fdn.lineLength (j); }
