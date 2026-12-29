@@ -21,6 +21,7 @@
 
 #include "Fft.h"
 #include "bidoo/dsp/core/SampleRate.h"
+#include "../core/IsFinite.h"
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -67,14 +68,14 @@ public:
     // (the latency is the same for every offset); only the analysis grid is.
     void setStagger (float fractionOfHop)
     {
-        if (std::isfinite (fractionOfHop)) // NaN passes std::clamp; (int) of it in reset() is undefined
+        if (isFiniteFast (fractionOfHop)) // NaN passes std::clamp; (int) of it in reset() is undefined
             stagger = std::clamp (fractionOfHop, 0.0f, 0.99f);
     }
 
     // A NaN or infinite ratio (or shift) is ignored: it would stay in the synthesis phases.
     void setRatio (float r)
     {
-        if (std::isfinite (r))
+        if (isFiniteFast (r))
             ratio = std::clamp (r, 0.25f, 4.0f);
     }
     void setSemitones (float semitones) { setRatio (std::pow (2.0f, semitones / 12.0f)); }

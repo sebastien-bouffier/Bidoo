@@ -52,6 +52,7 @@
 #include "../fft/PhaseVocoderShifter.h"
 #include <climits>
 #include "AttenuationFit.h"
+#include "../core/IsFinite.h"
 
 namespace bidoo::dsp::reverb
 {
@@ -715,7 +716,7 @@ inline bool PrismReverb::settingsFinite (const Settings& s) noexcept
         for (float v : s.stretchLog2)
             sum += v;
     // each field is far below 1e38 when finite, so a finite sum means every field is finite
-    return std::isfinite (sum);
+    return isFiniteFast (sum);
 }
 
 inline PrismReverb::Settings PrismReverb::finiteSettings (const Settings& s) const noexcept
@@ -724,7 +725,7 @@ inline PrismReverb::Settings PrismReverb::finiteSettings (const Settings& s) con
     const Settings& held = configured ? lastSettings : defaults;
     Settings c = s;
     const auto fix = [] (float& v, float last) {
-        if (! std::isfinite (v))
+        if (! isFiniteFast (v))
             v = last;
     };
     fix (c.preMs, held.preMs);
@@ -776,7 +777,7 @@ inline void PrismReverb::process (const float* inL, const float* inR, float* out
     float inSum = 0.0f;
     for (int i = 0; i < n; ++i)
         inSum += inL[i] + inR[i];
-    if (std::isfinite (inSum))
+    if (isFiniteFast (inSum))
         processFinite (inL, inR, outL, outR, n, s);
     else
     {
@@ -787,8 +788,8 @@ inline void PrismReverb::process (const float* inL, const float* inR, float* out
             const int m = std::min (kChunk, n - done);
             for (int i = 0; i < m; ++i)
             {
-                cleanL[i] = std::isfinite (inL[done + i]) ? inL[done + i] : 0.0f;
-                cleanR[i] = std::isfinite (inR[done + i]) ? inR[done + i] : 0.0f;
+                cleanL[i] = isFiniteFast (inL[done + i]) ? inL[done + i] : 0.0f;
+                cleanR[i] = isFiniteFast (inR[done + i]) ? inR[done + i] : 0.0f;
             }
             processFinite (cleanL, cleanR, outL + done, outR + done, m, s);
         }
@@ -798,7 +799,7 @@ inline void PrismReverb::process (const float* inL, const float* inR, float* out
     float outSum = 0.0f;
     for (int i = 0; i < n; ++i)
         outSum += outL[i] + outR[i];
-    if (! std::isfinite (outSum))
+    if (! isFiniteFast (outSum))
     {
         reset();
         std::fill (outL, outL + n, 0.0f);

@@ -13,6 +13,8 @@
 // Use locate() + interpolate() (or interpolate4() for four reads at once) when several reads share
 // work, read() for one.
 
+#include "../core/Math.h"
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -141,7 +143,7 @@ public:
     // A NaN or infinite sample is written as 0: in a feedback loop it would come round for good (F-1096).
     void write (float x)
     {
-        buf[(size_t) w] = std::isfinite (x) ? x : 0.0f;
+        buf[(size_t) w] = finiteOrZero (x);
         w = (w + 1) & mask;
     }
 

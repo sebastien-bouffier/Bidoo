@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <bidoo/dsp/core/SampleRate.h>
+#include <bidoo/dsp/core/IsFinite.h>
 
 namespace bidoo::dsp
 {
@@ -302,13 +303,13 @@ public:
         // ladder): the voice goes back to silence by itself, as reset() leaves it, and plays on from
         // the next sample. The output carries every other state; the pitch and phase are added because
         // an infinite pitch is first clamped by the oscillator. Finite audio is untouched.
-        if (! std::isfinite ((double) out + slewVolts + phase))
+        if (! isFiniteFast ((double) out + slewVolts + phase))
             return resetToSilence();
         return out;
     }
 
     // Always true since process() recovers by itself; kept for the callers that still check.
-    bool isFinite() const noexcept { return ladder.isFinite() && std::isfinite (meg) && std::isfinite (phase); }
+    bool isFinite() const noexcept { return ladder.isFinite() && isFiniteFast (meg) && isFiniteFast (phase); }
 
 private:
     using Coefs8 = IirHalfBandCoefs<8, 40>;

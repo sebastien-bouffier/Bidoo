@@ -1,4 +1,7 @@
 ### v2.7.24 (28/12/2026)
+Improvements
+- aCiDe, antN, baR, mINIBar, cOPIA, fLAME, mIXeTTe, pARtiCuLeS, REI, RICOCHET: bidoo-dsp brought up to date (9a66c49). The guards that turn a NaN or an infinity into 0 use a cheaper test with the same result, and the library's code is laid out in smaller files (cOPIA's effects, the reverbs' process loop); same sound.
+
 Fixes
 - mIXeTTe and aCiDe: the ladder filter no longer starts again from rest when its oversampling changes (mIXeTTe's ladder option switched while a ladder plays, aCiDe at a note that moves it between 2 x and 4 x). For about a quarter second it answered as a fresh filter: in mIXeTTe a burst of what it holds back, up to 60 dB over it; in aCiDe a note's start 26 to 33 dB off its sound (46 to 49 dB now). It now plays on from where it was, and costs half the CPU, same sound (bidoo-dsp's DiodeLadder: 62 -> 30 ns per step).
 - cANARd: a patch whose sample is saved in it but whose sample name is damaged (not text) no longer crashes Rack as it loads; the sample loads, without its name.

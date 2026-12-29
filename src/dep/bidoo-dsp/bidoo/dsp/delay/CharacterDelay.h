@@ -246,12 +246,12 @@ public:
         settings.character = std::clamp (s.character, 0.0f, 1.0f);
         settings.type = std::clamp (s.type, 0, kNumTypes - 1);
         // A NaN or infinite knob keeps its last value (NaN passes std::clamp and would stay in the smoothers).
-        if (! std::isfinite (s.timeL)) settings.timeL = last.timeL;
-        if (! std::isfinite (s.timeR)) settings.timeR = last.timeR;
-        if (! std::isfinite (s.feedback)) settings.feedback = last.feedback;
-        if (! std::isfinite (s.tone)) settings.tone = last.tone;
-        if (! std::isfinite (s.mix)) settings.mix = last.mix;
-        if (! std::isfinite (s.character)) settings.character = last.character;
+        if (! isFiniteFast (s.timeL)) settings.timeL = last.timeL;
+        if (! isFiniteFast (s.timeR)) settings.timeR = last.timeR;
+        if (! isFiniteFast (s.feedback)) settings.feedback = last.feedback;
+        if (! isFiniteFast (s.tone)) settings.tone = last.tone;
+        if (! isFiniteFast (s.mix)) settings.mix = last.mix;
+        if (! isFiniteFast (s.character)) settings.character = last.character;
         updateTargets();
         if (fresh)
             resetState(); // nothing played since prepare() or reset(): start at these settings, no glide from the old ones
@@ -273,8 +273,8 @@ private:
             tick = kControl;
             control();
         }
-        inL = std::isfinite (inL) ? inL : 0.0f;
-        inR = std::isfinite (inR) ? inR : 0.0f;
+        inL = isFiniteFast (inL) ? inL : 0.0f;
+        inR = isFiniteFast (inR) ? inR : 0.0f;
 
         fbSmoothed += smooth * (settings.feedback * kMaxLoopGain - fbSmoothed);
         drySmoothed += smooth * (dryTarget - drySmoothed);
@@ -323,7 +323,7 @@ private:
                 w = fOld.wet[(size_t) ch] + fadeIn * (w - fOld.wet[(size_t) ch]);
                 rec = fOld.rec[(size_t) ch] + fadeIn * (rec - fOld.rec[(size_t) ch]);
             }
-            if (! std::isfinite (w) || ! std::isfinite (rec))
+            if (! isFiniteFast (w) || ! isFiniteFast (rec))
             {
                 // cannot happen with finite input and bounded loops; never let it into the line
                 for (auto& v : c.v)

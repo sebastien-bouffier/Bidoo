@@ -1,7 +1,10 @@
 // cOPIA's engine without Rack: the loops' memory made for the rate (F-1069), a loop read back from the patch
 // waiting for the audio to leave the loop it writes into (F-1067), and the band-limited loop read above 1x (F-1068).
-//   g++ -std=c++17 -O2 -D_USE_MATH_DEFINES -DPFFFT_STATIC_DEFINE -I src -I src/dep -I src/dep/bidoo-dsp/third_party/pffft tools/tests/copia_engine_test.cpp
-//       src/dep/bidoo-dsp/src/Fft.cpp (with -std=c++20) src/dep/bidoo-dsp/third_party/pffft/pffft*.c -o copia_test && ./copia_test
+//   g++ -std=c++20 -O2 -D_USE_MATH_DEFINES -DPFFFT_STATIC_DEFINE -I src/dep/bidoo-dsp -I src/dep/bidoo-dsp/third_party/pffft
+//       -c src/dep/bidoo-dsp/src/Fft.cpp -o Fft.o
+//   gcc -O2 -DPFFFT_STATIC_DEFINE -c src/dep/bidoo-dsp/third_party/pffft/pffft*.c
+//   g++ -std=c++17 -O2 -D_USE_MATH_DEFINES -DPFFFT_STATIC_DEFINE -I src -I src/dep -I src/dep/bidoo-dsp -I src/dep/bidoo-dsp/third_party/pffft
+//       tools/tests/copia_engine_test.cpp Fft.o pffft*.o -o copia_test && ./copia_test
 #define BIDOO_DSP_GLITCH_LITE 1
 // its own headers first, then the engine with its private part open: the test reads its loops and its reading mask
 #include "dep/bidoo-dsp/bidoo/dsp/effects/glitch/Engine.h"

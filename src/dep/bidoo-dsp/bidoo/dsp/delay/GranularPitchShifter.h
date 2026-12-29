@@ -62,7 +62,7 @@ public:
 
     void setSemitones (float semitones)
     {
-        if (! std::isfinite (semitones)) return; // a NaN or infinite shift is ignored: it would stay in the ratio
+        if (! isFiniteFast (semitones)) return; // a NaN or infinite shift is ignored: it would stay in the ratio
         shifting = std::abs (semitones) > 0.01f;
         if (shifting)
             offFor = 0;
