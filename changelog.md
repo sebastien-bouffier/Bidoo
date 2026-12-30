@@ -6,6 +6,7 @@ Improvements
 
 Fixes
 - cOPIA: the Delay's Free knob reads Sync at its bottom, where the Delay plays its synced time; it read 1 ms.
+- cOPIA: a change of the Delay's mode while it echoes no longer clicks: for 20 ms both modes' loops play and crossfade (bidoo-dsp brought up to date, 16e92a9). The Delay sounds as before otherwise, and saved patches load and sound the same.
 
 ### v2.7.25 (29/12/2026)
 Improvements

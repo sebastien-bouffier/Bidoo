@@ -223,6 +223,7 @@ public:
         sampleRate = safeSampleRate (sampleRate); // (F-1096)
         sr = sampleRate;
         xfSamples = jmax (8, (int) (sampleRate * 0.003));
+        delayFadeLen = jmax (1, (int) (sampleRate * 0.02)); // the Delay's change of mode (F-1916, F-1918)
         // the longest delay: the Delay's Free time at its top (2 s) on the offset's late side (1.5 times: 3 s) and the
         // tape's wow over it (F-1890: the line held 2.5 s and cut that time short); the comb filter, the flanger, Crystal
         delayMax = (int) (sampleRate * 3.05);
@@ -372,7 +373,10 @@ public:
                 break;
             case Fx::Delay:
                 if (activeFx != fx)
-                    delayMode = -1; // after another effect: the style's loop starts afresh, like after a change of mode (F-1889)
+                {
+                    delayMode = -1; // after another effect: the style's loop starts afresh (F-1889), no crossfade
+                    delayFadeLeft = 0;
+                }
                 break;
             case Fx::Crystal:
                 crystalPhase = 1.0; // the first grain now, the second half a grain later
@@ -573,6 +577,8 @@ private:
         for (auto& a : delayAdaa)
             a.reset();
         delayHp[0] = delayHp[1] = delayLp2[0] = delayLp2[1] = 0.0f;
+        delayFadeLeft = 0;
+        delayQuiet = true;
         crystalLp[0].reset();
         crystalLp[1].reset();
         crystalHp[0] = crystalHp[1] = 0.0f;
@@ -717,6 +723,15 @@ private:
     void delay (const float* p, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n);
     void delayStyled (int mode, int lastMode, double target, double targetR, float feedback, float toneHz, const float* inL, const float* inR,
                       float* l, float* r, int n);
+    // A mode's constants: Normal, Ping-pong and Tape's loop, or a style's (Tape echo, BBD, Diffuse)
+    struct DelayStyle
+    {
+        bool styled = false, pingPong = false, bbd = false, diffuse = false;
+        float feedback = 0.0f, tone = 0.0f, hp = 0.0f, drive = 1.0f, undrive = 1.0f;
+        double glide = 0.0, wowDepth = 0.0, flutterDepth = 0.0, wowStep = 0.0;
+    };
+    DelayStyle delayStyle (int mode, double target, double targetR, float fbKnob, float toneHz) const;
+    int delayFade (double target, double targetR, float fbKnob, float toneHz, const float* inL, const float* inR, float* l, float* r, int n);
     void dualFilter (bool steep, float hp, float lp, float reso, const float* inL, const float* inR,
                      float* l, float* r, int n);
     void filterFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n);
@@ -844,6 +859,18 @@ private:
     float delayHp[2] {}, delayLp2[2] {};
     int delayMode = -1; // the Delay's mode in its last block, -1 after another effect: a change starts the style's loop afresh (F-1889)
     double delayWow[2] { 1.0, 0.0 }, delayFlutter[2] { 1.0, 0.0 };
+    // A change of mode while the echo sounds (F-1916, F-1918): both loops run for delayFadeLen samples, on the same
+    // line, time and phasors, each with its own filters and saturation; what they read and what they write crossfade.
+    // [0] the mode left (delayFadeFrom), [1] the one entered (delayMode), which hands its states back at the end.
+    struct DelayLoop
+    {
+        float tone[2] {}, hp[2] {}, lp2[2] {};
+        bidoo::dsp::AdaaState adaa[2];
+        bool start = false; // the saturation starts at the first sample's input (F-1889)
+    };
+    DelayLoop delayLoop[2];
+    int delayFadeLen = 960, delayFadeLeft = 0, delayFadeFrom = 0;
+    bool delayQuiet = true; // since clearTails nothing has played: the line is silence, a change of mode needs no crossfade
     static constexpr int kDiffuseStages = 4;
     std::vector<float> diffuseBuf[2][kDiffuseStages];
     int diffuseLen[2][kDiffuseStages] {}, diffusePos[2][kDiffuseStages] {};
