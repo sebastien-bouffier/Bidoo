@@ -1507,6 +1507,14 @@ typedef LimonadeBlueBtnLoad<1> LimonadeBlueBtnLoadPNG;
 typedef LimonadeBlueBtnLoad<2> LimonadeBlueBtnLoadFrame;
 
 struct LIMONADEWidget : BidooWidget {
+	// a keypad button with its caption, at its old corner
+	template <class TButton>
+	void addKey(LIMONADE *module, int paramId, float left, float top, const char *caption) {
+		TButton *button = theme::atCorner(createParam<TButton>(Vec(), module, paramId), left, top);
+		button->caption = caption;
+		addParam(button);
+	}
+
 	LIMONADEWidget(LIMONADE *module) {
 		setModule(module);
 		prepareThemes(asset::plugin(pluginInstance, "res/LIMONADE.svg"));
@@ -1545,85 +1553,26 @@ struct LIMONADEWidget : BidooWidget {
 
 		// the keypad: blue edit buttons and red record buttons with their lights, kept as they were (their captions and
 		// colours say what they do), at their old corners; the d, e, p display buttons by the title
-		BlueBtn *loadSampleParam = theme::atCorner(createParam<LimonadeBlueBtnLoadSample>(Vec(), module, LIMONADE::LOADSAMPLE_PARAM), 170, 240);
-		loadSampleParam->caption = "≈";
-		addParam(loadSampleParam);
-
-		BlueBtn *loadPngParam = theme::atCorner(createParam<LimonadeBlueBtnLoadPNG>(Vec(), module, LIMONADE::LOADPNG_PARAM), 190, 240);
-		loadPngParam->caption = "☺";
-		addParam(loadPngParam);
-
-		BlueBtn *loadFrameParam = theme::atCorner(createParam<LimonadeBlueBtnLoadFrame>(Vec(), module, LIMONADE::LOADFRAME_PARAM), 210, 240);
-		loadFrameParam->caption = "~";
-		addParam(loadFrameParam);
-
-		BlueBtn *morphWtParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::MORPHWT_PARAM), 170, 260);
-		morphWtParam->caption = "≡";
-		addParam(morphWtParam);
-
-		BlueBtn *morphSpectrumParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::MORPHSPECTRUM_PARAM), 190, 260);
-		morphSpectrumParam->caption = "∞";
-		addParam(morphSpectrumParam);
-
-		BlueBtn *morphSpectrumPhaseConstantParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::MORPHSPECTRUMCONSTANTPHASE_PARAM), 210, 260);
-		morphSpectrumPhaseConstantParam->caption = "Փ";
-		addParam(morphSpectrumPhaseConstantParam);
-
-		BlueBtn *removeMorphingParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::REMOVEMORPH_PARAM), 230, 260);
-		removeMorphingParam->caption = "Ø";
-		addParam(removeMorphingParam);
-
-		BlueBtn *normalizeAllFramesParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::NORMALIZEALLFRAMES_PARAM), 170, 280);
-		normalizeAllFramesParam->caption = "↕";
-		addParam(normalizeAllFramesParam);
-
-		BlueBtn *removeDCParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::REMOVEDC_PARAM), 190, 280);
-		removeDCParam->caption = "↨";
-		addParam(removeDCParam);
-
-		BlueBtn *normalizeWtParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::NORMALIZEWT_PARAM), 210, 280);
-		normalizeWtParam->caption = "↕≈";
-		addParam(normalizeWtParam);
-
-		BlueBtn *normalizeFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::NORMALIZEFRAME_PARAM), 230, 280);
-		normalizeFrameParam->caption = "↕~";
-		addParam(normalizeFrameParam);
-
-		BlueBtn *windowWtParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::WINDOWWT_PARAM), 170, 300);
-		windowWtParam->caption = "∩≈";
-		addParam(windowWtParam);
-
-		BlueBtn *smoothWtParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::SMOOTHWT_PARAM), 190, 300);
-		smoothWtParam->caption = "ƒ≈";
-		addParam(smoothWtParam);
-
-		BlueBtn *windowFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::WINDOWFRAME_PARAM), 210, 300);
-		windowFrameParam->caption = "∩~";
-		addParam(windowFrameParam);
-
-		BlueBtn *smoothFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::SMOOTHFRAME_PARAM), 230, 300);
-		smoothFrameParam->caption = "ƒ~";
-		addParam(smoothFrameParam);
-
-		BlueBtn *addFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::ADDFRAME_PARAM), 170, 320);
-		addFrameParam->caption = "+";
-		addParam(addFrameParam);
-
-		BlueBtn *removeFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::REMOVEFRAME_PARAM), 190, 320);
-		removeFrameParam->caption = "-";
-		addParam(removeFrameParam);
-
-		BlueBtn *displayModeParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::DISPLAYMODE_PARAM), 355, 8);
-		displayModeParam->caption = "d";
-		addParam(displayModeParam);
-
-		BlueBtn *displayEditedFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::DISPLAYEDITEDFRAME_PARAM), 375, 8);
-		displayEditedFrameParam->caption = "e";
-		addParam(displayEditedFrameParam);
-
-		BlueBtn *displayPlayedFrameParam = theme::atCorner(createParam<BlueBtn>(Vec(), module, LIMONADE::DISPLAYPLAYEDFRAME_PARAM), 395, 8);
-		displayPlayedFrameParam->caption = "p";
-		addParam(displayPlayedFrameParam);
+		addKey<LimonadeBlueBtnLoadSample>(module, LIMONADE::LOADSAMPLE_PARAM, 170, 240, "≈");
+		addKey<LimonadeBlueBtnLoadPNG>(module, LIMONADE::LOADPNG_PARAM, 190, 240, "☺");
+		addKey<LimonadeBlueBtnLoadFrame>(module, LIMONADE::LOADFRAME_PARAM, 210, 240, "~");
+		addKey<BlueBtn>(module, LIMONADE::MORPHWT_PARAM, 170, 260, "≡");
+		addKey<BlueBtn>(module, LIMONADE::MORPHSPECTRUM_PARAM, 190, 260, "∞");
+		addKey<BlueBtn>(module, LIMONADE::MORPHSPECTRUMCONSTANTPHASE_PARAM, 210, 260, "Փ");
+		addKey<BlueBtn>(module, LIMONADE::REMOVEMORPH_PARAM, 230, 260, "Ø");
+		addKey<BlueBtn>(module, LIMONADE::NORMALIZEALLFRAMES_PARAM, 170, 280, "↕");
+		addKey<BlueBtn>(module, LIMONADE::REMOVEDC_PARAM, 190, 280, "↨");
+		addKey<BlueBtn>(module, LIMONADE::NORMALIZEWT_PARAM, 210, 280, "↕≈");
+		addKey<BlueBtn>(module, LIMONADE::NORMALIZEFRAME_PARAM, 230, 280, "↕~");
+		addKey<BlueBtn>(module, LIMONADE::WINDOWWT_PARAM, 170, 300, "∩≈");
+		addKey<BlueBtn>(module, LIMONADE::SMOOTHWT_PARAM, 190, 300, "ƒ≈");
+		addKey<BlueBtn>(module, LIMONADE::WINDOWFRAME_PARAM, 210, 300, "∩~");
+		addKey<BlueBtn>(module, LIMONADE::SMOOTHFRAME_PARAM, 230, 300, "ƒ~");
+		addKey<BlueBtn>(module, LIMONADE::ADDFRAME_PARAM, 170, 320, "+");
+		addKey<BlueBtn>(module, LIMONADE::REMOVEFRAME_PARAM, 190, 320, "-");
+		addKey<BlueBtn>(module, LIMONADE::DISPLAYMODE_PARAM, 355, 8, "d");
+		addKey<BlueBtn>(module, LIMONADE::DISPLAYEDITEDFRAME_PARAM, 375, 8, "e");
+		addKey<BlueBtn>(module, LIMONADE::DISPLAYPLAYEDFRAME_PARAM, 395, 8, "p");
 
   	addParam(theme::atCorner(createParam<BidooGreenKnob>(Vec(), module, LIMONADE::INDEX_PARAM), 230.0f, 208.0f));   // the edited frame
 
@@ -1649,15 +1598,11 @@ struct LIMONADEWidget : BidooWidget {
 		addInput(theme::input<TinyPJ301MPort>(theme::colRow(col[1], syncMode), module, LIMONADE::SYNCMODE_INPUT));
 
 
-		RedBtn *btnRecWt = theme::atCorner(createParam<RedBtn>(Vec(), module, LIMONADE::RECWT_PARAM), 254.0f, 320);
-		btnRecWt->caption = "≈";
-		addParam(btnRecWt);
+		addKey<RedBtn>(module, LIMONADE::RECWT_PARAM, 254.0f, 320, "≈");
 
   	addChild(theme::atCorner(createLight<SmallLight<RedLight>>(Vec(), module, LIMONADE::RECWT_LIGHT), 244.0f, 325));
 
-		RedBtn *btnRecFrame = theme::atCorner(createParam<RedBtn>(Vec(), module, LIMONADE::RECFRAME_PARAM), 254.0f, 340);
-		btnRecFrame->caption = "~";
-		addParam(btnRecFrame);
+		addKey<RedBtn>(module, LIMONADE::RECFRAME_PARAM, 254.0f, 340, "~");
 
   	addChild(theme::atCorner(createLight<SmallLight<RedLight>>(Vec(), module, LIMONADE::RECFRAME_LIGHT), 244.0f, 345));
 

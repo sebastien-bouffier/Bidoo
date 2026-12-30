@@ -1,22 +1,8 @@
-#include "plugin.hpp"
-#include "BidooComponents.hpp"
-#include "BarCompressor.hpp"
+#include "BarModule.hpp"
 
 using namespace std;
 
-struct BAR : BidooModule {
-	enum ParamIds {
-		THRESHOLD_PARAM,
-		RATIO_PARAM,
-		ATTACK_PARAM,
-		RELEASE_PARAM,
-		KNEE_PARAM,
-		MAKEUP_PARAM,
-		MIX_PARAM,
-		LOOKAHEAD_PARAM,
-		BYPASS_PARAM,
-		NUM_PARAMS
-	};
+struct BAR : BarModule {
 	enum InputIds {
 		IN_L_INPUT,
 		IN_R_INPUT,
@@ -29,50 +15,25 @@ struct BAR : BidooModule {
 		OUT_R_OUTPUT,
 		NUM_OUTPUTS
 	};
-	enum LightIds {
-		BYPASS_LIGHT,
-		NUM_LIGHTS
-	};
 
 	// what the display reads: the loudest channel and the deepest reduction
 	float rms_L = -96.3f, vu_L = -96.3f, peakL = -96.3f, in_L_dBFS = -96.3f;
 	float rms_R = -96.3f, vu_R = -96.3f, peakR = -96.3f, in_R_dBFS = -96.3f;
 	float SC_rms_L = -96.3f, SC_vu_L = -96.3f, SC_peakL = -96.3f, SC_in_L_dBFS = -96.3f;
 	float SC_rms_R = -96.3f, SC_vu_R = -96.3f, SC_peakR = -96.3f, SC_in_R_dBFS = -96.3f;
-	float gaindB = 0.0f, ratio = 1.0f, threshold = 0.0f, knee = 0.0f;
-	float attackTime = 10.0f, releaseTime = 10.0f, makeup = 0.0f, mix = 1.0f;
 	int lookAhead = 0;
 
 	// one stereo-linked compressor per channel
-	BarSettings settings;
 	BarPeakHold hold[PORT_MAX_CHANNELS];
 	BarGain comp[PORT_MAX_CHANNELS];
 	BarDelay delayL[PORT_MAX_CHANNELS], delayR[PORT_MAX_CHANNELS];
 	BarCatcher catcher[PORT_MAX_CHANNELS];
 	BarMeter meter[4];
 	int lastChannels = 1;
-	dsp::SchmittTrigger bypassTrigger;
-	bool bypass = false;
-	float bypassAmount = 0.0f;
-
-	// the top of the knob is the limit, shown as the infinity sign
-	struct RatioQuantity : ParamQuantity {
-		std::string getDisplayValueString() override {
-			return getValue() >= getMaxValue() ? "\xE2\x88\x9E" : ParamQuantity::getDisplayValueString();
-		}
-	};
 
 	BAR() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
-		configParam(THRESHOLD_PARAM, -93.6f, 0.0f, 0.0f, "Threshold", " dB");
-		configParam<RatioQuantity>(RATIO_PARAM, 1.0f, 20.0f, 1.0f, "Ratio", ":1");
-		configParam(ATTACK_PARAM, 1.0f, 100.0f, 10.0f, "Attack", " ms");
-		configParam(RELEASE_PARAM, 1.0f, 300.0f, 10.0f, "Release", " ms");
-		configParam(KNEE_PARAM, 0.0f, 24.0f, 6.0f, "Knee", " dB");
-		configParam(MAKEUP_PARAM, 0.0f, 60.0f, 0.0f, "Make-up gain", " dB");
-		configParam(MIX_PARAM, 0.0f, 1.0f, 1.0f, "Mix", "%", 0.0f, 100.0f);
-		configParam(LOOKAHEAD_PARAM, 0.0f, 200.0f, 0.0f, "Lookahead", "% of the attack");
-		configButton(BYPASS_PARAM, "Bypass");
+		configKnobs(true);
 		configInput(IN_L_INPUT, "Left (polyphonic: one linked L/R compressor per channel)");
 		configInput(IN_R_INPUT, "Right (follows left when unpatched)");
 		configInput(SC_L_INPUT, "Sidechain left (mono drives every channel)");
@@ -86,7 +47,6 @@ struct BAR : BidooModule {
 			delayR[c].resize(48000.0f);
 			catcher[c].resize(48000.0f);
 		}
-		settings.infiniteTop = true;
 	}
 
 	void onSampleRateChange(const SampleRateChangeEvent &e) override {
@@ -97,33 +57,13 @@ struct BAR : BidooModule {
 		}
 	}
 
-	json_t *dataToJson() override {
-		json_t *rootJ = BidooModule::dataToJson();
-		json_object_set_new(rootJ, "bypass", json_boolean(bypass));
-		return rootJ;
-	}
-
-	void dataFromJson(json_t *rootJ) override {
-		BidooModule::dataFromJson(rootJ);
-		bypass = json_boolean_value(json_object_get(rootJ, "bypass"));
-		bypassAmount = bypass ? 1.0f : 0.0f;
-	}
-
 	void process(const ProcessArgs &args) override;
 
 };
 
 void BAR::process(const ProcessArgs &args) {
-	if (bypassTrigger.process(params[BYPASS_PARAM].getValue())) {
-		bypass = !bypass;
-	}
-	lights[BYPASS_LIGHT].setBrightness(bypass ? 1.0f : 0.0f);
-
-	settings.update(params[THRESHOLD_PARAM].getValue(), params[RATIO_PARAM].getValue(), params[ATTACK_PARAM].getValue(),
-		params[RELEASE_PARAM].getValue(), params[KNEE_PARAM].getValue(), params[MAKEUP_PARAM].getValue(),
-		params[MIX_PARAM].getValue(), params[LOOKAHEAD_PARAM].getValue(), args.sampleRate);
-	threshold = settings.threshold; ratio = settings.ratio; attackTime = settings.attack; releaseTime = settings.release;
-	knee = settings.knee; makeup = settings.makeup; mix = settings.mix; lookAhead = (int)settings.lookAhead;
+	readKnobs(args);
+	lookAhead = (int)settings.lookAhead;
 	settings.glide();
 
 	bool inConnected = inputs[IN_L_INPUT].isConnected() || inputs[IN_R_INPUT].isConnected();

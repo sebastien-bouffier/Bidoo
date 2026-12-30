@@ -15,6 +15,7 @@
 #include <thread>
 #include "dep/waves.hpp"
 #include "SampleRead.hpp"
+#include "SampleFile.hpp"
 
 using namespace std;
 
@@ -1038,14 +1039,10 @@ struct BidooTransientsBlueTrimpot : BidooBlueTrimpot {
 	}
 };
 
-struct CANARDDisplay : OpaqueWidget {
+struct CANARDDisplay : SampleZoomScreen {
 	CANARD *module;
-	const float width = 175.0f;
-	const float height = 50.0f;
-	float zoomWidth = 175.0f;
-	float zoomLeftAnchor = 0.0f;
-	int refIdx = 0;
-	float refX = 0.0f;
+
+	CANARDDisplay() : SampleZoomScreen(175.0f, 50.0f) {}
 
 	std::shared_ptr<CanardSample> shown() {
 		std::lock_guard<std::mutex> lock(module->uiMutex);
@@ -1077,29 +1074,6 @@ struct CANARDDisplay : OpaqueWidget {
 				pWidget->createContextMenu();
 			e.consume(this);
 		}
-	}
-
-	void onDragStart(const event::DragStart &e) override {
-		APP->window->cursorLock();
-		OpaqueWidget::onDragStart(e);
-	}
-
-	void onDragMove(const event::DragMove &e) override {
-		float zoom = 1.0f;
-		if (e.mouseDelta.y > 0.0f) {
-			zoom = 1.0f/(((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT)) ? 2.0f : 1.1f);
-		}
-		else if (e.mouseDelta.y < 0.0f) {
-			zoom = ((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT)) ? 2.0f : 1.1f;
-		}
-		zoomWidth = clamp(zoomWidth*zoom,width,zoomWidth*((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT) ? 2.0f : 1.1f));
-		zoomLeftAnchor = clamp(refX - (refX - zoomLeftAnchor)*zoom + e.mouseDelta.x, width - zoomWidth,0.0f);
-		OpaqueWidget::onDragMove(e);
-	}
-
-	void onDragEnd(const event::DragEnd &e) override {
-		APP->window->cursorUnlock();
-		OpaqueWidget::onDragEnd(e);
 	}
 
 	void drawWave(const DrawArgs& args, const CanardSample &s, int c, float top, float activeX0, float activeX1) {
@@ -1190,7 +1164,7 @@ struct CANARDDisplay : OpaqueWidget {
 
 };
 
-struct CANARDWidget : BidooWidget {
+struct CANARDWidget : SampleFileWidget<CANARD> {
 
 	CANARDWidget(CANARD *module) {
 		setModule(module);
@@ -1293,29 +1267,6 @@ struct CANARDWidget : BidooWidget {
 		}
 	};
 
-	struct CANARDLoadSample : MenuItem {
-		CANARD *module;
-		void onAction(const event::Action &e) override {
-			// the last folder a sample came from, kept between openings and sessions (plugin.hpp)
-			std::string dir = sampleDialogDir(module->getPath());
-			char *path = osdialog_file(OSDIALOG_OPEN, dir.c_str(), NULL, NULL);
-			if (path) {
-				rememberSampleFolder(path);
-				module->loadFile(path);
-				free(path);
-			}
-		}
-	};
-
-	void onPathDrop(const PathDropEvent& e) override {
-		Widget::onPathDrop(e);
-		CANARD *module = dynamic_cast<CANARD*>(this->module);
-		if (module && !e.paths.empty()) {
-			rememberSampleFolder(e.paths[0]);
-			module->loadFile(e.paths[0]);
-		}
-	}
-
 	struct CANARDSaveSample : MenuItem {
 		CANARD *module;
 		void onAction(const event::Action &e) override {
@@ -1343,7 +1294,7 @@ struct CANARDWidget : BidooWidget {
 		menu->addChild(construct<CANARDDeleteSliceMarker>(&MenuItem::text, "Delete slice marker", &CANARDDeleteSliceMarker::module, module));
 		menu->addChild(construct<CANARDAddSliceMarker>(&MenuItem::text, "Add slice marker", &CANARDAddSliceMarker::module, module));
 		menu->addChild(construct<CANARDTransientDetect>(&MenuItem::text, "Detect transients", &CANARDTransientDetect::module, module));
-		menu->addChild(construct<CANARDLoadSample>(&MenuItem::text, "Load sample", &CANARDLoadSample::module, module));
+		menu->addChild(construct<LoadItem>(&MenuItem::text, "Load sample", &LoadItem::module, module));
 		menu->addChild(construct<CANARDSaveSample>(&MenuItem::text, "Save sample", &CANARDSaveSample::module, module));
 		menu->addChild(createBoolPtrMenuItem("Reverse", "", &module->reverse));
 	}
