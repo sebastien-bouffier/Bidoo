@@ -980,10 +980,7 @@ struct SOUNAIREWidget : BidooWidget {
 	}
 
 	static ui::Slider *slider(Quantity *q) {
-		ui::Slider *s = new ui::Slider;
-		s->quantity = q;
-		s->box.size.x = 220.f;
-		return s;
+		return new OwningSlider(q, 220.f);
 	}
 
 	void appendContextMenu(Menu *menu) override {

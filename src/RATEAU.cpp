@@ -850,16 +850,6 @@ struct RiotQuantity : Quantity {
 	int getDisplayPrecision() override { return fValue ? 4 : 3; }
 };
 
-struct RiotSlider : ui::Slider {
-	RiotSlider(RiotQuantity *q) {
-		quantity = q;
-		box.size.x = 200.f;
-	}
-	~RiotSlider() {
-		delete quantity;
-	}
-};
-
 struct RATEAUWidget : BidooWidget {
 	ParamWidget *controls[16];
   RATEAUWidget(RATEAU *module);
@@ -975,9 +965,9 @@ void RATEAUWidget::appendContextMenu(Menu *menu) {
 	RiotBank &b = m->banks[m->bank];
 	menu->addChild(new MenuSeparator());
 	menu->addChild(createMenuLabel("Pattern " + std::to_string(m->bank + 1)));
-	menu->addChild(new RiotSlider(new RiotQuantity(&b.bpm, 20.f, 300.f, 120.f, "Internal clock", " BPM")));
-	menu->addChild(new RiotSlider(new RiotQuantity(&b.cycleStart, 1.f, 255.f, 1.f, "Cycle start", "")));
-	menu->addChild(new RiotSlider(new RiotQuantity(&b.cycleEnd, 0.f, 255.f, 0.f, "Cycle end (0 = endless)", "")));
+	menu->addChild(new OwningSlider(new RiotQuantity(&b.bpm, 20.f, 300.f, 120.f, "Internal clock", " BPM"), 200.f));
+	menu->addChild(new OwningSlider(new RiotQuantity(&b.cycleStart, 1.f, 255.f, 1.f, "Cycle start", ""), 200.f));
+	menu->addChild(new OwningSlider(new RiotQuantity(&b.cycleEnd, 0.f, 255.f, 0.f, "Cycle end (0 = endless)", ""), 200.f));
 	menu->addChild(createMenuItem("Clear this mode of the pattern", "", [=]() {
 		// Undo from data: the module now, and the same with the set cleared, as the engine will do it.
 		history::ModuleChange *h = new history::ModuleChange;

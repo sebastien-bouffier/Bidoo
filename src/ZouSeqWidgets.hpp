@@ -1027,28 +1027,17 @@ struct ZouSeqWidget : BidooWidget {
 		std::string getUnit() override {return " %";}
 	};
 
-	struct SwingSlider : ui::Slider {
-		SwingSlider(M *module) {
-			SwingQuantity *q = new SwingQuantity;
-			q->module = module;
-			quantity = q;
-			box.size.x = 200.0f;
-		}
-		~SwingSlider() {
-			delete quantity;
+	struct SwingSlider : OwningSlider {
+		SwingSlider(M *module) : OwningSlider(new SwingQuantity, 200.0f) {
+			static_cast<SwingQuantity *>(quantity)->module = module;
 		}
 	};
 
-	struct EuclidSlider : ui::Slider {
-		EuclidSlider(M *module, const bool rotation) {
-			EuclidQuantity *q = new EuclidQuantity;
+	struct EuclidSlider : OwningSlider {
+		EuclidSlider(M *module, const bool rotation) : OwningSlider(new EuclidQuantity, 200.0f) {
+			EuclidQuantity *q = static_cast<EuclidQuantity *>(quantity);
 			q->module = module;
 			q->rotation = rotation;
-			quantity = q;
-			box.size.x = 200.0f;
-		}
-		~EuclidSlider() {
-			delete quantity;
 		}
 	};
 
