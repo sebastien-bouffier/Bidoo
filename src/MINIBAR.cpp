@@ -1,22 +1,8 @@
-#include "plugin.hpp"
-#include "BidooComponents.hpp"
-#include "BarCompressor.hpp"
+#include "BarModule.hpp"
 
 using namespace std;
 
-struct MINIBAR : BidooModule {
-	enum ParamIds {
-		THRESHOLD_PARAM,
-		RATIO_PARAM,
-		ATTACK_PARAM,
-		RELEASE_PARAM,
-		KNEE_PARAM,
-		MAKEUP_PARAM,
-		MIX_PARAM,
-		LOOKAHEAD_PARAM,
-		BYPASS_PARAM,
-		NUM_PARAMS
-	};
+struct MINIBAR : BarModule {
 	enum InputIds {
 		IN_L_INPUT,
 		SC_L_INPUT,
@@ -26,38 +12,21 @@ struct MINIBAR : BidooModule {
 		OUT_L_OUTPUT,
 		NUM_OUTPUTS
 	};
-	enum LightIds {
-		BYPASS_LIGHT,
-		NUM_LIGHTS
-	};
 
 	// what the display reads: the loudest channel and the deepest reduction
 	float rms_L = -96.3f, vu_L = -96.3f, peakL = -96.3f, in_L_dBFS = -96.3f;
 	float SC_rms_L = -96.3f, SC_vu_L = -96.3f, SC_peakL = -96.3f, SC_in_L_dBFS = -96.3f;
-	float gaindB = 0.0f, ratio = 1.0f, threshold = 0.0f, knee = 0.0f;
-	float attackTime = 10.0f, releaseTime = 10.0f, makeup = 0.0f, mix = 1.0f, mixDisplay = 100.0f;
+	float mixDisplay = 100.0f;
 	float lookAhead = 0.0f;
 
-	BarSettings settings;
 	BarPeakHold hold[PORT_MAX_CHANNELS];
 	BarGain comp[PORT_MAX_CHANNELS];
 	BarDelay delay[PORT_MAX_CHANNELS];
 	BarMeter meter, scMeter;
-	dsp::SchmittTrigger bypassTrigger;
-	bool bypass = false;
-	float bypassAmount = 0.0f;
 
 	MINIBAR() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
-		configParam(THRESHOLD_PARAM, -93.6f, 0.0f, 0.0f, "Threshold", " dB");
-		configParam(RATIO_PARAM, 1.0f, 20.0f, 1.0f, "Ratio", ":1");
-		configParam(ATTACK_PARAM, 1.0f, 100.0f, 10.0f, "Attack", " ms");
-		configParam(RELEASE_PARAM, 1.0f, 300.0f, 10.0f, "Release", " ms");
-		configParam(KNEE_PARAM, 0.0f, 24.0f, 6.0f, "Knee", " dB");
-		configParam(MAKEUP_PARAM, 0.0f, 60.0f, 0.0f, "Make-up gain", " dB");
-		configParam(MIX_PARAM, 0.0f, 1.0f, 1.0f, "Mix", "%", 0.0f, 100.0f);
-		configParam(LOOKAHEAD_PARAM, 0.0f, 200.0f, 0.0f, "Lookahead", "% of the attack");
-		configButton(BYPASS_PARAM, "Bypass");
+		configKnobs(false);
 		configInput(IN_L_INPUT, "Audio (one compressor per channel)");
 		configInput(SC_L_INPUT, "Sidechain (mono drives every channel)");
 		configOutput(OUT_L_OUTPUT, "Audio");
@@ -71,33 +40,13 @@ struct MINIBAR : BidooModule {
 			delay[c].resize(e.sampleRate);
 	}
 
-	json_t *dataToJson() override {
-		json_t *rootJ = BidooModule::dataToJson();
-		json_object_set_new(rootJ, "bypass", json_boolean(bypass));
-		return rootJ;
-	}
-
-	void dataFromJson(json_t *rootJ) override {
-		BidooModule::dataFromJson(rootJ);
-		bypass = json_boolean_value(json_object_get(rootJ, "bypass"));
-		bypassAmount = bypass ? 1.0f : 0.0f;
-	}
-
 	void process(const ProcessArgs &args) override;
 
 };
 
 void MINIBAR::process(const ProcessArgs &args) {
-	if (bypassTrigger.process(params[BYPASS_PARAM].getValue())) {
-		bypass = !bypass;
-	}
-	lights[BYPASS_LIGHT].setBrightness(bypass ? 1.0f : 0.0f);
-
-	settings.update(params[THRESHOLD_PARAM].getValue(), params[RATIO_PARAM].getValue(), params[ATTACK_PARAM].getValue(),
-		params[RELEASE_PARAM].getValue(), params[KNEE_PARAM].getValue(), params[MAKEUP_PARAM].getValue(),
-		params[MIX_PARAM].getValue(), params[LOOKAHEAD_PARAM].getValue(), args.sampleRate);
-	threshold = settings.threshold; ratio = settings.ratio; attackTime = settings.attack; releaseTime = settings.release;
-	knee = settings.knee; makeup = settings.makeup; mix = settings.mix; mixDisplay = mix * 100.0f;
+	readKnobs(args);
+	mixDisplay = mix * 100.0f;
 	lookAhead = std::floor(settings.lookAhead);
 	settings.glide();
 

@@ -184,7 +184,7 @@ inline void randomizeScene(Scene &sc, int beatsPerBar, bidoo::dsp::Rng &rnd) {
 		randomizeLane(sc.pattern, s, steps, div, 0.5f * sc.slot[s].weight.load(), rnd);
 		const g::Fx fx = sc.slot[s].effect();
 		for (int k = 0; k < g::kNumEffectParams; k++)
-			if (g::paramDef(fx, k).kind != g::Kind::Unused)
+			if (g::randomizable(g::paramDef(fx, k)))
 				sc.slot[s].p[k].store(rnd.uniform());
 	}
 	randomizeLane(sc.pattern, kChance, steps, div, 0.5f, rnd);
@@ -208,7 +208,7 @@ inline void mutateScene(Scene &sc, int beatsPerBar, float amount, bidoo::dsp::Rn
 			continue;
 		const g::Fx fx = sc.slot[lane].effect();
 		for (int k = 0; k < g::kNumEffectParams; k++)
-			if (g::paramDef(fx, k).kind != g::Kind::Unused) {
+			if (g::randomizable(g::paramDef(fx, k))) {
 				float v = sc.slot[lane].p[k].load() + (rnd.uniform() - 0.5f) * amount * 0.6f;
 				sc.slot[lane].p[k].store(std::clamp(v, 0.f, 1.f));
 			}

@@ -18,10 +18,12 @@
 #include "EffectDefs.h"
 #include "../../core/Math.h"
 #include "../../core/Random.h"
+#include "../../delay/BandLimitedWrite.h"
 #include "../../delay/FractionalReads.h"
 #include "../../delay/GranularPitchShifter.h"
 #include "../../delay/HistoryTap.h"
 #include "../../delay/ModDelayLine.h"
+#include "../../dynamics/HitDetector.h"
 #include "SpectralFx.h"
 #ifndef BIDOO_DSP_GLITCH_LITE
 #include "SpectralDelay.h"
@@ -210,7 +212,7 @@ struct FixedRead
 // ---------------------------------------------------------------------------------------------
 // Every effect, one class with one state per kind (a slot can change effect). The capture effects
 // (Repeat, Reverser, Slicer, Tape, Grain) read the history; the others process the chain's signal.
-// Delay and Reverb keep the dry signal in their output, so a slot's mix is their send.
+// Delay, Crystal and Reverb keep the dry signal in their output, so a slot's mix is their send.
 // Texture, Cross Mod, Resonator and Modal (bidoo-dsp's effects/mutable) give the wet signal only, a little late
 // (latency()): the slot delays its own dry signal by the same amount, so the two stay in phase.
 class Effect
@@ -221,10 +223,21 @@ public:
         sampleRate = safeSampleRate (sampleRate); // (F-1096)
         sr = sampleRate;
         xfSamples = jmax (8, (int) (sampleRate * 0.003));
-        delayMax = (int) (sampleRate * 2.5); // Delay (up to 2 s), the comb filter, the flanger
+        // the longest delay: the Delay's Free time at its top (2 s) on the offset's late side (1.5 times: 3 s) and the
+        // tape's wow over it (F-1890: the line held 2.5 s and cut that time short); the comb filter, the flanger, Crystal
+        delayMax = (int) (sampleRate * 3.05);
         combGlide = 1.0 - std::exp (-1.0 / (0.005 * sampleRate));
         for (auto& b : delayLine)
             b.prepare (delayMax + 4);
+        // Diffuse's allpasses in the loop, a little longer on the right
+        static constexpr double kDiffuseMs[2][kDiffuseStages] = { { 4.1, 6.9, 10.7, 16.3 }, { 4.6, 7.4, 11.9, 15.1 } };
+        for (int ch = 0; ch < 2; ++ch)
+            for (int k = 0; k < kDiffuseStages; ++k)
+            {
+                diffuseLen[ch][k] = jmax (1, (int) (kDiffuseMs[ch][k] * 0.001 * sampleRate));
+                diffuseBuf[ch][k].assign ((size_t) diffuseLen[ch][k], 0.0f);
+                diffusePos[ch][k] = 0;
+            }
         tonalMax = (int) (sampleRate / 25.0); // Tonalizer: down to 25 Hz
         for (auto& v : tonalLine)
             for (auto& b : v)
@@ -259,6 +272,9 @@ public:
         phaserLive = false; // the phaser's coefficients again from its LFO, not from where they were
         tap.reset();
         gateEnv = 1.0f;
+        gateStep = -1;
+        gateHpX = gateHpY = gateDet = 0.0f;
+        gateHold = 0;
         lastSlice = -1;
         repeatIndex = 0;
         repeatGain = 1.0f;
@@ -313,6 +329,7 @@ public:
                 sliceLen = jmax (32.0, lengthBeats (paramDef (fx, 0), p[0]) * c.samplesPerBeat);
                 segStart = c.counter;
                 segLen = sliceLen;
+                repeatFrom = (double) c.counter;
                 tap.jump ((double) c.counter, 1.0, crossfadeFor (sliceLen));
                 break;
             }
@@ -352,6 +369,21 @@ public:
             case Fx::Twist: case Fx::Cascade: case Fx::Corrupt:
                 if (! continuing || activeFx != fx)
                     spectralKit.restart(); // on the input it has recorded
+                break;
+            case Fx::Delay:
+                if (activeFx != fx)
+                    delayMode = -1; // after another effect: the style's loop starts afresh, like after a change of mode (F-1889)
+                break;
+            case Fx::Crystal:
+                crystalPhase = 1.0; // the first grain now, the second half a grain later
+                crystalHalf = false;
+                crystalOn[0] = crystalOn[1] = false;
+                if (activeFx != fx) // after another effect: its loop's filters from silence (clearTails did it otherwise)
+                {
+                    crystalLp[0].reset();
+                    crystalLp[1].reset();
+                    crystalHp[0] = crystalHp[1] = 0.0f;
+                }
                 break;
 #ifndef BIDOO_DSP_GLITCH_LITE
             case Fx::Texture:
@@ -468,12 +500,13 @@ public:
             case Fx::Repeat:   repeat (p, h, c, outL, outR, n); break;
             case Fx::Reverser: reverser (p, h, c, outL, outR, n); break;
             case Fx::Slicer:   slicer (p, seed, slot, h, c, outL, outR, n); break;
-            case Fx::Gate:     gate (p, c, inL, inR, outL, outR, n); break;
+            case Fx::Gate:     gate (p, c, inL, inR, scL, scR, outL, outR, n); break;
             case Fx::Tape:     tape (p, h, c, outL, outR, n); break;
             case Fx::Stretch:  stretch (p, h, c, outL, outR, n); break;
             case Fx::Varispeed: varispeed (p, h, c, outL, outR, n); break;
             case Fx::Pitch:    pitch (p, inL, inR, outL, outR, n); break;
             case Fx::Grain:    grain (p, seed, slot, h, c, outL, outR, n); break;
+            case Fx::Crystal:  crystal (p, seed, slot, c, inL, inR, outL, outR, n); break;
             case Fx::Crush:    crush (p, inL, inR, outL, outR, n); break;
             case Fx::Drive:    drive (p, inL, inR, outL, outR, n); break;
             case Fx::Ring:     ring (p, inL, inR, outL, outR, n); break;
@@ -507,8 +540,25 @@ public:
         }
     }
 
+    int drawnGateStep() const { return gateStep; } // the Gate's drawn step at the block's end, -1 outside Drawn
+
 private:
     int crossfadeFor (double segment) const { return jlimit (4, xfSamples, (int) (segment * 0.25)); }
+
+    // A slice that would start at `at` (a history position) starts instead xf samples before an attack
+    // the input's detector heard starting up to 50 ms (half the slice at most) before it, so the slice
+    // keeps its transient (F-1545); an attack within 2 ms of `at` (on the grid) or none: `at` unchanged.
+    double anchorBack (double at, double len, int64_t now, int xf) const noexcept
+    {
+        if (hitLog == nullptr)
+            return at;
+        const double window = jmin (0.5 * len, 0.050 * sr), tolerance = 0.002 * sr;
+        int64_t onset = 0;
+        if (window > tolerance
+            && hitLog->latestOnset ((int64_t) std::ceil (at - window), (int64_t) std::floor (at - tolerance), now, onset))
+            return (double) (onset - xf);
+        return at;
+    }
 
     // What rings on after the input stops (echoes, the reverb): cleared when a slot starts from silence.
     // The big buffers (the delay line, the Tonalizer's combs, the reverb: about a megabyte) are only
@@ -518,8 +568,16 @@ private:
     void clearTails()
     {
         tailsDue |= tailsDirty & ~kPitchTail; // Pitch's buffers hold what came in while the slot rested (listen)
-        delayTime = delayReadAge = -1.0;
+        delayTime = delayReadAge = delayTimeR = delayReadAgeR = -1.0;
         toneL = toneR = 0.0f;
+        for (auto& a : delayAdaa)
+            a.reset();
+        delayHp[0] = delayHp[1] = delayLp2[0] = delayLp2[1] = 0.0f;
+        crystalLp[0].reset();
+        crystalLp[1].reset();
+        crystalHp[0] = crystalHp[1] = 0.0f;
+        delayWow[0] = delayFlutter[0] = 1.0;
+        delayWow[1] = delayFlutter[1] = 0.0;
         svf.reset();
         patternFreq = -1.0f;
         for (auto& t : tonalLp)
@@ -564,6 +622,9 @@ private:
             {
                 case kDelayTail:
                     delayFresh = 0; // forgotten, not zeroed: the reads see silence past what came in since
+                    for (auto& ch : diffuseBuf) // a few kilobytes
+                        for (auto& b : ch)
+                            std::fill (b.begin(), b.end(), 0.0f);
                     break;
                 case kTonalTail:
                     for (auto& v : tonalLine)
@@ -641,6 +702,8 @@ private:
     static float pitchSemitones (const float* p);
     void pitch (const float* p, const float* inL, const float* inR, float* l, float* r, int n);
     void grain (const float* p, int seed, int slot, const History& h, const Clock& c, float* l, float* r, int n);
+    // Crystal: grains of the delay line, reversed or not and transposed, fed back (EffectsPitch.h)
+    void crystal (const float* p, int seed, int slot, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n);
 
     // Crush, Drive and Ring (EffectsDrive.h)
     void crush (const float* p, const float* inL, const float* inR, float* l, float* r, int n);
@@ -652,6 +715,8 @@ private:
 
     // Delay and the filters: Delay, Filter, Flanger / Chorus, Phaser, Vowel, Tonalizer, Vocoder, Filter Pattern (EffectsFilters.h)
     void delay (const float* p, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n);
+    void delayStyled (int mode, int lastMode, double target, double targetR, float feedback, float toneHz, const float* inL, const float* inR,
+                      float* l, float* r, int n);
     void dualFilter (bool steep, float hp, float lp, float reso, const float* inL, const float* inR,
                      float* l, float* r, int n);
     void filterFx (const float* p, const float* inL, const float* inR, float* l, float* r, int n);
@@ -670,7 +735,8 @@ private:
     void repeat (const float* p, const History& h, const Clock& c, float* l, float* r, int n);
     void reverser (const float* p, const History& h, const Clock& c, float* l, float* r, int n);
     void slicer (const float* p, int seed, int slot, const History& h, const Clock& c, float* l, float* r, int n);
-    void gate (const float* p, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n);
+    void gate (const float* p, const Clock& c, const float* inL, const float* inR, const float* scL, const float* scR,
+               float* l, float* r, int n);
 
 #ifndef BIDOO_DSP_GLITCH_LITE
     // Spectral, the 32-band delay (EffectsSpectral.h)
@@ -698,9 +764,19 @@ private:
     int xfSamples = 128;
     Tap tap;
     int64_t trigCounter = 0, segStart = 0, lastSlice = -1, chunk = -1;
-    double sliceLen = 0.0, segLen = 0.0;
+    double sliceLen = 0.0, segLen = 0.0, repeatFrom = 0.0; // repeatFrom: where Repeat's repeats start
     int repeatIndex = 0;
     float repeatGain = 1.0f, gateEnv = 1.0f;
+    int gateStep = -1; // the drawn step playing at the block's end (the Gate page's playhead), -1 outside Drawn
+    float gateHpX = 0.0f, gateHpY = 0.0f, gateDet = 0.0f; // the Level gate's detector
+    int gateHold = 0;
+
+public:
+    GateSettings gateSet; // the slot's drawn steps and Level settings (Slot::process sets it each block)
+    float delayOffset = 0.0f; // the Delay's left / right offset (Slot::process sets it each block)
+    const bidoo::dsp::HitDetector* hitLog = nullptr; // the input's attacks (F-1545), null: slices on the grid
+
+private:
     bool tapLive = false;
 
     // Tape, Grain
@@ -741,10 +817,10 @@ private:
     double ringPhase[2] {};
     // Delay and the comb filter (and the flanger), the filter, the reverb
     bidoo::dsp::ModDelayLine delayLine[2];
-    int delayMax = 0; // the longest delay, samples (2.5 s)
+    int delayMax = 0; // the longest delay, samples (3.05 s)
     double combDelay = -1.0, combGlide = 0.004; // the comb's length now (samples; below 0: none yet), its glide per sample
-    double delayTime = -1.0;
-    double delayReadAge = -1.0; // the age delayRead's weights are for
+    double delayTime = -1.0, delayTimeR = -1.0;     // the left side's time and the right one's (its offset)
+    double delayReadAge = -1.0, delayReadAgeR = -1.0; // the ages delayRead's and delayReadR's weights are for
     int delayFresh = INT_MAX;   // samples pushed into delayLine since it was forgotten (useTail)
     void delayPushed()
     {
@@ -753,7 +829,24 @@ private:
         else
             delayFresh = INT_MAX;
     }
-    FixedRead delayRead;
+    FixedRead delayRead, delayReadR;
+    // Crystal (in delayLine): the written signal band-limited for the grains' speed above 1, and the
+    // loop's high pass (a one-pole low pass taken off), so falling cascades do not pile up below 30 Hz
+    bidoo::dsp::UpShiftLowPass crystalLp[2];
+    float crystalHp[2] {};
+    // Crystal's two grains on one phase (0..1 a grain): the second half a grain behind, so their
+    // windows always add up to one, whatever the Splice does meanwhile
+    double crystalPhase = 1.0;
+    bool crystalHalf = false, crystalOn[2] {};
+    // Delay's styles (Tape echo, BBD, Diffuse): the saturation in the loop, its high pass, BBD's second
+    // low pass, the heads' wow and flutter (rotating phasors: cos, sin), Diffuse's allpasses
+    bidoo::dsp::AdaaState delayAdaa[2];
+    float delayHp[2] {}, delayLp2[2] {};
+    int delayMode = -1; // the Delay's mode in its last block, -1 after another effect: a change starts the style's loop afresh (F-1889)
+    double delayWow[2] { 1.0, 0.0 }, delayFlutter[2] { 1.0, 0.0 };
+    static constexpr int kDiffuseStages = 4;
+    std::vector<float> diffuseBuf[2][kDiffuseStages];
+    int diffuseLen[2][kDiffuseStages] {}, diffusePos[2][kDiffuseStages] {};
     Svf svf;
     Svf dualSvf[4]; // the HP+LP types: HP, LP, and the second HP and LP of 24 dB
     int dualSections = 0;     // of dualSvf, run by the last block

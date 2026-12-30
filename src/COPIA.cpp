@@ -373,7 +373,7 @@ struct COPIA : BidooModule {
 
 	json_t *dataToJson() override {
 		json_t *rootJ = BidooModule::dataToJson();
-		json_object_set_new(rootJ, "choiceLists", json_integer(2)); // see keepOldChoice
+		json_object_set_new(rootJ, "choiceLists", json_integer(3)); // see keepOldChoice
 		json_object_set_new(rootJ, "clockPpqn", json_integer(clockPpqn));
 		json_object_set_new(rootJ, "beatsPerBar", json_integer(beatsPerBar));
 		json_object_set_new(rootJ, "sceneQuant", json_integer(sceneQuant));
@@ -445,18 +445,27 @@ struct COPIA : BidooModule {
 		return rootJ;
 	}
 
-	// A choice is stored as its place in the list, 0..1. Patches without "choiceLists" were saved when Drive
-	// had four curves and Filter five types (both lists grew at their end): the same choice, on today's scale.
-	// The fourth knob of both (Degrade, LP Cut: read by the new choices alone) takes its default.
-	static void keepOldChoice(copia::SlotData &sd) {
+	// A choice is stored as its place in the list, 0..1, and lists grow at their end: a patch saved with fewer
+	// choices ("choiceLists" older than today's 3) keeps the same choice, on today's scale. Linear, not snapped
+	// to the choice: MORPH blends two scenes' values before taking the choice.
+	// No "choiceLists": Drive had four curves and Filter five types; their fourth knob (Degrade, LP Cut: read by
+	// the new choices alone) takes its default.
+	// Before 3: Delay had three modes. Delay's Free time and Gate's Mode were not there: Sync and Pattern, as then.
+	static void keepOldChoice(copia::SlotData &sd, int lists) {
 		const copia::g::Fx fx = sd.effect();
-		if (fx != copia::g::Fx::Drive && fx != copia::g::Fx::Filter)
-			return;
-		const int before = fx == copia::g::Fx::Drive ? 4 : 5;
-		const int now = copia::g::numSteps(copia::g::paramDef(fx, 0));
-		// Linear, not snapped to the choice: MORPH blends two scenes' values before taking the choice.
-		sd.p[0] = sd.p[0] * (float)(before - 1) / (float)(now - 1);
-		sd.p[3] = copia::g::paramDef(fx, 3).def;
+		if (lists < 2 && (fx == copia::g::Fx::Drive || fx == copia::g::Fx::Filter)) {
+			const int before = fx == copia::g::Fx::Drive ? 4 : 5;
+			const int now = copia::g::numSteps(copia::g::paramDef(fx, 0));
+			sd.p[0] = sd.p[0] * (float)(before - 1) / (float)(now - 1);
+			sd.p[3] = copia::g::paramDef(fx, 3).def;
+		}
+		if (lists < 3 && fx == copia::g::Fx::Delay) {
+			const int now = copia::g::numSteps(copia::g::paramDef(fx, 2));
+			sd.p[2] = sd.p[2] * (float)(3 - 1) / (float)(now - 1);
+			sd.p[4] = 0.f;
+		}
+		if (lists < 3 && fx == copia::g::Fx::Gate)
+			sd.p[4] = 0.f;
 	}
 
 	static int intOf(json_t *o, const char *key, int def) {
@@ -499,6 +508,7 @@ struct COPIA : BidooModule {
 			savedBpm = (float)realOf(loopJ, "bpm", 120.0);
 			savedPre = intOf(loopJ, "pre", 0);
 		}
+		const int lists = intOf(rootJ, "choiceLists", 0);
 		json_t *scenesJ = json_object_get(rootJ, "scenes");
 		for (int i = 0; i < copia::kScenes && scenesJ; i++) {
 			json_t *sj = json_array_get(scenesJ, i);
@@ -520,8 +530,7 @@ struct COPIA : BidooModule {
 				if (json_t *ps = json_object_get(o, "p")) {
 					for (int k = 0; k < copia::g::kNumEffectParams; k++)
 						sd.p[k] = clamp((float)json_number_value(json_array_get(ps, k)), 0.f, 1.f);
-					if (!json_object_get(rootJ, "choiceLists"))
-						keepOldChoice(sd);
+					keepOldChoice(sd, lists);
 				}
 				sd.freq = (float)std::clamp(realOf(o, "freq", 0.5), 0.0, 1.0);
 				sd.filter = clamp(intOf(o, "filter", 0), 0, 4);

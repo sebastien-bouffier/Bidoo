@@ -274,6 +274,7 @@ struct PILOT : BidooModule {
 	PILOT_STEP void applyRequests();
 	PILOT_STEP void readModes(float resetIn, bool control);
 	PILOT_STEP void nextMove(float moveIn);
+	PILOT_STEP void pickScene(int to, int from);
 	PILOT_STEP void readScenes();
 	PILOT_STEP void editScenes();
 	PILOT_STEP void recordLights(const ProcessArgs &args);
@@ -624,6 +625,60 @@ void PILOT::readModes(float resetIn, bool control) {
 	}
 }
 
+// The scene a move goes to (to), from the scene it leaves (from), by the move type: forward goes to the top scene,
+// backward to the bottom one. In move type 0, coming back round to scene 0 steps the recording.
+void PILOT::pickScene(int to, int from) {
+	if (moveType==0) {
+		params[to].setValue(int(params[from].getValue()+1.0f)%(length+1));
+		if ((params[to].getValue()==0.0f) && (recordingStatus>0)) {
+			recordingStatus=(recordingStatus+1)%4;
+			if (recordingStatus==0) {
+				if (currentFocus >= 0) controlFocused[currentFocus]=false;
+			}
+		}
+	}
+	else if (moveType==1) {
+		if (params[from].getValue()==0.0f) {
+			params[to].setValue(length);
+		}
+		else {
+			params[to].setValue(int(params[from].getValue()-1.0f));
+		}
+	}
+	else if (moveType==2) {
+		if (!rev) {
+			params[to].setValue(clamp(int(params[from].getValue()+1.0f),0,length));
+		}
+		else if (rev) {
+			params[to].setValue(clamp(int(params[from].getValue()-1.0f),0,length));
+		}
+
+		if ((params[to].getValue() == 0.0f) || (params[to].getValue() == (float)length)) {
+			rev= !rev;
+		}
+	}
+	else if (moveType==3) {
+		params[to].setValue(clamp(floor(random::uniform()*(length+1)), 0.0f, (float)length));
+	}
+	else if (moveType==4) {
+		float dice = random::uniform();
+		if (dice<0.5f) {
+			params[to].setValue(int(params[from].getValue()+1.0f)%(length+1));
+		}
+		else if ((dice >= 0.5f) && (dice < 0.75f)) {
+			if (params[from].getValue()>0.0f) {
+				params[to].setValue(int(params[from].getValue()-1.0f));
+			}
+			else {
+				params[to].setValue(length);
+			}
+		}
+		else {
+			params[to].setValue(params[from].getValue());
+		}
+	}
+}
+
 // A reset, or a move: the scene to go to, chosen by the move type, and the move started.
 void PILOT::nextMove(float moveIn) {
 	if ((reset) && (moveType==0)) {
@@ -639,106 +694,10 @@ void PILOT::nextMove(float moveIn) {
 		forward = !forward;
 		changeDir = true;
 		if (forward) {
-			if (moveType==0) {
-				params[TOPSCENE_PARAM].setValue(int(params[BOTTOMSCENE_PARAM].getValue()+1.0f)%(length+1));
-				if ((params[TOPSCENE_PARAM].getValue()==0.0f) && (recordingStatus>0)) {
-					recordingStatus=(recordingStatus+1)%4;
-					if (recordingStatus==0) {
-						if (currentFocus >= 0) controlFocused[currentFocus]=false;
-					}
-				}
-			}
-			else if (moveType==1) {
-				if (params[BOTTOMSCENE_PARAM].getValue()==0.0f) {
-					params[TOPSCENE_PARAM].setValue(length);
-				}
-				else {
-					params[TOPSCENE_PARAM].setValue(int(params[BOTTOMSCENE_PARAM].getValue()-1.0f));
-				}
-			}
-			else if (moveType==2) {
-				if (!rev) {
-					params[TOPSCENE_PARAM].setValue(clamp(int(params[BOTTOMSCENE_PARAM].getValue()+1.0f),0,length));
-				}
-				else if (rev) {
-					params[TOPSCENE_PARAM].setValue(clamp(int(params[BOTTOMSCENE_PARAM].getValue()-1.0f),0,length));
-				}
-
-				if ((params[TOPSCENE_PARAM].getValue() == 0.0f) || (params[TOPSCENE_PARAM].getValue() == (float)length)) {
-					rev= !rev;
-				}
-			}
-			else if (moveType==3) {
-				params[TOPSCENE_PARAM].setValue(clamp(floor(random::uniform()*(length+1)), 0.0f, (float)length));
-			}
-			else if (moveType==4) {
-				float dice = random::uniform();
-				if (dice<0.5f) {
-					params[TOPSCENE_PARAM].setValue(int(params[BOTTOMSCENE_PARAM].getValue()+1.0f)%(length+1));
-				}
-				else if ((dice >= 0.5f) && (dice < 0.75f)) {
-					if (params[BOTTOMSCENE_PARAM].getValue()>0.0f) {
-						params[TOPSCENE_PARAM].setValue(int(params[BOTTOMSCENE_PARAM].getValue()-1.0f));
-					}
-					else {
-						params[TOPSCENE_PARAM].setValue(length);
-					}
-				}
-				else {
-					params[TOPSCENE_PARAM].setValue(params[BOTTOMSCENE_PARAM].getValue());
-				}
-			}
+			pickScene(TOPSCENE_PARAM, BOTTOMSCENE_PARAM);
 		}
 		else {
-			if (moveType==0) {
-				params[BOTTOMSCENE_PARAM].setValue(int(params[TOPSCENE_PARAM].getValue()+1.0f)%(length+1));
-				if ((params[BOTTOMSCENE_PARAM].getValue()==0.0f) && (recordingStatus>0)) {
-					recordingStatus=(recordingStatus+1)%4;
-					if (recordingStatus==0) {
-						if (currentFocus >= 0) controlFocused[currentFocus]=false;
-					}
-				}
-			}
-			else if (moveType==1) {
-				if (params[TOPSCENE_PARAM].getValue()==0.0f) {
-					params[BOTTOMSCENE_PARAM].setValue(length);
-				}
-				else {
-					params[BOTTOMSCENE_PARAM].setValue(int(params[TOPSCENE_PARAM].getValue()-1.0f));
-				}
-			}
-			else if (moveType==2) {
-				if (!rev) {
-					params[BOTTOMSCENE_PARAM].setValue(clamp(int(params[TOPSCENE_PARAM].getValue()+1.0f),0,length));
-				}
-				else if (rev) {
-					params[BOTTOMSCENE_PARAM].setValue(clamp(int(params[TOPSCENE_PARAM].getValue()-1.0f),0,length));
-				}
-
-				if ((params[BOTTOMSCENE_PARAM].getValue() == 0.0f) || (params[BOTTOMSCENE_PARAM].getValue() == (float)length)) {
-					rev= !rev;
-				}
-			}
-			else if (moveType==3) {
-				params[BOTTOMSCENE_PARAM].setValue(clamp(floor(random::uniform()*(length+1)), 0.0f, (float)length));
-			}
-			else if (moveType==4) {
-				float dice = random::uniform();
-				if (dice<0.5f) {
-					params[BOTTOMSCENE_PARAM].setValue(int(params[TOPSCENE_PARAM].getValue()+1.0f)%(length+1));
-				}
-				else if ((dice >= 0.5f) && (dice < 0.75f)) {
-					if (params[TOPSCENE_PARAM].getValue()>0.0f) {
-						params[BOTTOMSCENE_PARAM].setValue(int(params[TOPSCENE_PARAM].getValue()-1.0f));
-					}
-					else {
-						params[BOTTOMSCENE_PARAM].setValue(length);
-					}
-				}
-				else {
-					params[BOTTOMSCENE_PARAM].setValue(params[TOPSCENE_PARAM].getValue());
-				}
-			}
+			pickScene(BOTTOMSCENE_PARAM, TOPSCENE_PARAM);
 		}
 	}
 }

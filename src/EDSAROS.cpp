@@ -30,6 +30,7 @@ Based on Laurent de Soras resampler for pitch shifting
 #include	"dep/resampler/MipMapFlt.h"
 #include	"dep/resampler/ResamplerFlt.h"
 #include "SampleRead.hpp"
+#include "SampleFile.hpp"
 
 using namespace std;
 
@@ -108,7 +109,7 @@ struct EdsarosOverview {
 	std::vector<float> data;   // the sample itself, for the display zoomed in
 };
 
-struct EDSAROS : BidooModule {
+struct EDSAROS : BidooModule, SampleWorker<EDSAROS, false> {
 	enum ParamIds {
 		SAMPLESTART_PARAM,
 		SAMPLEEND_PARAM,
@@ -163,7 +164,6 @@ struct EDSAROS : BidooModule {
 		NUM_LIGHTS
 	};
 
-	std::string lastPath;
 	std::string waveFileName;
 	rspl::InterpPack interp_pack;
 	rspl::ResamplerFlt voices[16];
@@ -176,17 +176,6 @@ struct EDSAROS : BidooModule {
 	std::atomic<EdsarosSample*> pending{nullptr};
 	std::atomic<EdsarosSample*> retired{nullptr};
 	int totalSampleCount = 0;
-
-	// Worker thread: loads the file asked for, at the rate asked for.
-	std::thread worker;
-	std::mutex jobMutex;
-	std::condition_variable jobCv;
-	std::string jobPath;
-	float jobRate = 0.f;
-	bool jobRequested = false;
-	std::atomic<bool> quit{false};
-	std::atomic<float> reloadRate{0.f};
-	std::atomic<bool> loading{false};
 
 	// UI thread: the overview of the sample, copied by the worker.
 	std::mutex uiMutex;
@@ -287,86 +276,41 @@ struct EDSAROS : BidooModule {
 		configInput(RELEASESLOPE_INPUT, "Release slope CV");
 		configOutput(OUT, "Audio (polyphonic)");
 
-		worker = std::thread(&EDSAROS::workerLoop, this);
+		startWorker();
 	}
 
 	~EDSAROS() {
-		{
-			std::lock_guard<std::mutex> lock(jobMutex);
-			quit = true;
-		}
-		jobCv.notify_all();
-		if (worker.joinable())
-			worker.join();
+		stopWorker();
 		delete pending.load();
 		delete retired.load();
 		delete fading;
 		delete smp;
 	}
 
-	float engineRate() {
-		return (APP && APP->engine) ? APP->engine->getSampleRate() : 48000.f;
-	}
-
-	// UI thread: load a file.
-	void loadFile(const std::string &path) {
-		{
-			std::lock_guard<std::mutex> lock(jobMutex);
-			lastPath = path;
-			jobPath = path;
-			jobRate = engineRate();
-			jobRequested = true;
-		}
-		loading = true;
-		jobCv.notify_all();
-	}
-
-	void workerLoop() {
-		std::unique_lock<std::mutex> lock(jobMutex);
-		while (!quit) {
-			// The audio thread cannot notify without locking: poll for its requests.
-			jobCv.wait_for(lock, std::chrono::milliseconds(50));
-			delete retired.exchange(nullptr, std::memory_order_acq_rel);
-			float rr = reloadRate.exchange(0.f);
-			if (rr > 0.f && !jobRequested && !lastPath.empty()) {
-				jobPath = lastPath;
-				jobRate = rr;
-				jobRequested = true;
+	// Worker thread (SampleWorker): reads the file and hands the sample to the audio thread. A file it
+	// cannot read leaves the sample loaded before.
+	void decode(const std::string &path, float rate) {
+		std::string name, ext;
+		int ch = 0, sr = 0, cnt = 0;
+		std::vector<dsp::Frame<1>> frames = waves::getMonoWav(path, rate, name, ext, ch, sr, cnt);
+		EdsarosSample *s = new EdsarosSample();
+		s->sampleRate = rate;
+		if (s->build(frames)) {
+			auto o = std::make_shared<EdsarosOverview>();
+			o->count = s->count;
+			o->data = s->data;
+			std::copy(s->overviewMin, s->overviewMin + EdsarosSample::OVERVIEW, o->overviewMin);
+			std::copy(s->overviewMax, s->overviewMax + EdsarosSample::OVERVIEW, o->overviewMax);
+			std::copy(s->overviewRms, s->overviewRms + EdsarosSample::OVERVIEW, o->overviewRms);
+			{
+				std::lock_guard<std::mutex> ui(uiMutex);
+				uiOverview = o;
+				waveFileName = name;
 			}
-			if (!jobRequested || quit)
-				continue;
-			std::string path = jobPath;
-			float rate = jobRate;
-			jobRequested = false;
-			lock.unlock();
-
-			std::string name, ext;
-			int ch = 0, sr = 0, cnt = 0;
-			std::vector<dsp::Frame<1>> frames = waves::getMonoWav(path, rate, name, ext, ch, sr, cnt);
-			EdsarosSample *s = new EdsarosSample();
-			s->sampleRate = rate;
-			if (s->build(frames)) {
-				auto o = std::make_shared<EdsarosOverview>();
-				o->count = s->count;
-				o->data = s->data;
-				std::copy(s->overviewMin, s->overviewMin + EdsarosSample::OVERVIEW, o->overviewMin);
-				std::copy(s->overviewMax, s->overviewMax + EdsarosSample::OVERVIEW, o->overviewMax);
-				std::copy(s->overviewRms, s->overviewRms + EdsarosSample::OVERVIEW, o->overviewRms);
-				{
-					std::lock_guard<std::mutex> ui(uiMutex);
-					uiOverview = o;
-					waveFileName = name;
-				}
-				// Wait until the audio thread has taken the previous one.
-				while (pending.load() && !quit)
-					std::this_thread::sleep_for(std::chrono::milliseconds(5));
-				delete pending.exchange(s, std::memory_order_acq_rel);
-			}
-			else
-				delete s;
-			loading = false;
-			lock.lock();
+			publish(pending, s);
 		}
+		else
+			delete s;
 	}
 
 	void process(const ProcessArgs &args) override;
@@ -1015,18 +959,11 @@ struct EDSAROSLinkDisplay : TransparentWidget {
 
 };
 
-struct EDSAROSDisplay : OpaqueWidget {
+struct EDSAROSDisplay : SampleZoomScreen {
 	EDSAROS *module;
-	float width = 125.0f;      // the screen's size: setBox makes them the box's
-	float height = 60.0f;
-	float zoomWidth = 125.0f;
-	float zoomLeftAnchor = 0.0f;
-	int refIdx = 0;
-	float refX = 0.0f;
 
-	EDSAROSDisplay() {
-
-	}
+	// 125 x 60 until setBox makes the screen the box's size
+	EDSAROSDisplay() : SampleZoomScreen(125.0f, 60.0f) {}
 
 	// the box, the panel's screen, and the size the sample and the envelope are drawn in
 	void setBox(theme::Area a) {
@@ -1039,30 +976,6 @@ struct EDSAROSDisplay : OpaqueWidget {
 		refX = e.pos.x;
 		OpaqueWidget::onButton(e);
 	}
-
-  void onDragStart(const event::DragStart &e) override {
-		APP->window->cursorLock();
-		OpaqueWidget::onDragStart(e);
-	}
-
-  void onDragMove(const event::DragMove &e) override {
-		float zoom = 1.0f;
-		// As in cANARd: drag up zooms in, drag down out, the same step both ways.
-    if (e.mouseDelta.y > 0.0f) {
-      zoom = 1.0f/(((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT)) ? 2.0f : 1.1f);
-    }
-    else if (e.mouseDelta.y < 0.0f) {
-      zoom = ((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT)) ? 2.0f : 1.1f;
-    }
-    zoomWidth = clamp(zoomWidth*zoom,width,zoomWidth*((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT) ? 2.0f : 1.1f));
-    zoomLeftAnchor = clamp(refX - (refX - zoomLeftAnchor)*zoom + e.mouseDelta.x, width - zoomWidth,0.0f);
-		OpaqueWidget::onDragMove(e);
-	}
-
-  void onDragEnd(const event::DragEnd &e) override {
-    APP->window->cursorUnlock();
-    OpaqueWidget::onDragEnd(e);
-  }
 
 	void drawSample(const DrawArgs &args) {
 		std::shared_ptr<EdsarosOverview> o;
@@ -1187,7 +1100,7 @@ struct EDSAROSBidooSmallSnapBlueKnob : BidooSmallSnapBlueKnob {
 };
 
 
-struct EDSAROSWidget : BidooWidget {
+struct EDSAROSWidget : SampleFileWidget<EDSAROS> {
 	EDSAROSWidget(EDSAROS *module) {
 		setModule(module);
 		prepareThemes(asset::plugin(pluginInstance, "res/EDSAROS.svg"));
@@ -1335,37 +1248,11 @@ struct EDSAROSWidget : BidooWidget {
 		addOutput(theme::output<PJ301MPort>(theme::jackAt(3, n, 0, w), module, EDSAROS::OUT));
 	}
 
-  struct EDSAROSItem : MenuItem {
-  	EDSAROS *module;
-  	void onAction(const event::Action &e) override {
-  		// the last folder a sample came from, kept between openings and sessions (plugin.hpp)
-  		std::string dir = sampleDialogDir(module->lastPath);
-  		char *path = osdialog_file(OSDIALOG_OPEN, dir.c_str(), NULL, NULL);
-  		if (path) {
-				rememberSampleFolder(path);
-				module->loadFile(path);
-				free(path);
-			}
-  	}
-  };
-
-  void appendContextMenu(ui::Menu *menu) override {
-    BidooWidget::appendContextMenu(menu);
+	void appendContextMenu(ui::Menu *menu) override {
+		SampleFileWidget<EDSAROS>::appendContextMenu(menu);   // ... and "Load sample"
 		EDSAROS *module = dynamic_cast<EDSAROS*>(this->module);
-		if (!module)
-			return;
-		menu->addChild(new MenuSeparator());
-		menu->addChild(construct<EDSAROSItem>(&MenuItem::text, "Load sample", &EDSAROSItem::module, module));
-		menu->addChild(createBoolPtrMenuItem("Trigger mode (a trigger plays attack and decay, then the release)", "", &module->triggerMode));
-	}
-
-	void onPathDrop(const PathDropEvent& e) override {
-		Widget::onPathDrop(e);
-		EDSAROS *module = dynamic_cast<EDSAROS*>(this->module);
-		if (module && !e.paths.empty()) {
-			rememberSampleFolder(e.paths[0]);
-			module->loadFile(e.paths[0]);
-		}
+		if (module)
+			menu->addChild(createBoolPtrMenuItem("Trigger mode (a trigger plays attack and decay, then the release)", "", &module->triggerMode));
 	}
 };
 

@@ -10,6 +10,9 @@
 // turned the slot's knob. A block may also have
 //   - a probability (it plays on a loop or not, a seeded draw for each loop),
 //   - ratchets (it restarts its slot 2 to 8 times across its length),
+//   - a late start (0 to 50 % of a step after its first step begins; it still ends on its grid),
+//   - a condition (it plays on some passes of the pattern only: 1:2, 3:4, the first pass, FILL...),
+//     tested before its probability,
 //   - a parameter lock: the slot's seven knob targets (P1..P5, frequency, mix) as they were when
 //     the lock was taken, used instead of the knobs while the block plays.
 //
@@ -43,14 +46,77 @@ inline float shapeValue (Shape shape, float level, float t)
 
 constexpr int kLockValues = 7; // the slot's targets: P1..P5, frequency, mix (0..1)
 
+// A block's condition (drum machine trig conditions): 0 always; 1..14 "A:B", the A-th pass of
+// every B (1:2 2:2, 1:4..4:4, 1:8..8:8, counted from the host's bar 0 of the pattern, so the same
+// pass plays wherever the host starts); then the first pass since play started (or the host jumped
+// back), every pass but that one, FILL on, FILL off.
+enum Condition : uint8_t { kAlways = 0, kFirstPass = 15, kNotFirstPass, kFill, kNotFill, kNumConditions };
+
+inline void conditionRatio (int cond, int& a, int& b)
+{
+    a = b = 1;
+    if (cond >= 1 && cond <= 2)        { a = cond;      b = 2; }
+    else if (cond >= 3 && cond <= 6)   { a = cond - 2;  b = 4; }
+    else if (cond >= 7 && cond <= 14)  { a = cond - 6;  b = 8; }
+}
+
+// Does a block of condition `cond` play on pass `loop` (`firstPass`: the first since play started)?
+inline bool conditionPlays (int cond, int64_t loop, bool firstPass, bool fill)
+{
+    switch (cond)
+    {
+        case kAlways:       return true;
+        case kFirstPass:    return firstPass;
+        case kNotFirstPass: return ! firstPass;
+        case kFill:         return fill;
+        case kNotFill:      return ! fill;
+        default:
+        {
+            if (cond < 1 || cond >= kFirstPass)
+                return true;
+            int a, b;
+            conditionRatio (cond, a, b);
+            const int64_t m = ((loop % b) + b) % b; // a pass before bar 0 counts back the same way
+            return m == a - 1;
+        }
+    }
+}
+
+// The swing (0.5 straight .. 0.75): each pair of steps keeps its length, the second starts late.
+// The raw position (steps, straight) of the start of swung step k, and the swung step position at
+// a raw one; an odd last step of the pattern stays straight.
+inline double swungStepStart (int k, double swing, int steps)
+{
+    if (swing <= 0.5 || k >= steps)
+        return (double) jmin (k, steps);
+    if ((k & 1) == 0 || k + 1 > steps)
+        return (double) k;
+    return (double) (k - 1) + 2.0 * swing;
+}
+
+inline double swungStepAt (double x, double swing, int steps)
+{
+    if (swing <= 0.5)
+        return x;
+    const double p = 2.0 * std::floor (x * 0.5);
+    if (p + 2.0 > (double) steps)
+        return x;
+    const double u = x - p, a = 2.0 * swing;
+    return p + (u < a ? u / a : 1.0 + (u - a) / (2.0 - a));
+}
+
 // Everything a block holds besides its steps, kept at its start step.
 struct BlockInfo
 {
     uint8_t level = 100, shape = 0, probability = 100, ratchets = 1;
+    uint8_t offset = 0, condition = kAlways; // the late start (0..50 % of a step), the condition
     bool locked = false;
     float lock[kLockValues] {};
 
-    bool isPlain() const { return level == 100 && shape == 0 && probability == 100 && ratchets == 1 && ! locked; }
+    bool isPlain() const
+    {
+        return level == 100 && shape == 0 && probability == 100 && ratchets == 1 && offset == 0 && condition == kAlways && ! locked;
+    }
 };
 
 class Pattern
@@ -84,6 +150,8 @@ public:
     Shape shapeAt (int lane, int start) const { return (Shape) jmin ((int) Shape::count - 1, (int) shapes[lane][start].load (std::memory_order_relaxed)); }
     float probabilityAt (int lane, int start) const { return (float) probs[lane][start].load (std::memory_order_relaxed) * 0.01f; }
     int ratchetsAt (int lane, int start) const { return jlimit (1, 8, (int) ratchets[lane][start].load (std::memory_order_relaxed)); }
+    float offsetAt (int lane, int start) const { return (float) jmin (50, (int) offsets[lane][start].load (std::memory_order_relaxed)) * 0.01f; } // in steps
+    int conditionAt (int lane, int start) const { return conditions[lane][start].load (std::memory_order_relaxed); }
     bool isLocked (int lane, int start) const { return locked[lane][start].load (std::memory_order_relaxed) != 0; }
     float lockValue (int lane, int start, int k) const { return locks[lane][start][k].load (std::memory_order_relaxed); }
 
@@ -94,6 +162,8 @@ public:
         b.shape = shapes[lane][start].load (std::memory_order_relaxed);
         b.probability = probs[lane][start].load (std::memory_order_relaxed);
         b.ratchets = ratchets[lane][start].load (std::memory_order_relaxed);
+        b.offset = offsets[lane][start].load (std::memory_order_relaxed);
+        b.condition = conditions[lane][start].load (std::memory_order_relaxed);
         b.locked = isLocked (lane, start);
         for (int k = 0; k < kLockValues; ++k)
             b.lock[k] = lockValue (lane, start, k);
@@ -238,6 +308,8 @@ private:
         shapes[lane][step].store (b.shape, std::memory_order_relaxed);
         probs[lane][step].store (b.probability, std::memory_order_relaxed);
         ratchets[lane][step].store (b.ratchets, std::memory_order_relaxed);
+        offsets[lane][step].store ((uint8_t) jmin (50, (int) b.offset), std::memory_order_relaxed);
+        conditions[lane][step].store (b.condition < kNumConditions ? b.condition : (uint8_t) kAlways, std::memory_order_relaxed);
         locked[lane][step].store (b.locked ? 1 : 0, std::memory_order_relaxed);
         for (int k = 0; k < kLockValues; ++k)
             if (b.lock[k] == b.lock[k]) // a NaN lock is ignored: the last value holds (F-1096)
@@ -274,6 +346,7 @@ private:
     std::atomic<uint8_t> cells[kLanes][kMaxSteps];
     std::atomic<uint8_t> levels[kLanes][kMaxSteps], shapes[kLanes][kMaxSteps];
     std::atomic<uint8_t> probs[kLanes][kMaxSteps], ratchets[kLanes][kMaxSteps], locked[kLanes][kMaxSteps];
+    std::atomic<uint8_t> offsets[kLanes][kMaxSteps], conditions[kLanes][kMaxSteps];
     std::atomic<float> locks[kLanes][kMaxSteps][kLockValues];
     std::atomic<int> seed { 1 }, revision { 0 };
 };

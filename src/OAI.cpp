@@ -59,6 +59,10 @@ struct OAI : BidooModule {
 
 	void process(const ProcessArgs &args) override;
 
+	// The menu and a dropped file load the edited channel's slot (SampleFileWidget).
+	std::string getPath() { return bank.path(currentChannel); }
+	void loadFile(const std::string &path) { bank.load(currentChannel, path); }
+
 	// Bypassed: still takes the loaded samples, so the loader never waits.
 	void processBypass(const ProcessArgs &args) override {
 		bank.poll(args.sampleRate);
@@ -119,7 +123,7 @@ void OAI::process(const ProcessArgs &args) {
 	sliceProcess(*this, run, args, [this](int i) { return (const SliceSample *)bank.current[i]; });
 }
 
-struct OAIWidget : BidooWidget {
+struct OAIWidget : SampleFileWidget<OAI> {
 	OAIWidget(OAI *module) {
 		setModule(module);
 		prepareThemes(asset::plugin(pluginInstance, "res/OAI.svg"));
@@ -128,38 +132,6 @@ struct OAIWidget : BidooWidget {
 
 		// The panel of tools/panels/oai.py: the old arrangement, the controls placed with maGma's (src/SliceSampler.hpp)
 		sliceSamplerControls(this, module);
-	}
-
-	struct OAIItem : MenuItem {
-  	OAI *module;
-  	void onAction(const event::Action &e) override {
-  		// the last folder a sample came from, kept between openings and sessions (plugin.hpp)
-  		std::string dir = sampleDialogDir(module->bank.path(module->currentChannel));
-  		char *path = osdialog_file(OSDIALOG_OPEN, dir.c_str(), NULL, NULL);
-  		if (path) {
-				rememberSampleFolder(path);
-				module->bank.load(module->currentChannel, path);
-				free(path);
-			}
-  	}
-  };
-
-	void onPathDrop(const PathDropEvent& e) override {
-		Widget::onPathDrop(e);
-		OAI *module = dynamic_cast<OAI*>(this->module);
-		if (module && !e.paths.empty()) {
-			rememberSampleFolder(e.paths[0]);
-			module->bank.load(module->currentChannel, e.paths[0]);
-		}
-	}
-
-  void appendContextMenu(ui::Menu *menu) override {
-		BidooWidget::appendContextMenu(menu);
-		OAI *module = dynamic_cast<OAI*>(this->module);
-		if (!module)
-			return;
-		menu->addChild(new MenuSeparator());
-		menu->addChild(construct<OAIItem>(&MenuItem::text, "Load sample", &OAIItem::module, module));
 	}
 };
 

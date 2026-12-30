@@ -12,131 +12,88 @@ using namespace std;
 
 namespace rack {
 
+// A Bidoo knob: its face res/ComponentLibrary/<name>.svg and its background
+// <name>-bg.svg, without Rack's shadow.
+template <class K>
+inline void bidooKnobLook(K *knob, const std::string &name) {
+	knob->setSvg(Svg::load(asset::plugin(pluginInstance, "res/ComponentLibrary/" + name + ".svg")));
+	knob->bg->setSvg(Svg::load(asset::plugin(pluginInstance, "res/ComponentLibrary/" + name + "-bg.svg")));
+	knob->shadow->opacity = 0.0f;
+}
+
+// A Bidoo push button: res/ComponentLibrary/<name>_0.svg up, <name>_1.svg
+// held, without Rack's shadow.
+inline void bidooButtonLook(app::SvgSwitch *button, const std::string &name) {
+	button->momentary = true;
+	button->addFrame(APP->window->loadSvg(asset::plugin(pluginInstance, "res/ComponentLibrary/" + name + "_0.svg")));
+	button->addFrame(APP->window->loadSvg(asset::plugin(pluginInstance, "res/ComponentLibrary/" + name + "_1.svg")));
+	button->shadow->opacity = 0.0f;
+}
 
 struct BidooRoundBlackSnapKnob : RoundBlackSnapKnob {
-	BidooRoundBlackSnapKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlackKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlackKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooRoundBlackSnapKnob() { bidooKnobLook(this, "BlackKnobBidoo"); }
 };
 
 struct BidooRoundBlackKnob : RoundBlackKnob {
-	BidooRoundBlackKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlackKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlackKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooRoundBlackKnob() { bidooKnobLook(this, "BlackKnobBidoo"); }
 };
 
 struct BidooBlueKnob : RoundKnob {
-	BidooBlueKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooBlueKnob() { bidooKnobLook(this, "BlueKnobBidoo"); }
 };
 
 struct BidooGreenKnob : RoundKnob {
-	BidooGreenKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/GreenKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/GreenKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooGreenKnob() { bidooKnobLook(this, "GreenKnobBidoo"); }
 };
 
 struct BidooRedKnob : RoundKnob {
-	BidooRedKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/RedKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/RedKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooRedKnob() { bidooKnobLook(this, "RedKnobBidoo"); }
 };
 
 struct BidooHugeRedKnob : RoundKnob {
-	BidooHugeRedKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/HugeRedKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/HugeRedKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooHugeRedKnob() { bidooKnobLook(this, "HugeRedKnobBidoo"); }
 };
 
 struct BidooHugeBlueKnob : RoundKnob {
-	BidooHugeBlueKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/HugeBlueKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/HugeBlueKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooHugeBlueKnob() { bidooKnobLook(this, "HugeBlueKnobBidoo"); }
 };
 
 struct BidooLargeBlueKnob : RoundKnob {
-	BidooLargeBlueKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/LargeBlueKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/LargeBlueKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooLargeBlueKnob() { bidooKnobLook(this, "LargeBlueKnobBidoo"); }
 };
 
 struct BidooSmallBlueKnob : RoundKnob {
-	BidooSmallBlueKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SmallBlueKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SmallBlueKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooSmallBlueKnob() { bidooKnobLook(this, "SmallBlueKnobBidoo"); }
 };
 
 struct BidooSmallSnapBlueKnob : RoundBlackSnapKnob {
-	BidooSmallSnapBlueKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SmallBlueKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SmallBlueKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooSmallSnapBlueKnob() { bidooKnobLook(this, "SmallBlueKnobBidoo"); }
 };
 
 struct BidooBlueSnapKnob : RoundBlackSnapKnob  {
-	BidooBlueSnapKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooBlueSnapKnob() { bidooKnobLook(this, "BlueKnobBidoo"); }
 };
 
 struct BidooBlueSnapTrimpot : Trimpot  {
 	BidooBlueSnapTrimpot() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueTrimpotBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueTrimpotBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
+		bidooKnobLook(this, "BlueTrimpotBidoo");
 		snap = true;
 		smooth = false;
 	}
 };
 
 struct BidooBlueTrimpot : Trimpot {
-	BidooBlueTrimpot() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueTrimpotBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueTrimpotBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooBlueTrimpot() { bidooKnobLook(this, "BlueTrimpotBidoo"); }
 };
 
 struct BlueCKD6 : app::SvgSwitch {
-	BlueCKD6() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueCKD6_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueCKD6_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BlueCKD6() { bidooButtonLook(this, "BlueCKD6"); }
 };
 
 struct BlueBtn : app::SvgSwitch {
 	std::string caption;
 
-	BlueBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/BlueBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BlueBtn() { bidooButtonLook(this, "BlueBtn"); }
 
 	void draw(const DrawArgs &args) override {
 		SvgSwitch::draw(args);
@@ -149,12 +106,7 @@ struct BlueBtn : app::SvgSwitch {
 struct RedBtn : app::SvgSwitch {
 	std::string caption;
 
-	RedBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/RedBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/RedBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	RedBtn() { bidooButtonLook(this, "RedBtn"); }
 
 	void drawLayer(const DrawArgs& args, int layer) override {
 		if (layer == 1) {
@@ -168,92 +120,43 @@ struct RedBtn : app::SvgSwitch {
 };
 
 struct SaveBtn : app::SvgSwitch {
-	SaveBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/SaveBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/SaveBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	SaveBtn() { bidooButtonLook(this, "SaveBtn"); }
 };
 
 struct Rnd2Btn : app::SvgSwitch {
-	Rnd2Btn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/Rnd2Btn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/Rnd2Btn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	Rnd2Btn() { bidooButtonLook(this, "Rnd2Btn"); }
 };
 
 struct MuteBtn : app::SvgSwitch {
-	MuteBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/MuteBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/MuteBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	MuteBtn() { bidooButtonLook(this, "MuteBtn"); }
 };
 
 struct SoloBtn : app::SvgSwitch {
-	SoloBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/SoloBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/SoloBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	SoloBtn() { bidooButtonLook(this, "SoloBtn"); }
 };
 
 struct RndBtn : app::SvgSwitch {
-	RndBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/RndBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/RndBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	RndBtn() { bidooButtonLook(this, "RndBtn"); }
 };
 
 struct LeftBtn : app::SvgSwitch {
-	LeftBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/LeftBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/LeftBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	LeftBtn() { bidooButtonLook(this, "LeftBtn"); }
 };
 
 struct RightBtn : app::SvgSwitch {
-	RightBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/RightBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/RightBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	RightBtn() { bidooButtonLook(this, "RightBtn"); }
 };
 
 struct UpBtn : app::SvgSwitch {
-	UpBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/UpBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/UpBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	UpBtn() { bidooButtonLook(this, "UpBtn"); }
 };
 
 struct DownBtn : app::SvgSwitch {
-	DownBtn() {
-		momentary = true;
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/DownBtn_0.svg")));
-		addFrame(APP->window->loadSvg(asset::plugin(pluginInstance,"res/ComponentLibrary/DownBtn_1.svg")));
-		shadow->opacity = 0.0f;
-	}
+	DownBtn() { bidooButtonLook(this, "DownBtn"); }
 };
 
 struct BidooColoredKnob : RoundKnob {
-	BidooColoredKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/ColoredKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/ColoredKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooColoredKnob() { bidooKnobLook(this, "ColoredKnobBidoo"); }
 
 	// Rack caches the SVG, so every knob shares its shapes: the colour must be set right
 	// before this knob's framebuffer renders (inside draw), not after it (drawLayer)
@@ -272,11 +175,7 @@ struct BidooColoredKnob : RoundKnob {
 };
 
 struct BidooMorphKnob : RoundKnob {
-	BidooMorphKnob() {
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SpiralKnobBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/SpiralKnobBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
-	}
+	BidooMorphKnob() { bidooKnobLook(this, "SpiralKnobBidoo"); }
 };
 
 struct BidooColoredTrimpot : RoundKnob {
@@ -286,9 +185,7 @@ struct BidooColoredTrimpot : RoundKnob {
 	BidooColoredTrimpot() {
 		minAngle = -0.75f*M_PI;
 		maxAngle = 0.75f*M_PI;
-		setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/TrimpotBidoo.svg")));
-		bg->setSvg(Svg::load(asset::plugin(pluginInstance,"res/ComponentLibrary/TrimpotBidoo-bg.svg")));
-		shadow->opacity = 0.0f;
+		bidooKnobLook(this, "TrimpotBidoo");
 
 		if (bg->svg && bg->svg->handle && bg->svg->handle->shapes) {
 			for (NSVGshape *shape = bg->svg->handle->shapes; shape != NULL; shape = shape->next) {

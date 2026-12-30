@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include "SampleFile.hpp"
 #include "dep/waves.hpp"
 #include "SampleRead.hpp"
 #include "dep/bidoo-dsp/bidoo/dsp/core/Trig.h"
@@ -618,3 +619,101 @@ void sliceSamplerControls(ModuleWidget *mw, M *module) {
 	mw->addInput(theme::input<PJ301MPort>(theme::specific(boxCentre(1, 3, theme::kBoxGap), theme::row(0)), module, M::KILL_INPUT));
 	mw->addOutput(theme::output<PJ301MPort>(theme::specific(boxCentre(2, 3, theme::kBoxGap), theme::row(0)), module, M::POLY_OUTPUT));
 }
+
+// POUPRE's and maGma's module: one sample for the 16 channels, their settings and the four preset buttons (8, 16, 32
+// and 64 equal slices). M gives the ids (CHANNEL_PARAM, PRESET_PARAM, SAMPLE_LIGHT, PRESET_LIGHT and the others of
+// sliceConfig) and HAS_FILTER; its constructor calls configSlices().
+template <class M>
+struct SlicePresetModule : BidooModule {
+	SliceBank bank{1};
+	SliceSettings settings[16];
+	SliceVoice voices[16];
+	int currentChannel = 0;
+	dsp::SchmittTrigger presetTriggers[4];
+	SliceRun run;
+	dsp::ClockDivider slow;  // the sample handoff, lights and preset buttons
+
+	M &self() { return static_cast<M &>(*this); }
+
+	void configSlices() {
+		config(M::NUM_PARAMS, M::NUM_INPUTS, M::NUM_OUTPUTS, M::NUM_LIGHTS);
+		slow.setDivision(32);
+		sliceConfig(self());
+		for (int i = 0; i < 4; i++)
+			configButton(M::PRESET_PARAM + i, rack::string::f("Preset: %d slices", 8 << i));
+	}
+
+	// The menu and a dropped file load slot 0 (SampleFileWidget).
+	std::string getPath() { return bank.path(0); }
+	void loadFile(const std::string &path) { bank.load(0, path); }
+
+	void process(const ProcessArgs &args) override {
+		if (slow.process()) {
+			bank.poll(args.sampleRate);
+			bool loaded = bank.current[0] && bank.current[0]->size() > 0;
+			lights[M::SAMPLE_LIGHT].setBrightness(loaded ? 0.0f : 1.0f);
+			lights[M::SAMPLE_LIGHT+1].setBrightness(loaded ? 1.0f : 0.0f);
+			lights[M::SAMPLE_LIGHT+2].setBrightness(0.0f);
+
+			float dt = args.sampleTime * slow.getDivision();
+			for (int i = 0; i < 4; i++) {
+				slicePresetLight(lights[M::PRESET_LIGHT + i], dt);
+				if (presetTriggers[i].process(params[M::PRESET_PARAM + i].getValue())) {
+					slicePreset(settings, i == 0 ? 8 : 16, 8 << i);
+					lights[M::PRESET_LIGHT + i].setBrightness(1.0f);
+					sliceLoadPanel(self(), settings[currentChannel]);
+				}
+			}
+		}
+
+		const SliceSample *smp = bank.current[0];
+		sliceProcess(self(), run, args, [smp](int) { return smp; });
+	}
+
+	// Bypassed: still takes the loaded samples, so the loader never waits.
+	void processBypass(const ProcessArgs &args) override {
+		bank.poll(args.sampleRate);
+		Module::processBypass(args);
+	}
+
+	void onRandomize() override {
+		for (int i = 0; i < 16; i++)
+			settings[i].randomize();
+		sliceLoadPanel(self(), settings[currentChannel]);
+	}
+
+	void onReset() override {
+		for (int i = 0; i < 16; i++)
+			settings[i].reset();
+		currentChannel = 0;
+		sliceLoadPanel(self(), settings[0]);
+	}
+
+	json_t *dataToJson() override {
+		json_t *rootJ = BidooModule::dataToJson();
+		json_object_set_new(rootJ, "lastPath", json_string(bank.path(0).c_str()));
+		json_object_set_new(rootJ, "currentChannel", json_integer(currentChannel));
+		for (int i = 0; i < 16; i++) {
+			json_t *channelJ = settings[i].toJson();
+			json_object_set_new(rootJ, ("channel" + std::to_string(i)).c_str(), channelJ);
+		}
+		return rootJ;
+	}
+
+	void dataFromJson(json_t *rootJ) override {
+		BidooModule::dataFromJson(rootJ);
+		json_t *lastPathJ = json_object_get(rootJ, "lastPath");
+		if (json_is_string(lastPathJ) && json_string_value(lastPathJ)[0])
+			bank.load(0, json_string_value(lastPathJ));
+		else
+			bank.clear(0);   // saved with no sample: not the one loaded before
+		for (int i = 0; i < 16; i++) {
+			json_t *channelJ = json_object_get(rootJ, ("channel" + std::to_string(i)).c_str());
+			settings[i].fromJson(channelJ);
+		}
+		json_t *currentChannelJ = json_object_get(rootJ, "currentChannel");
+		currentChannel = currentChannelJ ? clamp((int)json_integer_value(currentChannelJ), 0, 15) : 0;
+		params[M::CHANNEL_PARAM].setValue(currentChannel);
+		sliceLoadPanel(self(), settings[currentChannel]);
+	}
+};

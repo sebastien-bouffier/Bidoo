@@ -1,3 +1,8 @@
+### v2.7.26 (30/12/2026)
+Improvements
+- cOPIA: bidoo-dsp brought up to date (ffa14d8). The Delay has three more modes (Tape echo, BBD, Diffuse) and a fifth knob, Free (a time of 1 ms to 2 s, Sync at its bottom); the Gate has a fifth knob, Mode (Pattern, Drawn, Level). RAND and MUTATE leave those two knobs where they are and draw the others as before. Saved patches load with their Delay mode, their Delay synced and their Gate on its pattern: same sound, except a synced Delay longer than 2.5 s (1/2 under 48 BPM), which now plays its whole time (it stopped at 2.5 s). About 9 MB more memory per cOPIA at 48 kHz (33 MB at 192 kHz), same CPU.
+- maGma, póUPrè, oAï, eDsaroS, OUAIve, cANARd, EMILE, PRiSME, baR, mINIBar, liMonADe, πlOT: code that neighbouring modules copied from each other now lives in one place: the slice players' module (maGma, póUPrè), loading a sample and its menu and file drop (maGma, póUPrè, oAï, eDsaroS, OUAIve, cANARd), the zoomable sample screen (eDsaroS, OUAIve, cANARd), the drawing screens (EMILE, PRiSME), the two compressors' knobs (baR, mINIBar), the panel knobs and buttons, liMonADe's keypad and πlOT's two move directions. Patches load, save and sound the same.
+
 ### v2.7.25 (29/12/2026)
 Improvements
 - zOù MAï, enCORE, PILOT and rEgIStRE: their sources are laid out in smaller parts (zOù MAï and enCORE's data, engine and panel; their engine's and PILOT's process cut into steps; rEgIStRE's screen, keyboard, mouse and drawing in their own files). Nothing changes on the panel or in the sound. Saved patches and presets load as before.

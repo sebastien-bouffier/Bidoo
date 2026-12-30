@@ -12,6 +12,7 @@
 #include <thread>
 #include "dep/waves.hpp"
 #include "SampleRead.hpp"
+#include "SampleFile.hpp"
 
 using namespace std;
 
@@ -65,7 +66,7 @@ struct OuaiveVoice {
 	}
 };
 
-struct OUAIVE : BidooModule {
+struct OUAIVE : BidooModule, SampleWorker<OUAIVE, true> {
 	enum ParamIds {
 		NB_SLICES_PARAM,
 		TRIG_MODE_PARAM,
@@ -94,7 +95,6 @@ struct OUAIVE : BidooModule {
 		NUM_LIGHTS
 	};
 
-	std::string lastPath;
 	int trigMode = 0; // 0 trig, 1 gate, 2 sliced
 	int sliceLength = 0;
 	int nbSlices = 1;
@@ -121,21 +121,10 @@ struct OUAIVE : BidooModule {
 	std::atomic<OuaiveSample*> pending{nullptr};
 	std::atomic<OuaiveSample*> retired{nullptr};
 
-	// Worker thread: loads the file asked for, at the rate asked for.
-	std::thread worker;
-	std::mutex jobMutex;
-	std::condition_variable jobCv;
-	std::string jobPath;
-	float jobRate = 0.f;
-	bool jobRequested = false;
-	std::atomic<bool> quit{false};
-	std::atomic<float> reloadRate{0.f};  // set by the audio thread when the engine rate changes
-
 	// UI thread: what the display shows, copied by the worker.
 	std::mutex uiMutex;
 	std::shared_ptr<OuaiveSample> uiSample;
 	std::string waveFileName;
-	std::atomic<bool> loading{false};
 
 	OUAIVE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -155,91 +144,46 @@ struct OUAIVE : BidooModule {
 		configOutput(OUTL_OUTPUT, "Left (one channel per voice)");
 		configOutput(OUTR_OUTPUT, "Right (one channel per voice)");
 		configOutput(EOC_OUTPUT, "End of cycle (one channel per voice)");
-		worker = std::thread(&OUAIVE::workerLoop, this);
+		startWorker();
 	}
 
 	~OUAIVE() {
-		{
-			std::lock_guard<std::mutex> lock(jobMutex);
-			quit = true;
-		}
-		jobCv.notify_all();
-		if (worker.joinable())
-			worker.join();
+		stopWorker();
 		delete pending.load();
 		delete retired.load();
 		delete fading;
 		delete sample;
 	}
 
-	float engineRate() {
-		return (APP && APP->engine) ? APP->engine->getSampleRate() : 48000.f;
-	}
-
-	// Any thread but the audio thread.
-	void requestLoad(const std::string &path, float rate) {
+	// Worker thread (SampleWorker): reads the file and hands the sample to the audio thread. No path
+	// (a clear): an empty sample, silence.
+	void decode(const std::string &path, float rate) {
+		OuaiveSample *s = new OuaiveSample();
+		std::string name, ext;
+		int sr = 0;
+		// no path: a clear, the module gets an empty sample (silence)
+		auto buf = path.empty() ? std::make_shared<std::vector<dsp::Frame<2>>>()
+			: std::make_shared<std::vector<dsp::Frame<2>>>(waves::getStereoWav(path, rate, name, ext, s->channels, sr, s->count));
+		s->count = buf->size();
+		s->frames = buf->data();
+		s->buf = buf;
+		s->sampleRate = rate;
+		s->mip.build((const float *)s->frames, s->count);
+		s->buildOverview();
 		{
-			std::lock_guard<std::mutex> lock(jobMutex);
-			jobPath = path;
-			jobRate = rate;
-			jobRequested = true;
+			std::lock_guard<std::mutex> ui(uiMutex);
+			auto shown = std::make_shared<OuaiveSample>();
+			shown->buf = s->buf; // the display reads the frames when zoomed in
+			shown->frames = s->frames;
+			shown->count = s->count;
+			shown->channels = s->channels;
+			std::copy(&s->overviewMin[0][0], &s->overviewMin[0][0] + 2 * OuaiveSample::OVERVIEW, &shown->overviewMin[0][0]);
+			std::copy(&s->overviewMax[0][0], &s->overviewMax[0][0] + 2 * OuaiveSample::OVERVIEW, &shown->overviewMax[0][0]);
+			std::copy(&s->overviewRms[0][0], &s->overviewRms[0][0] + 2 * OuaiveSample::OVERVIEW, &shown->overviewRms[0][0]);
+			uiSample = shown;
+			waveFileName = name;
 		}
-		loading = true;
-		jobCv.notify_all();
-	}
-
-	void workerLoop() {
-		std::unique_lock<std::mutex> lock(jobMutex);
-		while (!quit) {
-			// The audio thread cannot notify without locking: poll for its requests.
-			jobCv.wait_for(lock, std::chrono::milliseconds(50));
-			delete retired.exchange(nullptr, std::memory_order_acq_rel);
-			float rr = reloadRate.exchange(0.f);
-			if (rr > 0.f && !jobRequested && !lastPath.empty()) {
-				jobPath = lastPath;
-				jobRate = rr;
-				jobRequested = true;
-				loading = true;   // the audio thread stops asking while this reload runs
-			}
-			if (!jobRequested || quit)
-				continue;
-			std::string path = jobPath;
-			float rate = jobRate;
-			jobRequested = false;
-			lock.unlock();
-
-			OuaiveSample *s = new OuaiveSample();
-			std::string name, ext;
-			int sr = 0;
-			// no path: a clear, the module gets an empty sample (silence)
-			auto buf = path.empty() ? std::make_shared<std::vector<dsp::Frame<2>>>()
-				: std::make_shared<std::vector<dsp::Frame<2>>>(waves::getStereoWav(path, rate, name, ext, s->channels, sr, s->count));
-			s->count = buf->size();
-			s->frames = buf->data();
-			s->buf = buf;
-			s->sampleRate = rate;
-			s->mip.build((const float *)s->frames, s->count);
-			s->buildOverview();
-			{
-				std::lock_guard<std::mutex> ui(uiMutex);
-				auto shown = std::make_shared<OuaiveSample>();
-				shown->buf = s->buf; // the display reads the frames when zoomed in
-				shown->frames = s->frames;
-				shown->count = s->count;
-				shown->channels = s->channels;
-				std::copy(&s->overviewMin[0][0], &s->overviewMin[0][0] + 2 * OuaiveSample::OVERVIEW, &shown->overviewMin[0][0]);
-				std::copy(&s->overviewMax[0][0], &s->overviewMax[0][0] + 2 * OuaiveSample::OVERVIEW, &shown->overviewMax[0][0]);
-				std::copy(&s->overviewRms[0][0], &s->overviewRms[0][0] + 2 * OuaiveSample::OVERVIEW, &shown->overviewRms[0][0]);
-				uiSample = shown;
-				waveFileName = name;
-			}
-			// Wait until the audio thread has taken the previous one.
-			while (pending.load() && !quit)
-				std::this_thread::sleep_for(std::chrono::milliseconds(5));
-			delete pending.exchange(s, std::memory_order_acq_rel);
-			loading = false;
-			lock.lock();
-		}
+		publish(pending, s);
 	}
 
 	void process(const ProcessArgs &args) override;
@@ -326,11 +270,6 @@ struct OUAIVE : BidooModule {
 		readMode = 0;
 	}
 
-	std::string getPath() {
-		std::lock_guard<std::mutex> lock(jobMutex);
-		return lastPath;
-	}
-
 	// A file the loader can read: a RIFF / RF64 / BW64 / Wave64 WAV or an AIFF / AIFC, from its first bytes (a macOS
 	// "._" companion file or a misnamed one has the extension but not the header)
 	static bool loadable(const std::string &path) {
@@ -378,15 +317,6 @@ struct OUAIVE : BidooModule {
 			}
 			next = ((next + dir) % n + n) % n;
 		}
-	}
-
-	// UI thread: load a file.
-	void loadFile(const std::string &path) {
-		{
-			std::lock_guard<std::mutex> lock(jobMutex);
-			lastPath = path;
-		}
-		requestLoad(path, engineRate());
 	}
 
 	// UI thread: empty the module, through the loader like a load (the worker
@@ -633,15 +563,11 @@ void OUAIVE::playVoice(int c, OuaiveVoice &v, const sampleread::View<2> &view, i
 	out[1] = acc[1];
 }
 
-struct OUAIVEDisplay : OpaqueWidget {
+struct OUAIVEDisplay : SampleZoomScreen {
 	OUAIVE *module;
+
 	// the two waves, 10 px apart, fill the box (setArea)
-	float width = 125.0f;
-	float height = 50.0f;
-	float zoomWidth = 125.0f;
-	float zoomLeftAnchor = 0.0f;
-	int refIdx = 0;
-	float refX = 0.0f;
+	OUAIVEDisplay() : SampleZoomScreen(125.0f, 50.0f) {}
 
 	void setArea(Rect r) {
 		box = r;
@@ -654,29 +580,6 @@ struct OUAIVEDisplay : OpaqueWidget {
 		refX = e.pos.x;
 		OpaqueWidget::onButton(e);
 	}
-
-  void onDragStart(const event::DragStart &e) override {
-		APP->window->cursorLock();
-		OpaqueWidget::onDragStart(e);
-	}
-
-  void onDragMove(const event::DragMove &e) override {
-		float zoom = 1.0f;
-    if (e.mouseDelta.y > 0.0f) {
-      zoom = 1.0f/(((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT)) ? 2.0f : 1.1f);
-    }
-    else if (e.mouseDelta.y < 0.0f) {
-      zoom = ((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT)) ? 2.0f : 1.1f;
-    }
-    zoomWidth = clamp(zoomWidth*zoom,width,zoomWidth*((APP->window->getMods() & RACK_MOD_MASK) == (GLFW_MOD_SHIFT) ? 2.0f : 1.1f));
-    zoomLeftAnchor = clamp(refX - (refX - zoomLeftAnchor)*zoom + e.mouseDelta.x, width - zoomWidth,0.0f);
-		OpaqueWidget::onDragMove(e);
-	}
-
-  void onDragEnd(const event::DragEnd &e) override {
-    APP->window->cursorUnlock();
-    OpaqueWidget::onDragEnd(e);
-  }
 
 	void drawWave(const DrawArgs& args, const OuaiveSample &s, int c, float top, float activeX0, float activeX1) {
 		Rect b = Rect(Vec(zoomLeftAnchor, top), Vec(zoomWidth, height));
@@ -853,7 +756,7 @@ struct OUAIVEFileBar : OpaqueWidget {
 	}
 };
 
-struct OUAIVEWidget : BidooWidget {
+struct OUAIVEWidget : SampleFileWidget<OUAIVE> {
 	OUAIVEWidget(OUAIVE *module) {
 		setModule(module);
 		prepareThemes(asset::plugin(pluginInstance, "res/OUAIVE.svg"));
@@ -926,40 +829,6 @@ struct OUAIVEWidget : BidooWidget {
 		addInput(theme::input<PJ301MPort>(theme::jackAt(1, n, 0, w), module, OUAIVE::POS_INPUT));
 		addOutput(theme::output<PJ301MPort>(theme::jackAt(2, n, 0, w), module, OUAIVE::OUTL_OUTPUT));
 		addOutput(theme::output<PJ301MPort>(theme::jackAt(3, n, 0, w), module, OUAIVE::OUTR_OUTPUT));
-	}
-
-  struct OUAIVEItem : MenuItem {
-  	OUAIVE *module;
-  	void onAction(const event::Action &e) override {
-
-  		// the last folder a sample came from, kept between openings and sessions (plugin.hpp)
-  		std::string dir = sampleDialogDir(module->getPath());
-  		char *path = osdialog_file(OSDIALOG_OPEN, dir.c_str(), NULL, NULL);
-  		if (path) {
-  			rememberSampleFolder(path);
-  			module->loadFile(path);
-  			free(path);
-  		}
-  	}
-  };
-
-  void appendContextMenu(ui::Menu *menu) override {
-		BidooWidget::appendContextMenu(menu);
-		OUAIVE *module = dynamic_cast<OUAIVE*>(this->module);
-		if (!module)
-			return;
-
-		menu->addChild(new MenuSeparator());
-		menu->addChild(construct<OUAIVEItem>(&MenuItem::text, "Load sample", &OUAIVEItem::module, module));
-	}
-
-	void onPathDrop(const PathDropEvent& e) override {
-		Widget::onPathDrop(e);
-		OUAIVE *module = dynamic_cast<OUAIVE*>(this->module);
-		if (module && !e.paths.empty()) {
-			rememberSampleFolder(e.paths[0]);
-			module->loadFile(e.paths[0]);
-		}
 	}
 };
 

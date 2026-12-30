@@ -10,6 +10,7 @@
 #include <thread>
 #include "dep/lodepng/lodepng.h"
 #include "EmileCanvas.hpp"
+#include "StrokeScreen.hpp"
 
 // An image played as sound, read in one of two ways (right-click > Image read as):
 // - Harmonics (a new EMILE): the row under the position is one cycle of a waveform. Its width, cut in bands, gives the
@@ -852,7 +853,7 @@ void EMILE::process(const ProcessArgs &args) {
 	rIdx++;
 }
 
-struct EMILEDisplay : OpaqueWidget {
+struct EMILEDisplay : StrokeScreen<EMILEDisplay> {
 	EMILE *module;
 	const float width = 125.0f;
 	const float height = 130.0f;
@@ -861,8 +862,6 @@ struct EMILEDisplay : OpaqueWidget {
 	// the canvas while drawing: a texture of its size, updated in place
 	int canvasImg = 0, canvasW = 0, canvasH = 0;
 	unsigned canvasRev = ~0u;
-	bool hovering = false;
-	Vec mouse;            // where the brush is, in the display's coordinates
 
 	EMILEDisplay() {
 
@@ -896,14 +895,9 @@ struct EMILEDisplay : OpaqueWidget {
 	}
 
 	// the display's point on the canvas (stretched to the box, as it is shown)
-	void toCanvas(Vec p, float &x, float &y) const {
+	void toStroke(Vec p, float &x, float &y) const {
 		x = p.x / width * module->canvas.width;
 		y = p.y / height * module->canvas.height;
-	}
-
-	// the mouse in the display's coordinates, also while it drags outside
-	Vec mouseHere() {
-		return APP->scene->getMousePos().minus(getAbsoluteOffset(Vec(0, 0))).div(getAbsoluteZoom());
 	}
 
 	void onButton(const ButtonEvent &e) override {
@@ -918,7 +912,7 @@ struct EMILEDisplay : OpaqueWidget {
 			const int tool = module->tool;
 			module->ensureCanvas();
 			float x, y;
-			toCanvas(e.pos, x, y);
+			toStroke(e.pos, x, y);
 			module->beginStroke(x, y, right || tool == EMILE::TOOL_ERASER,
 				tool == EMILE::TOOL_LINE || (shift && tool == EMILE::TOOL_BRUSH), tool == EMILE::TOOL_GRADIENT);
 			mouse = e.pos;
@@ -928,45 +922,11 @@ struct EMILEDisplay : OpaqueWidget {
 		OpaqueWidget::onButton(e);
 	}
 
-	void onDragMove(const DragMoveEvent &e) override {
-		if (module && module->stroking) {
-			mouse = mouseHere();
-			float x, y;
-			toCanvas(mouse, x, y);
-			module->moveStroke(x, y);
-			return;
-		}
-		OpaqueWidget::onDragMove(e);
-	}
-
-	void onDragEnd(const DragEndEvent &e) override {
-		if (module && module->stroking) {
-			module->endStroke();
-			return;
-		}
-		OpaqueWidget::onDragEnd(e);
-	}
-
-	void onHover(const HoverEvent &e) override {
-		OpaqueWidget::onHover(e);
-		hovering = true;
-		mouse = e.pos;
-	}
-
-	void onLeave(const LeaveEvent &e) override {
-		hovering = false;
-		OpaqueWidget::onLeave(e);
-	}
-
 	// in draw mode the wheel over the screen sets the brush size (the menu's sizes); elsewhere it scrolls the rack
 	void onHoverScroll(const HoverScrollEvent &e) override {
 		if (drawing() && e.scrollDelta.y != 0.f) {
 			static const float sizes[6] = {1.f, 2.f, 4.f, 8.f, 16.f, 32.f};
-			int i = 0;
-			while (i < 5 && sizes[i] < module->brushSize)
-				i++;
-			i = clamp(i + (e.scrollDelta.y > 0.f ? 1 : -1), 0, 5);
-			module->brushSize = sizes[i];
+			module->brushSize = nextSize(sizes, 6, module->brushSize, e.scrollDelta.y > 0.f);
 			e.consume(this);
 			return;
 		}

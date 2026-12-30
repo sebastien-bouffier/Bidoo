@@ -20,6 +20,7 @@
 // undo, A/B) through the kit's extra state; as XML in MacrosText.h.
 
 #include "Plain.h"
+#include "EffectDefs.h" // kGateSteps, the Gate's drawn steps
 #include "../../synth/Envelope.h" // Breakpoints, a slot's drawn envelope
 #include <atomic>
 #include <cmath>
@@ -28,10 +29,13 @@ namespace bidoo::dsp::glitch
 {
 constexpr int kNumTargets = 7;   // P1..P5, Frequency, Mix
 constexpr int kTargetFreq = 5, kTargetMix = 6;
-constexpr int kNumMods = 7;      // LFO 1, LFO 2, envelope follower (the slot's); sidechain, random, step (global); drawn (the slot's)
+constexpr int kNumMods = 8;      // LFO 1, LFO 2, envelope follower (the slot's); sidechain, random, step (global); drawn (the slot's); hits (global)
 constexpr int kNumSlotMods = 3;  // the slot's own before the globals
-constexpr int kNumGlobalMods = 3;
-constexpr int kModDrawn = 6;     // the slot's drawn envelope, after the globals so their indices keep their meaning
+constexpr int kNumGlobalMods = 4;
+constexpr int kModDrawn = 6;     // the slot's drawn envelope, after the first globals so their indices keep their meaning
+constexpr int kModHits = 7;      // the hits pulse (F-1545), last: the presets' assignments are stored by index
+// The modulator index of global source g (0 sidechain, 1 random, 2 step, 3 hits).
+constexpr int globalModIndex (int g) { return g < 3 ? kNumSlotMods + g : kModHits; }
 
 enum class Curve : uint8_t { Linear = 0, Log, Exp, Delayed, Stepped, Gap, count };
 
@@ -121,6 +125,34 @@ public:
         touch();
     }
 
+    // The Gate's drawn steps (F-1548): a level 0..1 per step of its 16, in the state like the drawn envelope.
+    // Each step is read alone: a block that reads while a DICE writes hears some old steps and some new, once.
+    float gateStep (int slot, int i) const { return gateSteps[slot][i].load (std::memory_order_relaxed); }
+    void readGateSteps (int slot, float* out) const
+    {
+        for (int i = 0; i < kGateSteps; ++i)
+            out[i] = gateStep (slot, i);
+    }
+    bool gateStepsAreDefault (int slot) const
+    {
+        for (int i = 0; i < kGateSteps; ++i)
+            if (gateStep (slot, i) != defaultGateSteps()[i])
+                return false;
+        return true;
+    }
+    void setGateSteps (int slot, const float* levels)
+    {
+        storeGate (slot, levels);
+        touch();
+    }
+    void setGateStep (int slot, int i, float level)
+    {
+        if (i < 0 || i >= kGateSteps)
+            return;
+        gateSteps[slot][i].store (clampLevel (level), std::memory_order_relaxed);
+        touch();
+    }
+
     float amount (int slot, int target) const { return amounts[slot][target].load (std::memory_order_relaxed); }
     Curve curve (int slot, int target) const { return (Curve) curves[slot][target].load (std::memory_order_relaxed); }
     Polarity polarity (int slot, int target, int mod) const { return (Polarity) assigns[slot][target][mod].load (std::memory_order_relaxed); }
@@ -199,6 +231,7 @@ public:
         for (int s = 0; s < 8; ++s)
         {
             storeDrawn (s, defaultDrawn());
+            storeGate (s, defaultGateSteps());
             for (int t = 0; t < kNumTargets; ++t)
                 clearTarget (s, t);
         }
@@ -207,7 +240,12 @@ public:
     void copyFrom (const Macros& other)
     {
         for (int s = 0; s < 8; ++s)
+        {
             storeDrawn (s, other.drawnPoints (s));
+            float g[kGateSteps];
+            other.readGateSteps (s, g);
+            storeGate (s, g);
+        }
         for (int s = 0; s < 8; ++s)
             for (int t = 0; t < kNumTargets; ++t)
             {
@@ -226,6 +264,13 @@ public:
 
 private:
     void touch() { revision.fetch_add (1); }
+
+    static float clampLevel (float v) { return std::isfinite (v) ? (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)) : 0.0f; }
+    void storeGate (int slot, const float* levels)
+    {
+        for (int i = 0; i < kGateSteps; ++i)
+            gateSteps[slot][i].store (clampLevel (levels[i]), std::memory_order_relaxed);
+    }
 
     void storeDrawn (int slot, bidoo::dsp::Breakpoints b)
     {
@@ -248,6 +293,7 @@ private:
     std::atomic<uint32_t> drawnBegun[8] {}, drawnEnded[8] {}; // writes started and finished (equal: at rest)
     std::atomic<int> drawnCount[8];
     std::atomic<float> drawnX[8][bidoo::dsp::Breakpoints::kMax], drawnY[8][bidoo::dsp::Breakpoints::kMax], drawnC[8][bidoo::dsp::Breakpoints::kMax];
+    std::atomic<float> gateSteps[8][kGateSteps];
     std::atomic<int> revision { 0 };
 };
 } // namespace bidoo::dsp::glitch

@@ -7,6 +7,7 @@
 #include "BidooComponents.hpp"
 #include "PrismeEngine.hpp"
 #include "PrismeBars.hpp"
+#include "StrokeScreen.hpp"
 
 using namespace std;
 
@@ -373,28 +374,23 @@ static constexpr float kKnobNameAbove = 18.f;    // the knobs' names over their 
 // outline, and what the newest voice plays now as yellow ticks, so the envelopes are seen moving; on the formant page,
 // the curve where that note hears it and its harmonics. Left draws, right erases, the wheel sets
 // the brush's width, Shift draws a line.
-struct PrismeScreen : OpaqueWidget {
+struct PrismeScreen : StrokeScreen<PrismeScreen> {
 	PRISME *module = nullptr;
-	bool hovering = false;
-	Vec mouse;
 	static constexpr float kPad = 4.f, kTop = 12.f, kBottom = 4.f;   // the bars' area inside the screen; the top for the page's name
 
 	float barW() const { return (box.size.x - 2.f * kPad) / prisme::kBars; }
 	float plotH() const { return box.size.y - kTop - kBottom; }
 	// the screen's point as a bar index (fractional, bar i centred on i) and a value
-	void toBars(Vec p, float &x, float &y) const {
+	void toStroke(Vec p, float &x, float &y) const {
 		x = clamp((p.x - kPad) / barW() - 0.5f, 0.f, (float)(prisme::kBars - 1));
 		y = clamp(1.f - (p.y - kTop) / plotH(), 0.f, 1.f);
-	}
-	Vec mouseHere() {
-		return APP->scene->getMousePos().minus(getAbsoluteOffset(Vec(0, 0))).div(getAbsoluteZoom());
 	}
 
 	void onButton(const ButtonEvent &e) override {
 		if (module && e.action == GLFW_PRESS && (e.button == GLFW_MOUSE_BUTTON_LEFT || e.button == GLFW_MOUSE_BUTTON_RIGHT)) {
 			const bool shift = (e.mods & RACK_MOD_MASK) == GLFW_MOD_SHIFT;
 			float x, y;
-			toBars(e.pos, x, y);
+			toStroke(e.pos, x, y);
 			module->beginStroke(x, y, e.button == GLFW_MOUSE_BUTTON_RIGHT, module->tool == PRISME::TOOL_LINE || shift);
 			mouse = e.pos;
 			e.consume(this);
@@ -402,39 +398,10 @@ struct PrismeScreen : OpaqueWidget {
 		}
 		OpaqueWidget::onButton(e);
 	}
-	void onDragMove(const DragMoveEvent &e) override {
-		if (module && module->stroking) {
-			mouse = mouseHere();
-			float x, y;
-			toBars(mouse, x, y);
-			module->moveStroke(x, y);
-			return;
-		}
-		OpaqueWidget::onDragMove(e);
-	}
-	void onDragEnd(const DragEndEvent &e) override {
-		if (module && module->stroking) {
-			module->endStroke();
-			return;
-		}
-		OpaqueWidget::onDragEnd(e);
-	}
-	void onHover(const HoverEvent &e) override {
-		OpaqueWidget::onHover(e);
-		hovering = true;
-		mouse = e.pos;
-	}
-	void onLeave(const LeaveEvent &e) override {
-		hovering = false;
-		OpaqueWidget::onLeave(e);
-	}
 	void onHoverScroll(const HoverScrollEvent &e) override {
 		if (module && e.scrollDelta.y != 0.f) {
 			static const float widths[5] = {1.f, 2.f, 4.f, 8.f, 16.f};
-			int i = 0;
-			while (i < 4 && widths[i] < module->brushWidth)
-				i++;
-			module->brushWidth = widths[clamp(i + (e.scrollDelta.y > 0.f ? 1 : -1), 0, 4)];
+			module->brushWidth = nextSize(widths, 5, module->brushWidth, e.scrollDelta.y > 0.f);
 			e.consume(this);
 			return;
 		}

@@ -7,34 +7,57 @@
 
 namespace bidoo::dsp::glitch
 {
-// ---- Delay: synced time, feedback through a tone, ping-pong or a tape that warps ----
+// ---- Delay: synced or free time, feedback through a tone, ping-pong, a tape that warps, or a style ----
 inline void Effect::delay (const float* p, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n)
 {
     const auto fx = Fx::Delay;
     useTail (kDelayTail);
-    const double target = jlimit (16.0, (double) delayMax, lengthBeats (paramDef (fx, 0), p[0]) * c.samplesPerBeat);
-    const float feedback = p[1] * 0.95f;
+    // Free above its bottom: milliseconds instead of the synced Time
+    const double time = p[4] > 0.0f ? (double) rangeValue (paramDef (fx, 4), p[4]) * 0.001 * sr
+                                    : lengthBeats (paramDef (fx, 0), p[0]) * c.samplesPerBeat;
+    // the left / right offset (F-1550): one side repeats later, by up to half the time (1/8 and a dotted 1/8)
+    const double off = jlimit (-0.5, 0.5, (double) delayOffset);
+    const double target = jlimit (16.0, (double) delayMax, off < 0.0 ? time * (1.0 - off) : time);
+    const double targetR = jlimit (16.0, (double) delayMax, off > 0.0 ? time * (1.0 + off) : time);
     const int mode = stepValue (paramDef (fx, 2), p[2]);
+    const int lastMode = delayMode; // (F-1889)
+    delayMode = mode;
+    if (mode >= 3)
+    {
+        delayStyled (mode, lastMode, target, targetR, p[1], rangeValue (paramDef (fx, 3), p[3]), inL, inR, l, r, n);
+        return;
+    }
+    const float feedback = p[1] * 0.95f;
     const float tone = 1.0f - std::exp (-Pi<float>::twoPi * rangeValue (paramDef (fx, 3), p[3]) / (float) sr);
     // a time change glides: quickly, or slowly enough to bend the pitch (Tape)
     const double glide = 1.0 - std::exp (-1.0 / ((mode == 2 ? 0.25 : 0.01) * sr));
     if (delayTime < 0.0)
         delayTime = target;
+    if (delayTimeR < 0.0)
+        delayTimeR = targetR;
     for (int i = 0; i < n; ++i)
     {
         delayTime += glide * (target - delayTime);
         if (std::abs (target - delayTime) < 1.0e-6)
             delayTime = target; // settled: the read's weights stay as they are
+        delayTimeR += glide * (targetR - delayTimeR);
+        if (std::abs (targetR - delayTimeR) < 1.0e-6)
+            delayTimeR = targetR;
         // delayTime after the sample was written: delayTime - 1 behind the newest one.
         // 6-point Lagrange (F-1012): Hermite's high loss compounded on every pass of the feedback.
         // Its weights are worked out again only while the time moves.
-        const double age = delayTime - 1.0;
+        const double age = delayTime - 1.0, ageR = delayTimeR - 1.0;
         if (age != delayReadAge)
         {
             delayRead = FixedRead (age);
             delayReadAge = age;
         }
-        const float dl = delayRead.read (delayLine[0], delayFresh), dr = delayRead.read (delayLine[1], delayFresh);
+        if (ageR != delayReadAgeR)
+        {
+            delayReadR = FixedRead (ageR);
+            delayReadAgeR = ageR;
+        }
+        const float dl = delayRead.read (delayLine[0], delayFresh), dr = delayReadR.read (delayLine[1], delayFresh);
         toneL += tone * (dl - toneL);
         toneR += tone * (dr - toneR);
         const float fbL = mode == 1 ? toneR : toneL, fbR = mode == 1 ? toneL : toneR;
@@ -45,6 +68,122 @@ inline void Effect::delay (const float* p, const Clock& c, const float* inL, con
         l[i] = inL[i] + dl;
         r[i] = inR[i] + dr;
     }
+}
+
+// Tape echo, BBD and Diffuse: stereo, their saturation in the loop (first-order ADAA on the tanh table:
+// what it adds above Nyquist does not fold back, pass after pass), a high pass there so the lows do
+// not pile up, and a feedback that reaches 105 %: near the top the echoes hold at the saturation (a
+// tape echo's runaway). The loop reads half a sample sooner for ADAA's half-sample delay.
+//   Tape echo: the heads' wow (0.55 Hz) and flutter (6.3 Hz) move the read by a share of the time
+//              (the tape's speed), the sides in quadrature; a time change bends the pitch (0.25 s).
+//   BBD:       darker as the time grows (a 4096-stage line's clock: a second low pass at
+//              1024 / seconds, capped by Tone), a slow chorus wobble, a harder drive.
+//   Diffuse:   four allpasses per side in the loop: each repeat smears a little more into a wash.
+// `lastMode`: the mode in the last block, -1 after another effect. On a change the loop's own states keep nothing of
+// the last time this style played (F-1889): the saturation's ADAA starts at the first sample's input (its stale input
+// gave a click: the mean of the tanh between the two), BBD's second low pass from the first one (continuous with a
+// style that had none), Diffuse's allpasses from silence. The high pass starts from nothing after Normal, Ping-pong,
+// Tape or another effect (they had none); from one style to another it keeps running: zeroing it put the loop's low
+// part back into the feedback at once, a step heard one echo later.
+inline void Effect::delayStyled (int mode, int lastMode, double target, double targetR, float fbKnob, float toneHz, const float* inL,
+                                 const float* inR, float* l, float* r, int n)
+{
+    const bool tapeEcho = mode == 3, bbd = mode == 4, diffuse = mode == 5;
+    bool fresh = mode != lastMode;
+    const float feedback = fbKnob * 1.05f;
+    const double glide = 1.0 - std::exp (-1.0 / ((tapeEcho ? 0.25 : bbd ? 0.1 : 0.01) * sr));
+    if (bbd)
+        toneHz = jmin (toneHz, jlimit (800.0f, 20000.0f, (float) (1024.0 * sr / jmax (target, targetR))));
+    const float tone = 1.0f - std::exp (-Pi<float>::twoPi * jmin (toneHz, 0.45f * (float) sr) / (float) sr);
+    const float hp = 1.0f - std::exp (-Pi<float>::twoPi * (tapeEcho ? 60.0f : bbd ? 120.0f : 40.0f) / (float) sr);
+    const float drive = tapeEcho ? 0.9f : bbd ? 1.3f : 0.6f, undrive = 1.0f / drive;
+    const double wowDepth = tapeEcho ? 0.0025 : bbd ? 0.0012 : 0.0, flutterDepth = tapeEcho ? 0.00012 : 0.0;
+    const double wowStep = Pi<double>::twoPi * (bbd ? 0.4 : 0.55) / sr, flutterStep = Pi<double>::twoPi * 6.3 / sr;
+    const double wc = std::cos (wowStep), ws = std::sin (wowStep), fc = std::cos (flutterStep), fs = std::sin (flutterStep);
+    constexpr float kAllpass = 0.55f;
+    const AdaaTanhTable<128> shape;
+    if (delayTime < 0.0)
+        delayTime = target;
+    if (delayTimeR < 0.0)
+        delayTimeR = targetR;
+    const float* ins[2] = { inL, inR };
+    float* outs[2] = { l, r };
+    if (fresh)
+    {
+        if (lastMode < 3)
+            delayHp[0] = delayHp[1] = 0.0f;
+        delayLp2[0] = toneL;
+        delayLp2[1] = toneR;
+        if (diffuse)
+            for (int ch = 0; ch < 2; ++ch) // 15 KB at 48 kHz (60 at 192 kHz), once on a change
+                for (int k = 0; k < kDiffuseStages; ++k)
+                {
+                    std::fill (diffuseBuf[ch][k].begin(), diffuseBuf[ch][k].end(), 0.0f);
+                    diffusePos[ch][k] = 0;
+                }
+    }
+    for (int i = 0; i < n; ++i)
+    {
+        delayTime += glide * (target - delayTime);
+        if (std::abs (target - delayTime) < 1.0e-6)
+            delayTime = target;
+        delayTimeR += glide * (targetR - delayTimeR);
+        if (std::abs (targetR - delayTimeR) < 1.0e-6)
+            delayTimeR = targetR;
+        double mod[2] = { 0.0, 0.0 };
+        if (wowDepth > 0.0)
+        {
+            const double w0 = delayWow[0] * wc - delayWow[1] * ws, w1 = delayWow[1] * wc + delayWow[0] * ws;
+            delayWow[0] = w0;
+            delayWow[1] = w1;
+            const double f0 = delayFlutter[0] * fc - delayFlutter[1] * fs, f1 = delayFlutter[1] * fc + delayFlutter[0] * fs;
+            delayFlutter[0] = f0;
+            delayFlutter[1] = f1;
+            mod[0] = wowDepth * w1 + flutterDepth * f1; // the left head: sines
+            mod[1] = wowDepth * w0 + flutterDepth * f0; // the right one: cosines
+        }
+        float wet[2];
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const double age = jlimit (0.0, (double) delayMax - 1.0, (ch == 0 ? delayTime : delayTimeR) * (1.0 + mod[ch]) - 1.5);
+            const FixedRead head (age);
+            const float d = head.read (delayLine[ch], delayFresh);
+            wet[ch] = d;
+            float& lp = ch == 0 ? toneL : toneR;
+            lp += tone * (d - lp);
+            float x = lp;
+            if (bbd)
+                x = delayLp2[ch] += tone * (x - delayLp2[ch]);
+            delayHp[ch] += hp * (x - delayHp[ch]);
+            x -= delayHp[ch];
+            if (diffuse)
+                for (int k = 0; k < kDiffuseStages; ++k)
+                {
+                    float* b = diffuseBuf[ch][k].data();
+                    int& pos = diffusePos[ch][k];
+                    const float z = b[pos], v = x + kAllpass * z;
+                    b[pos] = v;
+                    x = z - kAllpass * v;
+                    if (++pos == diffuseLen[ch][k])
+                        pos = 0;
+                }
+            const float w = ins[ch][i] + x * feedback;
+            if (fresh)
+                delayAdaa[ch].startAt ((double) (w * drive)); // its first output: the curve itself
+            delayLine[ch].push ((float) adaa<1> (delayAdaa[ch], (double) (w * drive), shape) * undrive);
+        }
+        fresh = false;
+        delayPushed();
+        for (int ch = 0; ch < 2; ++ch)
+            outs[ch][i] = ins[ch][i] + wet[ch];
+    }
+    // the phasors back on the unit circle (rounding would let them grow or shrink)
+    const double wn = 1.0 / std::sqrt (delayWow[0] * delayWow[0] + delayWow[1] * delayWow[1]);
+    const double fn = 1.0 / std::sqrt (delayFlutter[0] * delayFlutter[0] + delayFlutter[1] * delayFlutter[1]);
+    delayWow[0] *= wn;
+    delayWow[1] *= wn;
+    delayFlutter[0] *= fn;
+    delayFlutter[1] *= fn;
 }
 
 // ---- Filter: resonant low / high / band pass, notch, or a comb tuned to the cutoff ----
