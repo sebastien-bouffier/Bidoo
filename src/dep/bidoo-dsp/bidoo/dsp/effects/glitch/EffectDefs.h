@@ -21,13 +21,14 @@ constexpr int kNumEffectParams = 5;
 enum class Fx { Off = 0, Repeat, Reverser, Slicer, Gate, Tape, Grain, Crush, Drive, Ring, Delay, Filter, Reverb,
                 Flanger, Phaser, Vowel, Reactor, Tonalizer, Vocoder, Spectral, FilterPattern,
                 Texture, CrossMod, Resonator, Modal, Stretch, Varispeed, Pitch,
-                Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt, count }; // the last seven: SpectralFx
+                Freeze, Smear, Scatter, Spread, Twist, Cascade, Corrupt, // these seven: SpectralFx
+                Crystal, count };
 
 inline const char* const kEffectNames[] = { "Off", "Repeat", "Reverser", "Slicer", "Gate", "Tape", "Grain",
                                             "Crush", "Drive", "Ring", "Delay", "Filter", "Reverb",
                                             "Flanger", "Phaser", "Vowel", "Reactor", "Tonalizer", "Vocoder", "Spectral",
                                             "Filter Pattern", "Texture", "Cross Mod", "Resonator", "Modal", "Stretch", "Varispeed", "Pitch",
-                                            "Freeze", "Smear", "Scatter", "Spread", "Twist", "Cascade", "Corrupt" };
+                                            "Freeze", "Smear", "Scatter", "Spread", "Twist", "Cascade", "Corrupt", "Crystal" };
 static_assert (std::size (kEffectNames) == (size_t) Fx::count);
 
 // ---- musical lengths, longest first ----------------------------------------------------------
@@ -55,6 +56,26 @@ inline const std::array<const char*, 12>& gatePatterns()
     return p;
 }
 
+// The gate's drawn pattern (F-1548): 16 steps, each a level 0..1, kept with the slot (Macros::gateSteps), and
+// its Level mode's settings. Both reach the effect through SlotSettings::gate.
+constexpr int kGateSteps = 16;
+inline const float* defaultGateSteps()
+{
+    static const float s[kGateSteps] = { 1.0f, 0.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 0.25f,
+                                         1.0f, 0.0f, 0.5f, 0.0f, 1.0f, 0.25f, 0.75f, 0.5f };
+    return s;
+}
+
+struct GateSettings
+{
+    float steps[kGateSteps] { 1.0f, 0.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 0.25f, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f, 0.25f, 0.75f, 0.5f };
+    float threshold = 0.063f;   // Level: the detector's level (linear) that opens it
+    float holdMs = 50.0f;       // Level: how long it stays open after the level falls below
+    float releaseMs = 120.0f;   // Level: its fall to the floor
+    float hpHz = 80.0f;         // Level: the detector's high pass (the kick's body does not hold it open)
+    int source = 0;             // Level: 0 the slot's input, 1 the side chain
+};
+
 // ---- what each effect parameter means -------------------------------------------------------
 enum class Kind { Unused, Length, Percent, Semitones, Choice, Count, Range };
 
@@ -71,7 +92,17 @@ struct ParamDef
     bool logScale = false;
     const char* unit = "";
     int decimals = 0;
+    // Range: what the knob's bottom means instead of minV, shown as this text (Delay's Free: Sync, the
+    // synced Time plays). RAND and MUTATE leave such a knob where it is.
+    const char* offText = nullptr;
+    // A choice RAND and MUTATE leave where it is (the gate's Mode: a drawn pattern or a level gate is a decision).
+    bool keepOnRandom = false;
 };
+
+// What RAND and MUTATE may move.
+inline bool randomizable (const ParamDef& d) { return d.kind != Kind::Unused && d.offText == nullptr && ! d.keepOnRandom; }
+
+inline const char* const kGateModes[] = { "Pattern", "Drawn", "Level" };
 
 inline const char* const kReverseModes[] = { "Reverse", "Ping-pong" };
 inline const char* const kTapeModes[] = { "Stop", "Start", "Stop + start", "Scratch" };
@@ -79,7 +110,7 @@ inline const char* const kGrainModes[] = { "Freeze", "Follow", "Reverse" };
 inline const char* const kCrushModes[] = { "Signed", "Unsigned" };
 inline const char* const kDriveModes[] = { "Razor", "Shape", "Fold", "Shift", "Warm", "Tube", "Tri fold", "Degrade" };
 inline const char* const kRingWaves[] = { "Sine", "Triangle", "Square", "Saw" };
-inline const char* const kDelayModes[] = { "Normal", "Ping-pong", "Tape" };
+inline const char* const kDelayModes[] = { "Normal", "Ping-pong", "Tape", "Tape echo", "BBD", "Diffuse" };
 inline const char* const kFilterModes[] = { "Low pass", "High pass", "Band pass", "Notch", "Comb",
                                            "HP+LP 12", "HP+LP 24", "Comb minus", "Formant A", "Formant B" };
 inline const char* const kOffOn[] = { "Off", "On" };
@@ -179,7 +210,8 @@ inline const ParamDef& paramDef (Fx fx, int k)
                                    percent ("Repeat", 0.25f), percent ("Reverse", 0.15f) };
         // Gate: a 16-step pattern on the grid
         ParamDef pat; pat.name = "Pattern"; pat.kind = Kind::Count; pat.lo = 1; pat.hi = (int) gatePatterns().size(); pat.def = 0.0f;
-        d[(size_t) Fx::Gate] = { length ("Rate", "1/16", 3, 9), pat, percent ("Smooth", 0.2f), percent ("Depth", 1.0f), {} };
+        d[(size_t) Fx::Gate] = { length ("Rate", "1/16", 3, 9), pat, percent ("Smooth", 0.2f), percent ("Depth", 1.0f), [&] {
+            auto m = choice ("Mode", kGateModes, 3, 0); m.keepOnRandom = true; return m; } () };
 
         // Tape & Vinyl: the tape slows to a stop, speeds up from one, or scratches back and forth
         d[(size_t) Fx::Tape] = { choice ("Mode", kTapeModes, 4, 0), length ("Time", "1/4", 0, 7), percent ("Curve", 0.5f),
@@ -196,9 +228,12 @@ inline const ParamDef& paramDef (Fx fx, int k)
         // Ring: a ring modulator, its oscillator spread across the sides
         d[(size_t) Fx::Ring] = { range ("Freq", 20.0f, 5000.0f, 440.0f, true, " Hz", 0), choice ("Wave", kRingWaves, 4, 0),
                                  percent ("Spread", 0.0f), {}, {} };
-        // Delay: synced, with feedback, ping-pong or a tape that warps when the time changes
-        d[(size_t) Fx::Delay] = { length ("Time", "1/8", 1, 9), percent ("Feedback", 0.45f), choice ("Mode", kDelayModes, 3, 0),
-                                  range ("Tone", 500.0f, 20000.0f, 6000.0f, true, " Hz", 0), {} };
+        // Delay: synced or free, with feedback, ping-pong, a tape that warps when the time changes, or a
+        // style with its saturation in the loop (Tape echo, BBD, Diffuse)
+        ParamDef freeTime = range ("Free", 1.0f, 2000.0f, 1.0f, true, " ms", 0);
+        freeTime.offText = "Sync";
+        d[(size_t) Fx::Delay] = { length ("Time", "1/8", 1, 9), percent ("Feedback", 0.45f), choice ("Mode", kDelayModes, 6, 0),
+                                  range ("Tone", 500.0f, 20000.0f, 6000.0f, true, " Hz", 0), freeTime };
         // Filter: a resonant filter, a comb or formants; LP Cut (P4) is read by the two HP+LP types alone
         d[(size_t) Fx::Filter] = { choice ("Type", kFilterModes, 10, 0), range ("Cutoff", 30.0f, 18000.0f, 1200.0f, true, " Hz", 0),
                                    percent ("Reso", 0.3f), range ("LP Cut", 30.0f, 18000.0f, 6000.0f, true, " Hz", 0), {} };
@@ -274,6 +309,10 @@ inline const ParamDef& paramDef (Fx fx, int k)
         d[(size_t) Fx::Cascade][1].def = 7.0f / 24.0f; // -5 semitones
         // Corrupt: the damage of a poor codec and a poor line
         d[(size_t) Fx::Corrupt] = { percent ("Crush", 0.5f), percent ("Holes", 0.35f), percent ("Loss", 0.2f), length ("Rate", "1/16", 2, 9), {} };
+        // Crystal: reversed, transposed grain echoes fed back, each pass pitched again (a shimmer)
+        d[(size_t) Fx::Crystal] = { semis ("Pitch", 12), range ("Splice", 20.0f, 500.0f, 120.0f, true, " ms", 0), length ("Delay", "1/8", 2, 9),
+                                    percent ("Feedback", 0.5f), percent ("Reverse", 1.0f) };
+        d[(size_t) Fx::Crystal][0].def = 1.0f; // +12 semitones
         return d;
     }();
     if (fx <= Fx::Off || fx >= Fx::count || k < 0 || k >= kNumEffectParams)

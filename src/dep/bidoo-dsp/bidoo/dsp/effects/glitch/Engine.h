@@ -16,6 +16,7 @@
 #include "Macros.h"
 #include "../../core/Math.h"
 #include "../../core/Smoothing.h"
+#include "../../dynamics/HitDetector.h"
 #include "../../synth/ModPolarity.h"
 #include "../../synth/Envelope.h"
 #include <algorithm>
@@ -49,6 +50,15 @@ struct GlobalSettings
     float randomSmooth = 0.0f, randomDepth = 0.5f;                   // ...glided over this part of it
     int stepMode = 0;                                                // step index over the pattern, the bar or the beat
     float stepDepth = 0.5f;
+    // Hits (F-1545): attacks of the side chain (the input without one) start a pulse, one in `hitDivider` of
+    // them; attacks of the input anchor Repeat's and Slicer's slices (hitAnchor). Off by default (cOPIA).
+    bool hits = false;                                               // the detectors run
+    float hitThresholdDb = -30.0f;                                   // the band's level an attack must reach
+    int hitBand = 0;                                                 // HitDetector::Band: full, low, mid, high
+    float hitHoldMs = 50.0f;                                         // dead time after a hit
+    int hitDivider = 1;                                              // one hit in n counts (the first one does)
+    float hitReleaseMs = 150.0f, hitDepth = 0.5f;                    // the pulse's fall, its depth
+    bool hitAnchor = false;                                          // a slice whose attack began early starts on it
 };
 
 struct EngineSettings
@@ -60,7 +70,16 @@ struct EngineSettings
     bool gated = false;         // Gate and Latch modes: the pattern runs only while a note has it open
     double quantizeBeats = 0.0; // the grid a scene note waits for (0: at once)
     bool sceneLock = false;     // notes leave the scene alone (they still start and stop)
+    // Scene chaining (F-1546): after followAfter passes of the pattern in this scene (the pass it was entered in
+    // counts as the first), the engine switches to followTo, or to one scene drawn from followDraw (a mask of the
+    // 128 scenes, a seeded draw per pass: the same on every playback) when followTo is -1. 0 passes: no chaining
+    // (cOPIA's default). sceneSerial changes with every switch: a new count starts.
+    int followAfter = 0, followTo = -1;
+    uint32_t followDraw[4] {};
+    uint32_t sceneSerial = 0;
     Pattern* record = nullptr;  // REC: the knobs in control write their moves into this pattern
+    bool keepGestures = false;    // CAPTURE (F-1544): the knobs' moves of the last steps are kept, REC armed or not
+    bool gesturesIgnored = false; // and these steps' are not (the host modulates a knob, the morph plays another pattern)
     int order[kNumSlots] { 0, 1, 2, 3, 4, 5, 6, 7 }; // the slots, in the order the signal goes through them
     bool dynamicFlow = false;   // the slot started last goes first (Turnado's dynamic signal flow)
     GlobalSettings global;
@@ -68,6 +87,8 @@ struct EngineSettings
     bool internalClock = false;
     double tempo = 120.0;
     int beats = 4, divisions = 4;
+    double swing = 0.5;         // 0.5 straight .. 0.75: the second step of each pair starts late
+    bool fill = false;          // FILL: the blocks set to FILL play, those set to NOT FILL rest
     float masterMix = 1.0f, masterPan = 0.0f, masterGain = 1.0f;
     // A second history the capture effects of some slots read instead of the engine's own (cOPIA: the
     // engine runs on a captured loop, and a LIVE slot stutters the live input). The caller writes it
@@ -94,7 +115,10 @@ public:
         sideAttMs = sideRelMs = std::numeric_limits<float>::quiet_NaN(); // NaN: no value equals it, so the first use works them out
         monoRight.assign ((size_t) jmax (1, maxBlock), 0.0f);
         pendingScene = -1;
-        pendingStart = pendingStop = pendingDue = false;
+        pendingStart = pendingStop = pendingDue = pendingFollow = false;
+        followRunning = followEntered = false;
+        followLeft.store (-1);
+        followNext.store (-1);
         activeNote = -1;
         open = false; // patternStart stays: only a start sets it
         history.prepare (sampleRate, 12.0, 2); // half- and quarter-rate copies for readFast
@@ -104,7 +128,13 @@ public:
             slots[s].globals = globalMods;
             slots[s].globalScales = globalScales;
             slots[s].noteTime = &noteTime;
+            slots[s].hitTime = &hitTime;
         }
+        hitsIn.prepare (sampleRate);
+        hitsSide.prepare (sampleRate);
+        hitTime = -1;
+        hitIndex = seenHits = 0;
+        hitsFromSide = false;
         scEnv = randomValue = 0.0f;
         flowWasDynamic = false;
         lastGlobalControl = 0;
@@ -119,10 +149,13 @@ public:
         chosen = -1;
         for (auto& w : laneWasOn)
             w = false;
+        for (auto& d : delayed)
+            d = false;
         for (auto& b : blocks)
             b = {};
         for (auto& rec : recording)
             rec = {};
+        gestures.written.store (0, std::memory_order_release);
         limiterGain = 1.0f;
         limiterRelease = 1.0f - std::exp (-1.0f / (float) (0.12 * sampleRate));
         {
@@ -138,6 +171,7 @@ public:
             g->prepare (sampleRate);
         playStep.store (-1.0f);
         shownStep = -1.0f;
+        clearLive();
     }
 
     // A host's reset (CLAP reset, a VST3 stop): every slot, the history, the internal clock and the
@@ -148,7 +182,10 @@ public:
     void reset()
     {
         pendingScene = -1;
-        pendingStart = pendingStop = pendingDue = false;
+        pendingStart = pendingStop = pendingDue = pendingFollow = false;
+        followRunning = followEntered = false;
+        followLeft.store (-1);
+        followNext.store (-1);
         activeNote = -1;
         open = false;
         history.clear();
@@ -159,6 +196,11 @@ public:
         lastGlobalControl = 0;
         noteTime = -1;
         numNotesDue = 0;
+        hitsIn.reset();
+        hitsSide.reset();
+        hitTime = -1;
+        hitIndex = seenHits = 0;
+        hitsFromSide = false;
         for (auto& g : globalMods)
             g = 0.0f;
         for (auto& g : globalScales)
@@ -168,10 +210,13 @@ public:
         chosen = -1;
         for (auto& w : laneWasOn)
             w = false;
+        for (auto& d : delayed)
+            d = false;
         for (auto& b : blocks)
             b = {};
         for (auto& rec : recording)
             rec = {};
+        gestures.written.store (0, std::memory_order_release);
         limiterGain = 1.0f;
         masterDry.clear();
         masterLatency = masterFrom = masterFadeLeft = 0;
@@ -179,6 +224,7 @@ public:
             g->prepare (sr);
         playStep.store (-1.0f);
         shownStep = -1.0f;
+        clearLive(); // nothing plays: no slot sounds, no play head on a Gate or drawn page (F-1893)
     }
 
     // In place on (l, r), any length. (scL, scR): the sidechain, or null (then the input).
@@ -274,6 +320,7 @@ public:
     {
         const HostPosition host = sanePosition (hostIn);
         scheduleNotes (notes, numNotes, host, scenes.settings());
+        scheduleFollow (host, scenes.settings());
 
         // mono: the engine runs on monoRight's length at most (a host may send more than it said)
         const int maxRun = r != nullptr ? n : (int) monoRight.size();
@@ -294,6 +341,7 @@ public:
                     // now: the scene, then the start or stop
                     if (pendingScene < 0 || scenes.switchTo (pendingScene))
                     {
+                        const bool switched = pendingScene >= 0;
                         pendingScene = -1;
                         if (pendingStart)
                         {
@@ -303,8 +351,13 @@ public:
                         }
                         if (pendingStop)
                             open = false;
-                        pendingStart = pendingStop = pendingDue = false;
+                        pendingStart = pendingStop = pendingDue = pendingFollow = false;
                         scenes.reread (n - done);
+                        if (switched)
+                        {
+                            followEntryLoop = passOf (hostHere, scenes.settings()); // the new scene's first pass
+                            followEntered = true;
+                        }
                     }
                     else
                     {
@@ -336,8 +389,58 @@ public:
     std::atomic<float> liveMod[kNumSlots][kNumMods] {};      // each modulator now, natural range, per slot
     std::atomic<float> liveModScale[kNumSlots][kNumMods] {}; // and its depth
     std::atomic<float> liveLfoPhase[kNumSlots][2] {};     // the LFOs' position in their cycle, 0..1
-    std::atomic<float> liveDrawnPos[kNumSlots] {};        // the drawn envelope's position, 0..1, -1 while not running
-    std::atomic<float> liveGlobal[3] {}; // the sidechain envelope, the random value, the step index (0..1, -1..1, 0..1)
+    // -1 from the start, not 0: a page opened before the first block shows no play head (F-1893)
+    static_assert (kNumSlots == 8, "one -1 per slot below");
+    std::atomic<float> liveDrawnPos[kNumSlots] { -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f }; // the drawn envelope's position, 0..1, -1 while not running
+    std::atomic<int> liveGateStep[kNumSlots] { -1, -1, -1, -1, -1, -1, -1, -1 }; // the Gate's drawn step playing now, -1: none (F-1548)
+    std::atomic<float> liveGlobal[kNumGlobalMods] {}; // the sidechain envelope, the random value, the step index, the hits pulse (0..1, -1..1, 0..1, 0..1)
+    std::atomic<int> followLeft { -1 }; // scene chaining: the passes left before the switch, this one included (-1: none waits)
+    std::atomic<int> followNext { -1 }; // and the scene it goes to
+
+    // CAPTURE (F-1544), from the editor's thread: the knobs' moves of the last `bars` bars played (EngineSettings::
+    // keepGestures) written into `into` as REC would have written them, aligned to the grid of `beats` x `div` steps.
+    // Steps a knob was not in control of are left alone; on a pattern shorter than the window, a later pass writes
+    // over an earlier one. Moves played on another grid (the length or the steps per beat changed since) are not
+    // written. Returns the steps written. The audio thread may go on writing meanwhile: the reader keeps clear
+    // of the entries it may be overwriting, and every field is an atomic.
+    int capture (Pattern& into, int beats, int div, int bars) const
+    {
+        const int steps = jmin (Pattern::kMaxSteps, beats * div);
+        const uint32_t w = gestures.written.load (std::memory_order_acquire);
+        const uint32_t window = (uint32_t) jmax (0, bars) * 4u * (uint32_t) jmax (1, div);
+        const uint32_t avail = std::min ({ w, (uint32_t) (GestureRing::kSize - GestureRing::kSlack), window });
+        constexpr auto rlx = std::memory_order_relaxed;
+        // back from the newest entry while the grid is the one asked for
+        uint32_t n = 0;
+        while (n < avail)
+        {
+            const auto& e = gestures.entries[(w - 1 - n) % GestureRing::kSize];
+            const int step = e.step.load (rlx);
+            if (step < 0 || step >= steps || e.steps.load (rlx) != steps || e.div.load (rlx) != div)
+                break;
+            ++n;
+        }
+        // then forward, oldest first, through REC's own rule
+        Recording r[kNumSlots];
+        int count = 0;
+        for (uint32_t i = n; i > 0; --i)
+        {
+            const auto& e = gestures.entries[(w - i) % GestureRing::kSize];
+            const int step = e.step.load (rlx);
+            for (int s = 0; s < kNumSlots; ++s)
+            {
+                const float knob = e.knob[s].load (rlx);
+                if (knob < 0.0f)
+                    r[s] = {}; // not in control: the step is left as it is
+                else
+                {
+                    recordInto (into, r[s], s, step, knob);
+                    ++count;
+                }
+            }
+        }
+        return count;
+    }
 
 private:
     // The tempo, 20..999 BPM: a NaN tempo is ignored, the last one holds (F-1096).
@@ -369,6 +472,11 @@ private:
             const auto& e = notes[i];
             const double at = ppqAt (e.pos, host, set);
             const double due = grid > 0.0 && running ? std::ceil (at / grid - 1.0e-9) * grid : at;
+            if (pendingFollow && (e.on || (mode == 1 && e.note == activeNote)))
+            {
+                pendingScene = -1; // a note wins over the chain's switch (and its switch starts a new count)
+                pendingDue = pendingFollow = false;
+            }
             if (e.on)
             {
                 if (mode == 2 && open && e.note == activeNote && ! pendingStart)
@@ -398,6 +506,93 @@ private:
         }
     }
 
+    // Scene chaining (F-1546): the switch at the start of the pass that follows followAfter passes in the scene (the
+    // pass it was entered in counts as the first), through the notes' waiting switch (a note's own switch, start or
+    // stop wins). Every new pass counts, a host's loop back, a jump or a Gate / Latch restart included (as one
+    // pass), so a host loop of four passes chained A, A, B, B plays A, A, B, B again; the count starts again on every
+    // switch and when play starts. Called at each block's start, before its notes are played.
+    void scheduleFollow (const HostPosition& host, const EngineSettings& set)
+    {
+        const bool internal = set.internalClock || ! host.valid;
+        const bool running = (internal || host.playing) && (! set.gated || open);
+        const double start = set.gated ? patternStart : 0.0;
+        const double passLength = (double) jmax (1, set.beats);
+        const int64_t loop = passOf (host, set);
+        bool newPass = false;
+        if (! followRunning || set.sceneSerial != followSerial)
+        {
+            // from the pass the engine switched in, when it did (the store's serial tells it at the next block)
+            followLoop = followEntered ? followEntryLoop : loop;
+            followCount = 1;
+            followSerial = set.sceneSerial;
+            dropFollow();
+        }
+        followEntered = false;
+        if (loop != followLoop)
+        {
+            followLoop = loop;
+            followCount = jmin (followCount + 1, 1 << 20);
+            newPass = true;
+        }
+        followRunning = running;
+        const bool draw = (set.followDraw[0] | set.followDraw[1] | set.followDraw[2] | set.followDraw[3]) != 0;
+        if (! running || set.followAfter <= 0 || set.sceneLock || (set.followTo < 0 && ! draw))
+        {
+            dropFollow();
+            followLeft.store (-1, std::memory_order_relaxed);
+            followNext.store (-1, std::memory_order_relaxed);
+            return;
+        }
+        if (pendingDue && ! pendingFollow)
+            return; // a note's switch, start or stop waits
+        // the pass it switches on: this one when it has just begun past the count (or such a switch still waits for
+        // the store), else the next one at the soonest (a count shortened during a pass waits for the pass's end)
+        int64_t at = loop + 1 + std::max (0, set.followAfter - followCount);
+        if (followCount > set.followAfter && (newPass || (pendingFollow && followAt == loop)))
+            at = loop;
+        if (! pendingFollow || at != followAt)
+        {
+            pendingScene = set.followTo >= 0 ? set.followTo : drawScene (set, at);
+            pendingStart = pendingStop = false;
+            pendingPpq = start + (double) at * passLength; // this pass's start is behind: due on the block's first sample
+            pendingDue = pendingFollow = true;
+            followAt = at;
+        }
+        followLeft.store ((int) std::min<int64_t> (std::max<int64_t> (followAt - loop, 0), 1 << 20), std::memory_order_relaxed);
+        followNext.store (pendingScene, std::memory_order_relaxed);
+    }
+
+    // The pass (of the scene's beats) the engine is in at the start of `host`'s block.
+    int64_t passOf (const HostPosition& host, const EngineSettings& set) const
+    {
+        const double start = set.gated ? patternStart : 0.0;
+        const double pass = std::floor ((ppqAt (0, host, set) - start) / (double) jmax (1, set.beats) + 1.0e-9);
+        return (int64_t) std::min (std::max (-1.0e12, pass), 1.0e12); // a NaN reads -1e12: no cast of it
+    }
+
+    void dropFollow()
+    {
+        if (! pendingFollow)
+            return;
+        pendingScene = -1;
+        pendingDue = pendingFollow = false;
+    }
+
+    // One of followDraw's scenes, by a seeded draw for the pass it starts on.
+    static int drawScene (const EngineSettings& set, int64_t pass)
+    {
+        int count = 0;
+        for (int i = 0; i < 128; ++i)
+            count += (int) ((set.followDraw[i >> 5] >> (i & 31)) & 1u);
+        float u = 0.0f, v = 0.0f;
+        draw2 (set.seed, 950, pass, u, v);
+        int k = jmin (count - 1, (int) (u * (float) count));
+        for (int i = 0; i < 128; ++i)
+            if (((set.followDraw[i >> 5] >> (i & 31)) & 1u) != 0 && k-- == 0)
+                return i;
+        return -1;
+    }
+
     // The notes reached by now: the last one is the drawn envelopes' start.
     void takeNotes (int64_t now)
     {
@@ -421,6 +616,7 @@ private:
         float level = 1.0f;
         Shape shape = Shape::Hold;
         int ratchets = 1;
+        float offset = 0.0f; // its late start, in steps
         bool locked = false;
         float lock[kLockValues] {};
     };
@@ -431,6 +627,37 @@ private:
         int first = -1, last = -1;
         float start = 0.0f, peak = 0.0f;
     };
+
+    // CAPTURE's memory (F-1544): one entry per step played, the knobs in control at its start, four bars at eight
+    // steps a beat and room for the writer. Fixed, filled by the audio thread (no allocation, no lock), read by capture.
+    struct GestureRing
+    {
+        static constexpr int kSize = Pattern::kMaxSteps + 16;
+        static constexpr int kSlack = 16;      // the newest entries a reader may meet being written are not read
+        struct Entry
+        {
+            std::atomic<int> step { -1 };      // the step started
+            std::atomic<int> steps { 0 };      // the pattern's length then, in steps
+            std::atomic<int> div { 0 };        // and its steps per beat
+            std::atomic<float> knob[kNumSlots] {}; // each knob at the step's start, -1: not in control
+        };
+        Entry entries[kSize];
+        std::atomic<uint32_t> written { 0 };   // entries written so far (the next one goes at written % kSize)
+    };
+
+    // The step that starts goes into CAPTURE's memory (written last, once the entry is whole).
+    void keepGesture (const EngineSettings& set, int step, int steps, int div)
+    {
+        constexpr auto rlx = std::memory_order_relaxed;
+        const uint32_t w = gestures.written.load (rlx);
+        auto& e = gestures.entries[w % GestureRing::kSize];
+        e.step.store (step, rlx);
+        e.steps.store (steps, rlx);
+        e.div.store (div, rlx);
+        for (int s = 0; s < kNumSlots; ++s)
+            e.knob[s].store (! set.gesturesIgnored && set.slots[s].knobInControl && set.laneOn[s] ? set.slots[s].knob : -1.0f, rlx);
+        gestures.written.store (w + 1, std::memory_order_release);
+    }
 
     void processChunk (float* l, float* r, int n, double origin, int64_t offset, double beatsPerSample, bool running,
                        const EngineSettings& set, const Pattern& pattern, const float* scL, const float* scR)
@@ -448,6 +675,7 @@ private:
             std::copy (set.order, set.order + kNumSlots, flow);
             flowWasDynamic = set.dynamicFlow;
         }
+        sideConnected = scL != nullptr || scR != nullptr; // the Hits source's detector
         const float* sideL = scL != nullptr ? scL : dryL; // no sidechain: the input
         const float* sideR = scR != nullptr ? scR : dryR;
         // the sidechain is the caller's (const): a copy with the bad samples silent, only when it has any
@@ -473,11 +701,12 @@ private:
         for (int i = 0; i < n;)
         {
             const Clock c { history.getWritten(), origin, offset + i, beatsPerSample, samplesPerBeat, beats, playStart };
-            const double stepF = c.posAt (0) * div;
+            const double rawF = c.posAt (0) * div;                         // straight
+            const double stepF = swungStepAt (rawF, set.swing, steps);     // swung (the same at 50 %)
             const int step = jlimit (0, steps - 1, (int) std::floor (stepF + 1.0e-9));
-            const double toNext = ((double) (step + 1) - stepF) / div * samplesPerBeat;
+            const double toNext = (swungStepStart (step + 1, set.swing, steps) - rawF) / div * samplesPerBeat;
             const int toControl = kControl - (int) (c.counter % kControl);
-            const int len = (int) std::min (std::max (1.0, std::ceil (toNext - 1.0e-6)), (double) jmin (toControl, n - i)); // clamped before the cast (F-1096)
+            int len = (int) std::min (std::max (1.0, std::ceil (toNext - 1.0e-6)), (double) jmin (toControl, n - i)); // clamped before the cast (F-1096)
 
             const bool stepChanged = ! running || step != lastStep;
             const bool control = c.counter % kControl == 0 || stepChanged;
@@ -486,6 +715,8 @@ private:
             takeNotes (c.counter);
             if (stepChanged)
             {
+                if (set.keepGestures && running)
+                    keepGesture (set, step, steps, div);
                 // REC: the knobs in control write the step they start
                 if (set.record != nullptr && running)
                     for (int s = 0; s < kNumSlots; ++s)
@@ -497,8 +728,11 @@ private:
                     }
                 // the blocks under the play head, read again when the step changes
                 const auto loop = (int64_t) std::floor ((c.ppqAt (0) - c.patternStart) / beats + 1.0e-9);
+                if (lastStep < 0 || loop < lastLoop)
+                    firstLoop = loop; // play started, or the host jumped back: a first pass again
+                lastLoop = loop;
                 for (int lane = 0; lane < Pattern::kLanes; ++lane)
-                    readBlock (pattern, lane, step, steps, running, loop, set.seed);
+                    readBlock (pattern, lane, step, steps, running, loop, set.seed, loop == firstLoop, set.fill);
                 // a Chance block plays one slot, picked by weight when it starts
                 auto& ch = blocks[Pattern::kChanceLane];
                 if (ch.on && (ch.start || chosen < 0))
@@ -506,6 +740,14 @@ private:
                 if (! ch.on)
                     chosen = -1;
             }
+            // a block starting late: the audio is cut where it starts (the same at every buffer size)
+            for (const auto& b : blocks)
+                if (b.on && b.offset > 0.0f)
+                {
+                    const double due = swungStepStart (b.first, set.swing, steps) + b.offset - rawF;
+                    if (due > 1.0e-9)
+                        len = jmin (len, (int) std::max (1.0, std::ceil (due / div * samplesPerBeat - 1.0e-6)));
+                }
             for (int s = 0; s < kNumSlots; ++s)
             {
                 const auto& ss = set.slots[s];
@@ -524,9 +766,33 @@ private:
                 }
                 else
                 {
-                    on = set.laneOn[s] && b.on;
-                    start = on && stepChanged && b.start;
-                    const float t = (float) ((stepF - b.first) / b.length);
+                    // where the block is: straight, a share of its steps; swung or late, a share of its time
+                    float t;
+                    bool waiting = false;
+                    if (b.on && (b.offset > 0.0f || set.swing > 0.5))
+                    {
+                        const double from = swungStepStart (b.first, set.swing, steps) + b.offset;
+                        const double span = swungStepStart (b.first + b.length, set.swing, steps) - from;
+                        waiting = rawF - from < -1.0e-9;
+                        t = (float) jlimit (0.0, 1.0, (rawF - from) / jmax (1.0e-9, span));
+                    }
+                    else
+                        t = (float) ((stepF - b.first) / b.length);
+                    on = set.laneOn[s] && b.on && ! waiting;
+                    if (b.on && b.offset > 0.0f)
+                    {
+                        // a late start: the block's start waits for its moment
+                        if (stepChanged && b.start)
+                            delayed[s] = true;
+                        start = on && delayed[s];
+                        if (on)
+                            delayed[s] = false;
+                    }
+                    else
+                    {
+                        start = on && stepChanged && b.start;
+                        delayed[s] = false;
+                    }
                     driveTarget = b.on ? shapeValue (b.shape, b.level, t) : 0.0f;
                     if (on && b.ratchets > 1 && control)
                     {
@@ -562,6 +828,18 @@ private:
             lastStep = running ? step : -1;
 
             history.write (l + i, r + i, len);
+            if (set.global.hits)
+            {
+                // the input as it comes (the anchor's), and the side chain when there is one (the source's)
+                hitsIn.set (set.global.hitThresholdDb, set.global.hitBand, set.global.hitHoldMs);
+                hitsIn.process (l + i, r + i, len, c.counter);
+                if (scL != nullptr || scR != nullptr)
+                {
+                    hitsSide.set (set.global.hitThresholdDb, set.global.hitBand, set.global.hitHoldMs);
+                    hitsSide.process (sideL + i, sideR + i, len, c.counter);
+                }
+            }
+            const HitDetector* anchor = set.global.hits && set.global.hitAnchor ? &hitsIn : nullptr;
             // the side chain follower, after the control point: the same at every buffer size. With no side chain it
             // hears the input the first slots hear: it runs with theirs
             bool sideDone = false;
@@ -611,6 +889,7 @@ private:
                     sideDone = true;
                 }
                 const History& source = set.liveHistory != nullptr && set.liveSource[s] ? *set.liveHistory : history;
+                slots[s].setHitLog (&source == &history ? anchor : nullptr); // the input's attacks are this history's
                 slots[s].process (*used[s], set.law, set.seed, source, c, l + i, r + i, len, control, sideL + i, sideR + i);
                 ++position;
             }
@@ -684,6 +963,18 @@ private:
         }
     }
 
+    // What the displays show while nothing plays (prepare, reset): publishDisplay may not run again before a page
+    // is opened (it runs only while one is read), so they are told at once (F-1893)
+    void clearLive() noexcept
+    {
+        for (int s = 0; s < kNumSlots; ++s)
+        {
+            sounding[s].store (false, std::memory_order_relaxed);
+            liveDrawnPos[s].store (-1.0f, std::memory_order_relaxed);
+            liveGateStep[s].store (-1, std::memory_order_relaxed);
+        }
+    }
+
     // The displays, once per process () while one is read (relaxed: each value stands alone)
     void publishDisplay() noexcept
     {
@@ -703,8 +994,9 @@ private:
             for (int m = 0; m < 2; ++m)
                 liveLfoPhase[s][m].store (slots[s].getLfoPhase (m), rlx);
             liveDrawnPos[s].store (slots[s].getDrawnPos(), rlx);
+            liveGateStep[s].store (slots[s].isSounding() ? slots[s].getGateStep() : -1, rlx);
         }
-        for (int k = 0; k < 3; ++k)
+        for (int k = 0; k < kNumGlobalMods; ++k)
             liveGlobal[k].store (globalMods[k], rlx);
     }
 
@@ -733,12 +1025,39 @@ private:
             default: stepIndex = steps > 1 ? (float) step / (float) (steps - 1) : 0.0f; break;                                             // the pattern
         }
 
+        // the hits detected before this control point (the same at every block size), one in hitDivider counted
+        float hitPulse = 0.0f;
+        if (g.hits)
+        {
+            const auto& det = sideConnected ? hitsSide : hitsIn;
+            const bool fromSide = &det == &hitsSide;
+            if (fromSide != hitsFromSide)
+            {
+                hitsFromSide = fromSide; // a side chain came or went: count from its detector's next hit
+                seenHits = det.hits();
+            }
+            seenHits = jmax (seenHits, det.hits() - HitDetector::kLog);
+            for (; seenHits < det.hits(); ++seenHits)
+                if (hitIndex++ % jmax (1, g.hitDivider) == 0)
+                    hitTime = det.hit (seenHits).detected;
+            if (hitTime >= 0)
+                hitPulse = std::exp (-(float) (c.counter - hitTime) / (float) (jmax (1.0f, g.hitReleaseMs) * 0.001 * sr));
+        }
+        else
+        {
+            hitTime = -1; // off: nothing counted, and on again from the next hit
+            hitIndex = 0;
+            seenHits = (sideConnected ? hitsSide : hitsIn).hits();
+        }
+
         globalMods[0] = sc; // natural ranges; the depths scale them after each assignment's UNI / BI
         globalMods[1] = randomValue;
         globalMods[2] = stepIndex;
+        globalMods[3] = hitPulse;
         globalScales[0] = g.scDepth;
         globalScales[1] = g.randomDepth;
         globalScales[2] = g.stepDepth;
+        globalScales[3] = g.hitDepth;
     }
 
     void sideCoefs (const GlobalSettings& g, float& att, float& rel)
@@ -771,7 +1090,7 @@ private:
             scEnv = 0.0f;
     }
 
-    void readBlock (const Pattern& pattern, int lane, int step, int steps, bool running, int64_t loop, int seed)
+    void readBlock (const Pattern& pattern, int lane, int step, int steps, bool running, int64_t loop, int seed, bool firstPass, bool fill)
     {
         auto& b = blocks[lane];
         b.on = running && pattern.isOn (lane, step);
@@ -787,9 +1106,17 @@ private:
         b.level = pattern.levelAt (lane, first);
         b.shape = pattern.shapeAt (lane, first);
         b.ratchets = pattern.ratchetsAt (lane, first);
+        b.offset = pattern.offsetAt (lane, first);
         b.locked = pattern.isLocked (lane, first);
         for (int k = 0; k < kLockValues; ++k)
             b.lock[k] = pattern.lockValue (lane, first, k);
+
+        // its condition first: a pass it sits out draws nothing
+        if (const int cond = pattern.conditionAt (lane, first); cond != kAlways && ! conditionPlays (cond, loop, firstPass, fill))
+        {
+            b.on = b.start = false;
+            return;
+        }
 
         // its probability: a seeded draw for this block on this loop (the same on every playback)
         if (const float prob = pattern.probabilityAt (lane, first); prob < 1.0f)
@@ -804,9 +1131,11 @@ private:
     // REC: the knob of slot `s` at the start of `step`, written into its lane. Above the engage
     // threshold the steps it holds make one block (its level the highest the knob reached, ramping
     // when the knob clearly rose or fell); below, the step is erased.
-    void recordStep (Pattern& into, int s, int step, float knob)
+    void recordStep (Pattern& into, int s, int step, float knob) { recordInto (into, recording[s], s, step, knob); }
+
+    // REC's rule, for REC and for CAPTURE: `r` is the run the knob of slot `s` is writing.
+    static void recordInto (Pattern& into, Recording& r, int s, int step, float knob)
     {
-        auto& r = recording[s];
         if (knob <= Slot::kKnobThreshold)
         {
             into.erase (s, step, step);
@@ -856,13 +1185,19 @@ private:
     bool laneWasOn[kNumSlots] {};
     BlockState blocks[Pattern::kLanes];
     Recording recording[kNumSlots];
+    GestureRing gestures;
     int ratchetSub[kNumSlots] {}, ratchetFirst[kNumSlots] {};
+    bool delayed[kNumSlots] {};            // a late block's start, waiting for its moment
+    int64_t firstLoop = 0, lastLoop = 0;   // the pass play started on (conditions), the last one seen
     SlotSettings locked[kNumSlots];               // a slot's settings with its block's parameter lock
     const SlotSettings* used[kNumSlots] {};       // what each slot plays this piece
     int chosen = -1; // the slot the Chance block under the play head plays
     int flow[kNumSlots] { 0, 1, 2, 3, 4, 5, 6, 7 }; // dynamic flow: the slots, the last started first
     bool flowWasDynamic = false;
-    float globalMods[3] {}, globalScales[3] {}, scEnv = 0.0f, randomValue = 0.0f;
+    float globalMods[kNumGlobalMods] {}, globalScales[kNumGlobalMods] {}, scEnv = 0.0f, randomValue = 0.0f;
+    bidoo::dsp::HitDetector hitsIn, hitsSide; // the input's attacks, the side chain's (F-1545)
+    int64_t hitTime = -1, hitIndex = 0, seenHits = 0; // the last hit counted (detected at), hits seen, counted
+    bool hitsFromSide = false, sideConnected = false;
     int64_t lastGlobalControl = 0;
     float dryL[kChunk] {}, dryR[kChunk] {};
     float sideSafeL[kChunk] {}, sideSafeR[kChunk] {}; // a sidechain block that had NaN or inf in it, cleaned
@@ -879,6 +1214,11 @@ private:
     int activeNote = -1;
     bool open = false;
     double patternStart = 0.0, playStart = 0.0; // where a gated pattern started; where this block's starts
+    // scene chaining: the waiting switch is the chain's; the count's start (the pass, the switch it follows)
+    bool pendingFollow = false, followRunning = false, followEntered = false;
+    int64_t followLoop = 0, followAt = 0, followEntryLoop = 0;
+    int followCount = 0;
+    uint32_t followSerial = 0;
     std::vector<float> monoRight;               // the second side of a mono input
 };
 } // namespace bidoo::dsp::glitch

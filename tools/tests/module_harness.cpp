@@ -3,10 +3,10 @@
 // damaged patch data (each key of the module's data missing, null, of the wrong type, huge or negative, also with the
 // data's switches on), each loaded into a fresh module that then runs. A crash stops the program; its last line names
 // the module and the step. Outputs must stay finite and under 50 V. Some modules have checks of their own (cOPIA's
-// old patches, fREIN's tape).
+// old patches and its RAND/MUTATE, fREIN's tape).
 //
 // Build (MSYS2 MINGW64 or with C:/msys64/mingw64/bin on PATH), from the plugin folder:
-//   g++ -std=c++17 -O1 -I G:/Rack-SDK/include -I G:/Rack-SDK/dep/include tools/tests/module_harness.cpp
+//   g++ -std=c++17 -O1 -D_USE_MATH_DEFINES -I G:/Rack-SDK/include -I G:/Rack-SDK/dep/include tools/tests/module_harness.cpp
 //       -L G:/Rack-SDK -lRack -o <dir>/module_harness.exe
 // Run: python tools/tests/module_harness.py (makes a user folder with the packaged plugin, runs it with Rack Pro's
 // libRack.dll), or by hand:
@@ -451,6 +451,96 @@ static void copiaOldPatch(plugin::Model *model) {
 	drop(b);
 }
 
+static double copiaP(json_t *data, int slot, int k) {
+	json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), 0), "slots");
+	return json_number_value(json_array_get(json_object_get(json_array_get(slots, slot), "p"), k));
+}
+
+static void copiaRun(engine::Module *m, int frames) {
+	engine::Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	for (int i = 0; i < frames; i++) {
+		args.frame = i;
+		m->process(args);
+	}
+}
+
+// A cOPIA patch saved when Delay had three modes ("choiceLists" 2) keeps its mode, and its Delay and Gate play
+// as then (Delay synced, Gate on its pattern: their fifth knob was not there). RAND and MUTATE leave those two
+// knobs alone (Rand draws the same knobs as before they came).
+static void copiaDelayMode(plugin::Model *model) {
+	step("COPIA", "patch saved with three Delay modes");
+	engine::Module *m = fresh(model);
+	json_t *j = m->toJson();
+	json_t *data = json_object_get(j, "data");
+	json_object_set_new(data, "choiceLists", json_integer(2));
+	json_object_set_new(data, "mutateAmount", json_real(1.0));
+	json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), 0), "slots");
+	// slots 0..2: Delay (fx 10), mode Tape (2 of 0..2), Ping-pong (1), between two modes (MORPH, the rescale
+	// is linear); slot 3: Gate (fx 4)
+	const int fx[4] = {10, 10, 10, 4};
+	const double mode[3] = {1.0, 0.5, 0.3}, want[3] = {0.4, 0.2, 0.12};
+	for (int s = 0; s < 4; s++) {
+		json_t *o = json_array_get(slots, s);
+		json_object_set_new(o, "fx", json_integer(fx[s]));
+		if (s < 3)
+			json_array_set_new(json_object_get(o, "p"), 2, json_real(mode[s]));
+		json_array_set_new(json_object_get(o, "p"), 4, json_real(0.7));
+	}
+	engine::Module *b = fresh(model);
+	b->fromJson(j);
+	json_t *after = dataOf(b);
+	for (int s = 0; s < 4; s++) {
+		if (s < 3 && std::fabs(copiaP(after, s, 2) - want[s]) > 1e-6)
+			FAIL("COPIA: old Delay mode of slot %d: %g, expected %g", s + 1, copiaP(after, s, 2), want[s]);
+		if (copiaP(after, s, 4) != 0.0)
+			FAIL("COPIA: old patch, fifth knob of slot %d: %g, expected 0 (%s)", s + 1, copiaP(after, s, 4),
+			     s < 3 ? "Sync" : "Pattern");
+	}
+	// saved again and loaded: today's scale, not rescaled a second time
+	step("COPIA", "patch saved with six Delay modes");
+	engine::Module *c = fresh(model);
+	json_t *again = c->toJson();
+	json_object_set_new(again, "data", json_deep_copy(after));
+	c->fromJson(again);
+	json_t *twice = dataOf(c);
+	for (int s = 0; s < 3; s++)
+		if (copiaP(twice, s, 2) != copiaP(after, s, 2))
+			FAIL("COPIA: Delay mode of slot %d moved on the second load: %g, then %g", s + 1, copiaP(after, s, 2),
+			     copiaP(twice, s, 2));
+	// RAND, then MUTATE (amount 1): the other knobs move, Delay's Free time and Gate's Mode stay
+	const int RAND = 3, MUTATE = 4;
+	copiaRun(c, 256);   // the buttons' triggers start high: released first
+	for (int press : {RAND, MUTATE}) {
+		step("COPIA", press == RAND ? "RAND" : "MUTATE");
+		json_t *before = dataOf(c);
+		c->params[press].setValue(1.f);
+		copiaRun(c, 256);
+		c->params[press].setValue(0.f);
+		copiaRun(c, 256);
+		json_t *now = dataOf(c);
+		bool moved = false;
+		for (int s = 0; s < 4; s++) {
+			moved = moved || copiaP(now, s, 1) != copiaP(before, s, 1);
+			if (copiaP(now, s, 4) != 0.0)
+				FAIL("COPIA: %s drew the fifth knob of slot %d: %g", press == RAND ? "RAND" : "MUTATE", s + 1,
+				     copiaP(now, s, 4));
+		}
+		if (!moved)
+			FAIL("COPIA: %s moved no knob", press == RAND ? "RAND" : "MUTATE");
+		json_decref(now);
+		json_decref(before);
+	}
+	json_decref(twice);
+	json_decref(again);
+	json_decref(after);
+	json_decref(j);
+	drop(m);
+	drop(b);
+	drop(c);
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		std::printf("usage: module_harness <user folder> [model slug ...]\n");
@@ -501,6 +591,8 @@ int main(int argc, char **argv) {
 		roundTrip(model);
 		if (model->slug == "COPIA")
 			copiaOldPatch(model);
+		if (model->slug == "COPIA")
+			copiaDelayMode(model);
 		if (model->slug == "FREIN")
 			freinTape(model);
 		damaged(model);

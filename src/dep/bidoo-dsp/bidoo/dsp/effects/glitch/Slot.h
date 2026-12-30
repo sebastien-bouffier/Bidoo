@@ -36,7 +36,7 @@ struct ModSettings
 // block (or the knob), by a note (Engine::noteOn) or by the slot's input rising over a level.
 struct DrawnSettings
 {
-    enum Trigger { Block = 0, Note = 1, Level = 2 };
+    enum Trigger { Block = 0, Note = 1, Level = 2, Hits = 3 }; // Hits: the engine's attack detector (F-1545)
 
     bidoo::dsp::Breakpoints points; // sanitized by the caller
     double lengthBeats = 4.0;
@@ -48,6 +48,16 @@ struct DrawnSettings
 };
 
 // What one slot's parameters say for the coming block.
+// Someone watching a slot's filter (Mangle's FILTER page, F-1553): handed the slot's wet signal before and after its
+// filter (mono, the mean of the two channels) and the filter's frequency now (Hz, gliding and modulated) and Q, each
+// piece it plays. Nobody watches by default (cOPIA never does): the slot then does what it did, at no cost.
+struct FilterWatch
+{
+    virtual ~FilterWatch() = default;
+    // The audio thread: no allocation, lock or I/O. `n` <= kMaxPiece.
+    virtual void wet (const float* pre, const float* post, int n, float hz, float q) noexcept = 0;
+};
+
 struct SlotSettings
 {
     Fx fx = Fx::Off;
@@ -65,6 +75,9 @@ struct SlotSettings
     float envAttackMs = 5.0f, envReleaseMs = 120.0f, envDepth = 0.0f;
     bool envByDrive = false;
     DrawnSettings drawn;
+    GateSettings gate;          // the Gate's drawn steps and Level settings (F-1548)
+    float delayOffset = 0.0f;   // the Delay's left / right offset (F-1550): -0.5..0.5, how much later one side repeats
+    FilterWatch* watch = nullptr; // F-1553: who watches this slot's filter (none: nobody)
 };
 
 // The dry / wet laws (Turnado's five): the dry and wet gains for a mix of 0..1.
@@ -334,6 +347,10 @@ public:
     const float* globals = nullptr;      // the global sources' values now, natural range (the engine's)
     const float* globalScales = nullptr; // and their depths
     const int64_t* noteTime = nullptr;   // the last note's sample (the history's count), -1 before any
+    const int64_t* hitTime = nullptr;    // the last hit counted (Hits source, divider applied), -1 before any
+    // The input's attacks Repeat and Slicer start a slice on (F-1545), null: on the grid as before
+    void setHitLog (const bidoo::dsp::HitDetector* log) noexcept { effect.hitLog = log; }
+    int getGateStep() const { return effect.drawnGateStep(); } // the Gate's drawn step now, -1 outside Drawn
     float getDrawnPos() const { return drawnPos; } // 0..1 through the drawn envelope, -1 while not running
     float getDrive() const { return playing ? drive : 0.0f; }
     float getTarget (int t) const { return live[t]; }
@@ -362,6 +379,8 @@ public:
             return;
         }
 
+        effect.gateSet = s.gate;
+        effect.delayOffset = s.delayOffset;
         if (control)
         {
             // the drive glides (about 8 ms); the targets follow it and the modulators
@@ -456,6 +475,12 @@ public:
             dryLatency = latency;
         }
 
+        float watchedPre[kMaxPiece];
+        FilterWatch* const watch = s.watch;
+        if (watch != nullptr)
+            for (int i = 0; i < n; ++i)
+                watchedPre[i] = 0.5f * (wl[i] + wr[i]);
+
         if (s.filter > 0)
             for (int i = 0; i < n; ++i)
             {
@@ -463,6 +488,16 @@ public:
                 wl[i] = filter.tick (0, wl[i], s.filter);
                 wr[i] = filter.tick (1, wr[i], s.filter);
             }
+
+        if (watch != nullptr)
+        {
+            float watchedPost[kMaxPiece];
+            for (int i = 0; i < n; ++i)
+                watchedPost[i] = 0.5f * (wl[i] + wr[i]);
+            // the filter's frequency as it plays (gliding to the modulated target); off, where it would be
+            const float hz = s.filter > 0 && freqLog >= 0.0f ? std::exp (freqLog) : freqMap().convertFrom0to1 (live[kTargetFreq]);
+            watch->wet (watchedPre, watchedPost, n, hz, s.q);
+        }
 
         // An effect started afresh while it sounds (Gate's envelope, Tape's head, the grains, the flanger's
         // delay start over) would switch its output in one sample: the step to where it was glides away over
@@ -685,10 +720,10 @@ private:
         }
         mods[2] = env > 1.0e-5f ? jlimit (0.0f, 1.0f, (gainToDecibels (env) + 48.0f) / 48.0f) : 0.0f;
         scales[2] = s.envDepth * (s.envByDrive ? drive : 1.0f);
-        for (int m = kNumSlotMods; m < kNumSlotMods + kNumGlobalMods; ++m)
+        for (int g = 0; g < kNumGlobalMods; ++g)
         {
-            mods[m] = globals != nullptr ? globals[m - kNumSlotMods] : 0.0f;
-            scales[m] = globalScales != nullptr ? globalScales[m - kNumSlotMods] : 0.0f;
+            mods[globalModIndex (g)] = globals != nullptr ? globals[g] : 0.0f;
+            scales[globalModIndex (g)] = globalScales != nullptr ? globalScales[g] : 0.0f;
         }
         computeDrawn (s.drawn, c, mods[kModDrawn], scales[kModDrawn]);
 
@@ -736,6 +771,12 @@ private:
             if (levelTime < 0)
                 return;
             since = c.counter - levelTime;
+        }
+        else if (d.trigger == DrawnSettings::Hits)
+        {
+            if (hitTime == nullptr || *hitTime < 0)
+                return;
+            since = jmax ((int64_t) 0, c.counter - *hitTime);
         }
         const double cycles = (double) since * c.beatsPerSample / jmax (1.0e-6, d.lengthBeats);
         drawnPos = (float) (d.loop ? cycles - std::floor (cycles) : jmin (1.0, cycles));

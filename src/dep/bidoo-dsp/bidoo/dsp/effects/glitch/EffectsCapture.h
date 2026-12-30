@@ -80,7 +80,10 @@ inline void Effect::repeat (const float* p, const History& h, const Clock& c, fl
             segStart = now;
             segLen = jmax (32.0, sliceLen * std::pow (1.0 - (double) shrink, (double) repeatIndex));
             repeatGain *= 1.0f - 0.5f * decay;
-            tap.jump ((double) trigCounter, rate, crossfadeFor (segLen));
+            const int xf = crossfadeFor (segLen);
+            if (repeatIndex == 1) // the slice found once: an attack just before the block starts it
+                repeatFrom = anchorBack ((double) trigCounter, sliceLen, now, xf);
+            tap.jump (repeatFrom, rate, xf);
         }
         tap.read (h, now, l[i], r[i]);
         l[i] *= repeatGain;
@@ -146,12 +149,12 @@ inline void Effect::slicer (const float* p, int seed, int slot, const History& h
             if (u < chance[0])
             {
                 const int back = 1 + jmin (range - 1, (int) (v * (float) range));
-                tap.jump ((double) now - back * len, 1.0, xf);
+                tap.jump (anchorBack ((double) now - back * len, len, now, xf), 1.0, xf);
                 tapLive = false;
             }
             else if (u < chance[0] + chance[1])
             {
-                tap.jump ((double) now - len, 1.0, xf);
+                tap.jump (anchorBack ((double) now - len, len, now, xf), 1.0, xf);
                 tapLive = false;
             }
             else if (u < chance[0] + chance[1] + chance[2])
@@ -169,8 +172,9 @@ inline void Effect::slicer (const float* p, int seed, int slot, const History& h
     }
 }
 
-// ---- Gate: a 16-step pattern, smoothed, with a depth ----
-inline void Effect::gate (const float* p, const Clock& c, const float* inL, const float* inR, float* l, float* r, int n)
+// ---- Gate: a 16-step pattern (fixed or drawn with a level per step) or the input's level, smoothed, with a depth ----
+inline void Effect::gate (const float* p, const Clock& c, const float* inL, const float* inR, const float* scL, const float* scR,
+                          float* l, float* r, int n)
 {
     const auto fx = Fx::Gate;
     const double beats = lengthBeats (paramDef (fx, 0), p[0]);
@@ -178,6 +182,53 @@ inline void Effect::gate (const float* p, const Clock& c, const float* inL, cons
     const float smoothMs = 0.5f + p[2] * p[2] * 30.0f;
     const float coeff = 1.0f - std::exp (-1.0f / (float) (smoothMs * 0.001 * sr));
     const float floorGain = 1.0f - p[3];
+    const int mode = stepValue (paramDef (fx, 4), p[4]);
+    gateStep = -1;
+    if (mode == 1)
+    {
+        // Drawn: each step's level between the floor (0) and full (1)
+        for (int i = 0; i < n; ++i)
+        {
+            const auto step = (int64_t) std::floor (c.posAt (i) / beats + 1.0e-9);
+            gateStep = (int) (((step % kGateSteps) + kGateSteps) % kGateSteps);
+            const float level = jlimit (0.0f, 1.0f, gateSet.steps[(size_t) gateStep]);
+            gateEnv += coeff * (1.0f - p[3] * (1.0f - level) - gateEnv);
+            l[i] = inL[i] * gateEnv;
+            r[i] = inR[i] * gateEnv;
+        }
+        return;
+    }
+    if (mode == 2)
+    {
+        // Level: a peak detector (10 ms fall) on the high-passed input or side chain opens it over the
+        // threshold (it closes 6 dB lower: no chatter), it holds, then falls with the release. It opens
+        // with Smooth's ramp (0.5 ms at least), so a hit is never a click.
+        const bool side = gateSet.source == 1 && scL != nullptr && scR != nullptr;
+        const float* dl = side ? scL : inL;
+        const float* dr = side ? scR : inR;
+        const float thr = jmax (1.0e-5f, gateSet.threshold);
+        const int hold = (int) (jmax (0.0f, gateSet.holdMs) * 0.001 * sr);
+        const float rel = 1.0f - std::exp (-1.0f / (float) (jmax (1.0f, gateSet.releaseMs) * 0.001 * sr));
+        const float hpA = (float) std::exp (-2.0 * Pi<double>::pi * jlimit (5.0, 0.45 * sr, (double) gateSet.hpHz) / sr);
+        const float fall = (float) std::exp (-1.0 / (0.010 * sr));
+        for (int i = 0; i < n; ++i)
+        {
+            const float x = 0.5f * (finiteOrZero (dl[i]) + finiteOrZero (dr[i]));
+            gateHpY = hpA * (gateHpY + x - gateHpX);
+            gateHpX = x;
+            const float a = std::abs (gateHpY);
+            gateDet = a > gateDet ? a : gateDet * fall;
+            if (gateDet > (gateHold > 0 ? thr * 0.5f : thr))
+                gateHold = hold + 1;
+            else if (gateHold > 0)
+                --gateHold;
+            const bool open = gateHold > 0;
+            gateEnv += (open ? coeff : rel) * ((open ? 1.0f : floorGain) - gateEnv);
+            l[i] = inL[i] * gateEnv;
+            r[i] = inR[i] * gateEnv;
+        }
+        return;
+    }
     for (int i = 0; i < n; ++i)
     {
         const auto step = (int64_t) std::floor (c.posAt (i) / beats + 1.0e-9);
