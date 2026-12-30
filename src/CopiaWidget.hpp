@@ -156,7 +156,7 @@ inline void slotMenu(COPIA *m, int s) {
 		[=](size_t i) { e->scenes[e->current.load()].slot[s].filter = (int)i; }));
 	LambdaQuantity *fq = new LambdaQuantity;
 	fq->label = "Filter frequency";
-	fq->def = g::freqMap().convertTo0to1(1000.f);
+	fq->def = copia::kFreqDefault;
 	fq->get = [=]() { return e->scenes[e->current.load()].slot[s].freq.load(); };
 	fq->set = [=](float v) { e->scenes[e->current.load()].slot[s].freq = v; };
 	fq->text = [](float v) { return rack::string::f("%.0f Hz", g::freqMap().convertFrom0to1(v)); };

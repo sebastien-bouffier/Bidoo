@@ -8,6 +8,7 @@ Fixes
 - cOPIA: the Delay's Free knob reads Sync at its bottom, where the Delay plays its synced time; it read 1 ms.
 - cOPIA: a change of the Delay's mode while it echoes no longer clicks: for 20 ms both modes' loops play and crossfade (bidoo-dsp brought up to date, 16e92a9). The Delay sounds as before otherwise, and saved patches load and sound the same.
 - cOPIA: Initialize now puts back each slot's filter frequency and type, its LIVE or LOOP source and its Chance weight, in every scene, as a new module has them; they kept their values. Saved patches load and sound the same.
+- cOPIA: Initialize now gives the rest of what a new module has: every slot unmuted, scene 1 drawn by Rand as a new module draws it (its pattern, seed and knobs; Initialize left it empty) and the other scenes back to a new module's seed. Double-clicking Filter frequency in a slot's menu gives back a new slot's frequency; it gave 1000 Hz. Saved patches load and sound the same.
 - cOPIA, sOUNAiRe, ratEaU, zOù MAï and enCORE: the sliders of their right-click menus are now one slider that frees its value when the menu closes; cOPIA's and sOUNAiRe's were never freed, a little memory lost each time one of their menus opened. Same menus and values.
 
 ### v2.7.25 (29/12/2026)
