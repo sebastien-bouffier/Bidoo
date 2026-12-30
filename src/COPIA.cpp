@@ -153,8 +153,10 @@ struct COPIA : BidooModule {
 			sc.used = false;
 			sc.grid = 2;
 			sc.bars = 1;
-			for (int s = 0; s < copia::kSlots; s++)
+			for (int s = 0; s < copia::kSlots; s++) {
 				sc.slot[s].setEffect(copia::defaultEffect(s));
+				sc.slot[s].resetGate();
+			}
 		}
 		engine.scenes[0].used = true;
 		sceneTarget = 0;
@@ -419,6 +421,15 @@ struct COPIA : BidooModule {
 				json_object_set_new(o, "filter", json_integer(sd.filter.load()));
 				json_object_set_new(o, "live", json_boolean(sd.live.load()));
 				json_object_set_new(o, "weight", json_real(sd.weight.load()));
+				if (sd.gateEdited()) {   // the Gate's drawn steps and threshold; none in the patch: their defaults
+					json_t *gj = json_object();
+					json_t *st = json_array();
+					for (auto &v : sd.gateSteps)
+						json_array_append_new(st, json_real(v.load()));
+					json_object_set_new(gj, "steps", st);
+					json_object_set_new(gj, "threshold", json_real(sd.gateThreshold.load()));
+					json_object_set_new(o, "gate", gj);
+				}
 				json_array_append_new(slots, o);
 			}
 			json_object_set_new(sj, "slots", slots);
@@ -536,6 +547,13 @@ struct COPIA : BidooModule {
 				sd.filter = clamp(intOf(o, "filter", 0), 0, 4);
 				sd.live = boolOf(o, "live", false);
 				sd.weight = (float)std::clamp(realOf(o, "weight", 1.0), 0.0, 1.0);
+				sd.resetGate();
+				if (json_t *gj = json_object_get(o, "gate")) {
+					json_t *st = json_object_get(gj, "steps");
+					for (int i = 0; i < copia::g::kGateSteps && i < (int)json_array_size(st); i++)
+						sd.gateSteps[i] = clamp((float)json_number_value(json_array_get(st, i)), 0.f, 1.f);
+					sd.gateThreshold = (float)std::clamp(realOf(gj, "threshold", sd.gateThreshold.load()), copia::kGateThresholdMin, 1.0);
+				}
 			}
 			if (json_t *lanes = json_object_get(sj, "lanes"))
 				for (int l = 0; l < copia::kLanes; l++) {

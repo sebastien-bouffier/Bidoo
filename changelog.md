@@ -2,6 +2,11 @@
 Improvements
 - cOPIA: bidoo-dsp brought up to date (ffa14d8). The Delay has three more modes (Tape echo, BBD, Diffuse) and a fifth knob, Free (a time of 1 ms to 2 s, Sync at its bottom); the Gate has a fifth knob, Mode (Pattern, Drawn, Level). RAND and MUTATE leave those two knobs where they are and draw the others as before. Saved patches load with their Delay mode, their Delay synced and their Gate on its pattern: same sound, except a synced Delay longer than 2.5 s (1/2 under 48 BPM), which now plays its whole time (it stopped at 2.5 s). About 9 MB more memory per cOPIA at 48 kHz (33 MB at 192 kHz), same CPU.
 - maGma, póUPrè, oAï, eDsaroS, OUAIve, cANARd, EMILE, PRiSME, baR, mINIBar, liMonADe, πlOT: code that neighbouring modules copied from each other now lives in one place: the slice players' module (maGma, póUPrè), loading a sample and its menu and file drop (maGma, póUPrè, oAï, eDsaroS, OUAIve, cANARd), the zoomable sample screen (eDsaroS, OUAIve, cANARd), the drawing screens (EMILE, PRiSME), the two compressors' knobs (baR, mINIBar), the panel knobs and buttons, liMonADe's keypad and πlOT's two move directions. Patches load, save and sound the same.
+- cOPIA: the Gate's Drawn and Level modes can be set in the slot's right-click menu, under its knobs when the slot plays the Gate: Drawn steps, a level for each of the 16 steps (Reset the steps puts back the drawn pattern they start with), and Level threshold, -60 to 0 dB, where 0 dB is a 5 V input (-24 dB by default). Each scene keeps its own, MORPH blends them like the knobs, RAND and MUTATE leave them alone, and a slot keeps them when it changes effect. They are saved in the patch; saved patches load with the same steps and threshold as before and sound the same.
+
+Fixes
+- cOPIA: the Delay's Free knob reads Sync at its bottom, where the Delay plays its synced time; it read 1 ms.
+- cOPIA: a change of the Delay's mode while it echoes no longer clicks: for 20 ms both modes' loops play and crossfade (bidoo-dsp brought up to date, 16e92a9). The Delay sounds as before otherwise, and saved patches load and sound the same.
 
 ### v2.7.25 (29/12/2026)
 Improvements

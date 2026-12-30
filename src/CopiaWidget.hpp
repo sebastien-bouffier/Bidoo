@@ -22,7 +22,11 @@ inline std::string paramText(g::Fx fx, int k, float v) {
 		case g::Kind::Semitones: return rack::string::f("%+d st", g::semitoneValue(d, v));
 		case g::Kind::Choice: return d.choices ? d.choices[g::stepValue(d, v)] : "";
 		case g::Kind::Count: return std::to_string(g::countValue(d, v));
-		case g::Kind::Range: return rack::string::f("%.*f%s", d.decimals, g::rangeValue(d, v), d.unit);
+		case g::Kind::Range:
+			// the knob's bottom plays offText's meaning (Delay's Free: Sync), the effect's own test
+			if (d.offText && !(v > 0.f))
+				return d.offText;
+			return rack::string::f("%.*f%s", d.decimals, g::rangeValue(d, v), d.unit);
 		default: return "";
 	}
 }
@@ -91,6 +95,36 @@ inline ui::Slider *slider(Quantity *q) {
 inline const char *const kFilterNames[] = {"None", "Low pass", "High pass", "Band pass", "Notch"};
 inline const char *const kShapeNames[] = {"Hold", "Ramp up", "Ramp down", "Swell", "Steps"};
 
+// The Gate's settings beside its knobs: the Drawn mode's sixteen steps, the Level mode's threshold
+inline void gateMenu(COPIA *m, int s, Menu *menu) {
+	copia::Engine *e = &m->engine;
+	menu->addChild(createSubmenuItem("Drawn steps", "", [=](Menu *sub) {
+		for (int i = 0; i < g::kGateSteps; i++) {
+			LambdaQuantity *q = new LambdaQuantity;
+			q->label = rack::string::f("Step %d", i + 1);
+			q->def = g::defaultGateSteps()[i];
+			q->get = [=]() { return e->scenes[e->current.load()].slot[s].gateSteps[i].load(); };
+			q->set = [=](float v) { e->scenes[e->current.load()].slot[s].gateSteps[i] = v; };
+			sub->addChild(slider(q));
+		}
+		sub->addChild(createMenuItem("Reset the steps", "", [=]() {
+			for (int i = 0; i < g::kGateSteps; i++)
+				e->scenes[e->current.load()].slot[s].gateSteps[i] = g::defaultGateSteps()[i];
+		}));
+	}));
+	LambdaQuantity *tq = new LambdaQuantity;
+	tq->label = "Level threshold";
+	tq->lo = copia::kGateThresholdDbMin;
+	tq->hi = 0.f;
+	const float thDef = g::GateSettings {}.threshold, dbDef = 20.f * std::log10(thDef);
+	tq->def = dbDef;
+	tq->get = [=]() { return 20.f * std::log10(e->scenes[e->current.load()].slot[s].gateThreshold.load()); };
+	// a reset (double-click) puts back the exact default, so the slot saves no "gate" key again
+	tq->set = [=](float db) { e->scenes[e->current.load()].slot[s].gateThreshold = db == dbDef ? thDef : std::pow(10.f, db / 20.f); };
+	tq->text = [](float db) { return rack::string::f("%.1f dB", db); };
+	menu->addChild(slider(tq));
+}
+
 // The slot's menu (its label on the display): effect, settings, source, filter, Chance weight, lane
 inline void slotMenu(COPIA *m, int s) {
 	Menu *menu = createMenu();
@@ -114,6 +148,8 @@ inline void slotMenu(COPIA *m, int s) {
 		q->k = k;
 		menu->addChild(slider(q));
 	}
+	if (fx == g::Fx::Gate)
+		gateMenu(m, s, menu);
 	menu->addChild(new MenuSeparator);
 	menu->addChild(createIndexSubmenuItem("Capture effects read", {"LOOP: the captured bars", "LIVE: the live input"},
 		[=]() { return (size_t)(e->scenes[e->current.load()].slot[s].live.load() ? 1 : 0); },

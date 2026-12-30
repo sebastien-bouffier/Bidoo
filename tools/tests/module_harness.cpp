@@ -466,6 +466,70 @@ static void copiaRun(engine::Module *m, int frames) {
 	}
 }
 
+// The Gate's drawn steps and Level threshold edited in cOPIA's slot menu come back from the patch; a patch
+// without them (saved before, or never edited) gives bidoo-dsp's defaults, and saves none.
+static json_t *copiaGate(json_t *data, int scene, int slot) {
+	json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), scene), "slots");
+	return json_object_get(json_array_get(slots, slot), "gate");
+}
+
+static void copiaGateSettings(plugin::Model *model) {
+	step("COPIA", "the Gate's drawn steps and threshold in the patch");
+	engine::Module *m = fresh(model);
+	json_t *j = m->toJson();
+	json_t *data = json_object_get(j, "data");
+	for (int sc = 0; sc < 8; sc++)
+		for (int s = 0; s < 8; s++)
+			if (copiaGate(data, sc, s))
+				FAIL("COPIA: a new module saves Gate settings (scene %d, slot %d)", sc + 1, s + 1);
+	// scene 1 slot 4 (the Gate of a new module) and scene 3 slot 1
+	const int where[2][2] = {{0, 3}, {2, 0}};
+	float steps[2][16], thr[2] = {0.01f, 0.5f};
+	for (int w = 0; w < 2; w++) {
+		json_t *gj = json_object(), *st = json_array();
+		for (int i = 0; i < 16; i++) {
+			steps[w][i] = (float)((i * 7 + w * 3) % 16) / 15.f;
+			json_array_append_new(st, json_real(steps[w][i]));
+		}
+		json_object_set_new(gj, "steps", st);
+		json_object_set_new(gj, "threshold", json_real(thr[w]));
+		json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), where[w][0]), "slots");
+		json_object_set_new(json_array_get(slots, where[w][1]), "gate", gj);
+	}
+	engine::Module *b = fresh(model);
+	b->fromJson(j);
+	json_t *after = dataOf(b);
+	for (int w = 0; w < 2; w++) {
+		json_t *gj = copiaGate(after, where[w][0], where[w][1]);
+		if (!gj) {
+			FAIL("COPIA: scene %d slot %d lost its Gate settings", where[w][0] + 1, where[w][1] + 1);
+			continue;
+		}
+		json_t *st = json_object_get(gj, "steps");
+		for (int i = 0; i < 16; i++)
+			if ((float)json_number_value(json_array_get(st, i)) != steps[w][i])
+				FAIL("COPIA: scene %d slot %d, Gate step %d: %g, expected %g", where[w][0] + 1, where[w][1] + 1, i + 1,
+				     json_number_value(json_array_get(st, i)), steps[w][i]);
+		if ((float)json_number_value(json_object_get(gj, "threshold")) != thr[w])
+			FAIL("COPIA: scene %d slot %d, Gate threshold: %g, expected %g", where[w][0] + 1, where[w][1] + 1,
+			     json_number_value(json_object_get(gj, "threshold")), thr[w]);
+	}
+	// a patch without them over the edited module: the defaults again
+	json_t *plain = m->toJson();
+	b->fromJson(plain);
+	json_t *again = dataOf(b);
+	for (int w = 0; w < 2; w++)
+		if (copiaGate(again, where[w][0], where[w][1]))
+			FAIL("COPIA: a patch without Gate settings kept the edited ones (scene %d, slot %d)", where[w][0] + 1,
+			     where[w][1] + 1);
+	json_decref(again);
+	json_decref(plain);
+	json_decref(after);
+	json_decref(j);
+	drop(m);
+	drop(b);
+}
+
 // A cOPIA patch saved when Delay had three modes ("choiceLists" 2) keeps its mode, and its Delay and Gate play
 // as then (Delay synced, Gate on its pattern: their fifth knob was not there). RAND and MUTATE leave those two
 // knobs alone (Rand draws the same knobs as before they came).
@@ -593,6 +657,8 @@ int main(int argc, char **argv) {
 			copiaOldPatch(model);
 		if (model->slug == "COPIA")
 			copiaDelayMode(model);
+		if (model->slug == "COPIA")
+			copiaGateSettings(model);
 		if (model->slug == "FREIN")
 			freinTape(model);
 		damaged(model);
