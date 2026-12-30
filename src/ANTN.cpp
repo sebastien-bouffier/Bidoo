@@ -24,6 +24,14 @@
 #define STB_VORBIS_NO_PULLDATA_API
 #include "dep/stb_vorbis/stb_vorbis.c"
 
+#include "dep/dr_flac/dr_flac.h"
+#include "dep/opus/include/opus_multistream.h"
+#include "antn/Sniff.hpp"
+#include "antn/Ogg.hpp"
+#include "antn/MpegTs.hpp"
+#include "antn/IsoBmff.hpp"
+#include "antn/Hls.hpp"
+
 using namespace std;
 
 // Decoded audio waiting to be played: 3 MB, about 5 s at 48 kHz.
@@ -165,39 +173,36 @@ const size_t DECODE_MIN_BYTES = 16384;
 const size_t DETECT_BYTES = 4096;
 // Give up on a stream that delivers this much without one decoded frame.
 const size_t NOT_SUPPORTED_BYTES = 512 * 1024;
+// The same where the first sample may come later: MPEG-TS, HLS, FLAC (pictures in its header).
+const size_t DEMUX_NOT_SUPPORTED_BYTES = 4 * 1024 * 1024;
+// An MP4 file may keep its index (moov) after the samples.
+const size_t MP4_NOT_SUPPORTED_BYTES = 40 * 1024 * 1024;
 // An Ogg packet larger than this is not audio we can use.
 const size_t OGG_MAX_BUFFER = 1024 * 1024;
+// Bytes kept ahead of the FLAC decoder, so it never reads half a frame.
+const size_t FLAC_MIN_MARGIN = 64 * 1024;
 // Size the panel's top bar is scaled to.
 const size_t PENDING_DISPLAY_BYTES = 256 * 1024;
-const size_t PLAYLIST_MAX_BYTES = 64 * 1024;
+// A live HLS playlist lists many segments.
+const size_t PLAYLIST_MAX_BYTES = 1024 * 1024;
 const int PLAYLIST_MAX_DEPTH = 3;
+// HLS: the largest segment fetched, the segments a live stream starts behind its end,
+// the failures in a row that end it.
+const size_t HLS_SEGMENT_MAX_BYTES = 32 * 1024 * 1024;
+const int HLS_LIVE_SEGMENTS = 3;
+const int HLS_MAX_FAILURES = 5;
 const auto STALL_TIMEOUT = std::chrono::seconds(15);
+const double HLS_STALL_MAX = 90.0; // seconds without a new segment, whatever the target duration says
 
-static std::string lowercase(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return std::tolower(c); });
-  return s;
-}
-
-static std::string trim(const std::string &s) {
-  size_t a = s.find_first_not_of(" \t\r\n");
-  if (a == std::string::npos)
-    return "";
-  size_t b = s.find_last_not_of(" \t\r\n");
-  return s.substr(a, b - a + 1);
-}
-
-static std::string urlExtension(const std::string &url) {
-  std::string path = lowercase(url.substr(0, url.find_first_of("?#")));
-  return rack::system::getExtension(path);
-}
+using antn::lowercase;
+using antn::trim;
+using antn::urlExtension;
+using antn::isAdtsSync;
+using antn::adtsFrameLength;
 
 static bool isPlaylistUrl(const std::string &url) {
   std::string ext = urlExtension(url);
-  return ext == ".pls" || ext == ".m3u";
-}
-
-static bool isHlsUrl(const std::string &url) {
-  return urlExtension(url) == ".m3u8";
+  return ext == ".pls" || ext == ".m3u" || ext == ".m3u8";
 }
 
 static bool isHlsText(const std::string &body) {
@@ -224,34 +229,16 @@ static std::string formatRate(int hz) {
   return buf;
 }
 
-// ADTS header: 12-bit sync and layer 00 (an MP3 header never has layer 00).
-static inline bool isAdtsSync(const uint8_t *p) {
-  return p[0] == 0xFF && (p[1] & 0xF6) == 0xF0;
-}
-
-static inline size_t adtsFrameLength(const uint8_t *p) {
-  return ((size_t)(p[3] & 3) << 11) | ((size_t)p[4] << 3) | (p[5] >> 5);
-}
-
-// Length of the complete Ogg page at p, 0 if more bytes are needed.
-static size_t oggPageLength(const uint8_t *p, size_t n) {
-  if (n < 27)
-    return 0;
-  size_t segs = p[26];
-  if (n < 27 + segs)
-    return 0;
-  size_t len = 27 + segs;
-  for (size_t i = 0; i < segs; i++)
-    len += p[27 + i];
-  return n >= len ? len : 0;
-}
-
 enum StreamKind { KIND_UNDECIDED, KIND_AUDIO, KIND_PLAYLIST, KIND_UNSUPPORTED };
-enum StreamFormat { FMT_MP3, FMT_AAC, FMT_VORBIS };
+// The codec bytes in StreamCtx::pending.
+enum StreamFormat { FMT_MP3, FMT_AAC, FMT_OGG, FMT_FLAC, FMT_WAV };
+// A container read first: its demuxer puts the codec bytes in pending.
+enum StreamDemux { DEMUX_NONE, DEMUX_MP4, DEMUX_TS };
+enum OggCodec { OGG_NONE, OGG_VORBIS, OGG_OPUS, OGG_FLAC };
 
 struct ANTN;
 
-// Everything the worker needs for one transfer. Lives on the worker's stack.
+// Everything the worker needs for one transfer (one HLS session). Lives on the worker's stack.
 struct StreamCtx {
   ANTN *module;
   uint32_t gen;
@@ -262,6 +249,7 @@ struct StreamCtx {
   std::string icyName;
   StreamKind kind = KIND_UNDECIDED;
   StreamFormat format = FMT_MP3;
+  std::string why; // why it is not played
   // playlist body
   std::string text;
   // compressed stream
@@ -269,17 +257,55 @@ struct StreamCtx {
   size_t pos = 0;
   size_t received = 0;
   bool decodedAny = false;
+  // since the decoders last started again (an HLS discontinuity): the limit on undecodable bytes
+  size_t receivedAtRestart = 0;
+  bool decodedSinceRestart = false;
+  // HLS: the segments come one after another into the same context.
+  bool hls = false;
+  // "HLS " or "MP4 " before the codec on the status line
+  std::string labelPrefix;
+  // MP4 or MPEG-TS
+  StreamDemux demux = DEMUX_NONE;
+  antn::Mp4Demuxer mp4;
+  antn::TsDemuxer ts;
+  std::vector<uint8_t> es;
   // MP3
   mp3dec_t mp3d;
   // AAC (ADTS)
   NeAACDecHandle aac = NULL;
   bool aacInit = false;
   int aacErrors = 0;
-  // Ogg Vorbis: whole pages are fed to stb_vorbis from oggBuf.
+  // Ogg: the packets of one logical stream, and its codec
+  antn::OggPackets oggPackets;
+  std::vector<antn::OggPackets::Packet> packets;
+  OggCodec oggCodec = OGG_NONE;
+  uint32_t oggSerial = 0;
+  // Vorbis: whole pages are fed to stb_vorbis from oggBuf.
   stb_vorbis *vorbis = NULL;
   std::vector<uint8_t> oggBuf;
   size_t oggPos = 0;
-  bool oggStarted = false;
+  // Opus
+  OpusMSDecoder *opus = NULL;
+  antn::OpusHead opusHead;
+  int opusSkip = 0;
+  float opusGain = 1.f;
+  bool opusTags = false;
+  // decoded channels (Opus, FLAC) and their gains to stereo
+  std::vector<float> pcm;
+  float gainL[8] = {}, gainR[8] = {};
+  // FLAC, native or from Ogg: dr_flac reads flacBuf through callbacks.
+  drflac *flac = NULL;
+  std::vector<uint8_t> flacBuf;
+  size_t flacPos = 0;      // dr_flac's read position in flacBuf
+  uint64_t flacErased = 0; // bytes dropped from the front of flacBuf
+  size_t flacMargin = FLAC_MIN_MARGIN;
+  std::vector<uint8_t> flacHead; // the header, to open the decoder again
+  int flacFails = 0;
+  // WAV
+  antn::WavFormat wav;
+  bool wavReady = false;
+  uint64_t wavLeft = 0;
+  std::vector<float> left, right;
   // Stats for the status line
   std::string label;
   int rate = 0;
@@ -295,6 +321,10 @@ struct StreamCtx {
       NeAACDecClose(aac);
     if (vorbis)
       stb_vorbis_close(vorbis);
+    if (opus)
+      opus_multistream_decoder_destroy(opus);
+    if (flac)
+      drflac_close(flac);
   }
 };
 
@@ -530,13 +560,22 @@ struct ANTN : BidooModule {
 
   void workerLoop();
   bool runStream(std::string u, uint32_t g);
+  bool runHls(std::string u, std::string text, uint32_t g);
+  std::string fetch(uint32_t g, const std::string &u, int64_t start, int64_t length, size_t max, std::string &body, std::string *effectiveUrl);
   CURL *createCurl(StreamCtx &ctx, const std::string &u);
   void detect(StreamCtx &ctx, bool flush);
   void unsupported(StreamCtx &ctx, const std::string &why);
+  void feedDemux(StreamCtx &ctx, const uint8_t *d, size_t n);
+  void restartDecoders(StreamCtx &ctx);
   void decode(StreamCtx &ctx, bool flush);
   void decodeMp3(StreamCtx &ctx, bool flush);
   void decodeAac(StreamCtx &ctx, bool flush);
-  void decodeVorbis(StreamCtx &ctx);
+  void decodeOgg(StreamCtx &ctx, bool flush);
+  void startOgg(StreamCtx &ctx, const std::vector<uint8_t> &packet, uint32_t serial);
+  void decodeVorbisPage(StreamCtx &ctx, const uint8_t *page, size_t len);
+  void decodeOpus(StreamCtx &ctx, const uint8_t *d, size_t n);
+  void decodeFlac(StreamCtx &ctx, bool flush);
+  void decodeWav(StreamCtx &ctx, bool flush);
   void emit(StreamCtx &ctx, int frames, int rate, const char *label, size_t codedBytes);
   void pushFrames(StreamCtx &ctx, const dsp::Frame<2> *frames, int n);
 };
@@ -581,7 +620,10 @@ static size_t writeStreamCallback(void *contents, size_t size, size_t nmemb, voi
     ctx->text.append((const char*) bytes, realsize);
     return realsize;
   }
-  ctx->pending.insert(ctx->pending.end(), bytes, bytes + realsize);
+  if (ctx->demux != DEMUX_NONE)
+    ctx->module->feedDemux(*ctx, bytes, realsize);
+  else
+    ctx->pending.insert(ctx->pending.end(), bytes, bytes + realsize);
   ctx->module->decode(*ctx, false);
   if (ctx->kind == KIND_PLAYLIST) {
     ctx->text.assign((const char*) ctx->pending.data() + ctx->pos, ctx->pending.size() - ctx->pos);
@@ -594,7 +636,8 @@ static size_t writeStreamCallback(void *contents, size_t size, size_t nmemb, voi
   return realsize;
 }
 
-CURL *ANTN::createCurl(StreamCtx &ctx, const std::string &u) {
+// The options every transfer shares: a station's stream, an HLS playlist or segment.
+static CURL *newCurl(const std::string &u) {
   CURL *curl = curl_easy_init();
   if (!curl)
     return NULL;
@@ -608,11 +651,18 @@ CURL *ANTN::createCurl(StreamCtx &ctx, const std::string &u) {
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
-  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
   // SHOUTcast v1 servers answer "ICY 200 OK", which curl only passes on as HTTP/0.9:
   // their headers then arrive with the body and detect() reads them.
   curl_easy_setopt(curl, CURLOPT_HTTP09_ALLOWED, 1L);
+  return curl;
+}
+
+CURL *ANTN::createCurl(StreamCtx &ctx, const std::string &u) {
+  CURL *curl = newCurl(u);
+  if (!curl)
+    return NULL;
+  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
+  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeStreamCallback);
@@ -647,6 +697,7 @@ void ANTN::pushFrames(StreamCtx &ctx, const dsp::Frame<2> *frames, int n) {
 
 void ANTN::unsupported(StreamCtx &ctx, const std::string &why) {
   ctx.kind = KIND_UNSUPPORTED;
+  ctx.why = why;
   setStatus(why);
 }
 
@@ -690,43 +741,72 @@ void ANTN::detect(StreamCtx &ctx, bool flush) {
     unsupported(ctx, "not a supported format (web page)");
     return;
   }
-  if (ct == "audio/flac" || ct == "audio/x-flac" || ct == "audio/opus" || ct == "audio/mp4" || ct == "audio/x-m4a"
-      || ct == "audio/wav" || ct == "audio/x-wav" || ct.compare(0, 6, "video/") == 0) {
-    unsupported(ctx, "not a supported format (" + ct + ")");
-    return;
-  }
 
-  // Skip an ID3v2 tag, wait for its end.
-  size_t off = 0;
-  if (n >= 10 && memcmp(d, "ID3", 3) == 0) {
-    off = 10 + (((size_t)(d[6] & 0x7f) << 21) | ((size_t)(d[7] & 0x7f) << 14) | ((size_t)(d[8] & 0x7f) << 7) | (d[9] & 0x7f));
-    if (d[5] & 0x10)
-      off += 10;
-    if (off + DETECT_BYTES > n && !flush)
-      return;
-  }
+  // An ID3v2 tag in front: wait for its end and some audio after it.
+  size_t off = antn::id3Length(d, n);
+  if (off > 0 && off + DETECT_BYTES > n && !flush)
+    return;
+  antn::Container c = antn::sniffAudio(d, n, flush);
+  if (c == antn::Container::NeedMore)
+    return;
+  if (c == antn::Container::Unknown)
+    c = antn::containerFromType(ct);
 
   ctx.kind = KIND_AUDIO;
-  if (off + 4 <= n && memcmp(d + off, "OggS", 4) == 0) {
-    ctx.format = FMT_VORBIS;
+  ctx.pos += std::min(off, n);
+  switch (c) {
+    case antn::Container::Ogg: ctx.format = FMT_OGG; break;
+    case antn::Container::Flac: ctx.format = FMT_FLAC; break;
+    case antn::Container::Wav: ctx.format = FMT_WAV; break;
+    case antn::Container::Adts: ctx.format = FMT_AAC; break;
+    case antn::Container::Mp4:
+    case antn::Container::Ts: {
+      ctx.demux = c == antn::Container::Mp4 ? DEMUX_MP4 : DEMUX_TS;
+      if (c == antn::Container::Mp4 && !ctx.hls)
+        ctx.labelPrefix = "MP4 ";
+      // From now on the container's bytes go through its demuxer.
+      std::vector<uint8_t> raw(ctx.pending.begin() + ctx.pos, ctx.pending.end());
+      ctx.pending.clear();
+      ctx.pos = 0;
+      feedDemux(ctx, raw.data(), raw.size());
+      break;
+    }
+    default: ctx.format = FMT_MP3; // audio/mpeg, or unknown: minimp3 finds its own sync
+  }
+}
+
+// Container bytes in, codec bytes (ADTS AAC or MP3 frames) appended to ctx.pending.
+void ANTN::feedDemux(StreamCtx &ctx, const uint8_t *d, size_t n) {
+  ctx.es.clear();
+  bool ok = ctx.demux == DEMUX_MP4 ? ctx.mp4.push(d, n, ctx.es) : ctx.ts.push(d, n, ctx.es);
+  if (!ok) {
+    unsupported(ctx, ctx.demux == DEMUX_MP4 ? ctx.mp4.error() : ctx.ts.error());
     return;
   }
-  // Two ADTS headers one frame apart.
-  for (size_t i = off; i + 7 <= n && i < off + DETECT_BYTES; i++) {
-    if (!isAdtsSync(d + i))
-      continue;
-    size_t len = adtsFrameLength(d + i);
-    if (len >= 7 && i + len + 2 <= n && isAdtsSync(d + i + len)) {
-      ctx.format = FMT_AAC;
-      return;
-    }
-  }
-  if (ct == "audio/aac" || ct == "audio/aacp" || ct == "audio/x-aac" || ct == "audio/x-aacp")
-    ctx.format = FMT_AAC;
-  else if (ct == "application/ogg" || ct == "audio/ogg" || ct == "audio/vorbis" || ct == "audio/x-ogg")
-    ctx.format = FMT_VORBIS;
-  else
-    ctx.format = FMT_MP3; // audio/mpeg, or unknown: minimp3 finds its own sync
+  ctx.pending.insert(ctx.pending.end(), ctx.es.begin(), ctx.es.end());
+  bool mpeg = ctx.demux == DEMUX_MP4 ? ctx.mp4.codec() == antn::Mp4Demuxer::Codec::Mpeg
+    : ctx.ts.codec() == antn::TsDemuxer::Codec::Mpeg;
+  ctx.format = mpeg ? FMT_MP3 : FMT_AAC;
+}
+
+// An HLS discontinuity or a lost segment: what follows may change codec, rate or container.
+void ANTN::restartDecoders(StreamCtx &ctx) {
+  if (ctx.kind == KIND_AUDIO)
+    decode(ctx, true);
+  ctx.pending.clear();
+  ctx.pos = 0;
+  ctx.receivedAtRestart = ctx.received;
+  ctx.decodedSinceRestart = false;
+  ctx.kind = KIND_UNDECIDED;
+  ctx.demux = DEMUX_NONE;
+  ctx.mp4.reset();
+  ctx.ts.reset();
+  if (ctx.aac)
+    NeAACDecClose(ctx.aac);
+  ctx.aac = NULL;
+  ctx.aacInit = false;
+  ctx.aacErrors = 0;
+  mp3dec_init(&ctx.mp3d);
 }
 
 void ANTN::decode(StreamCtx &ctx, bool flush) {
@@ -738,22 +818,30 @@ void ANTN::decode(StreamCtx &ctx, bool flush) {
   }
 
   if (ctx.kind == KIND_AUDIO) {
-    if (ctx.format == FMT_MP3)
-      decodeMp3(ctx, flush);
-    else if (ctx.format == FMT_AAC)
-      decodeAac(ctx, flush);
-    else
-      decodeVorbis(ctx);
+    switch (ctx.format) {
+      case FMT_MP3: decodeMp3(ctx, flush); break;
+      case FMT_AAC: decodeAac(ctx, flush); break;
+      case FMT_OGG: decodeOgg(ctx, flush); break;
+      case FMT_FLAC:
+        // dr_flac reads from its own buffer
+        ctx.flacBuf.insert(ctx.flacBuf.end(), ctx.pending.begin() + ctx.pos, ctx.pending.end());
+        ctx.pos = ctx.pending.size();
+        decodeFlac(ctx, flush);
+        break;
+      case FMT_WAV: decodeWav(ctx, flush); break;
+    }
   }
 
   // Drop consumed bytes now and then rather than on every frame.
-  if (ctx.pos > 65536) {
+  if (ctx.pos > 65536 || (ctx.pos > 0 && ctx.pos == ctx.pending.size())) {
     ctx.pending.erase(ctx.pending.begin(), ctx.pending.begin() + ctx.pos);
     ctx.pos = 0;
   }
-  if (!ctx.decodedAny && ctx.kind != KIND_PLAYLIST && ctx.kind != KIND_UNSUPPORTED && ctx.received > NOT_SUPPORTED_BYTES)
+  size_t limit = ctx.demux == DEMUX_MP4 ? MP4_NOT_SUPPORTED_BYTES
+    : (ctx.demux == DEMUX_TS || ctx.hls || ctx.format == FMT_FLAC || ctx.format == FMT_OGG) ? DEMUX_NOT_SUPPORTED_BYTES : NOT_SUPPORTED_BYTES;
+  if (!ctx.decodedSinceRestart && ctx.kind != KIND_PLAYLIST && ctx.kind != KIND_UNSUPPORTED && ctx.received - ctx.receivedAtRestart > limit)
     unsupported(ctx, "not a supported format");
-  pendingBytes = ctx.pending.size() - ctx.pos;
+  pendingBytes = ctx.pending.size() - ctx.pos + ctx.flacBuf.size() - ctx.flacPos;
 }
 
 void ANTN::decodeMp3(StreamCtx &ctx, bool flush) {
@@ -856,106 +944,364 @@ void ANTN::decodeAac(StreamCtx &ctx, bool flush) {
   }
 }
 
-void ANTN::decodeVorbis(StreamCtx &ctx) {
-  while (!ctx.aborted) {
+// Ogg pages in, packets of one logical stream out: Vorbis gets whole pages, Opus and FLAC their packets.
+void ANTN::decodeOgg(StreamCtx &ctx, bool flush) {
+  antn::OggPage page;
+  while (!ctx.aborted && ctx.kind == KIND_AUDIO) {
     size_t avail = ctx.pending.size() - ctx.pos;
-    if (avail < 4)
-      break;
     const uint8_t *p = ctx.pending.data() + ctx.pos;
-    if (memcmp(p, "OggS", 4) != 0) {
+    size_t len = 0;
+    antn::ParseResult r = antn::readOggPage(p, avail, page, len);
+    if (r == antn::ParseResult::NeedMore)
+      break;
+    if (r == antn::ParseResult::Bad) {
       // lost sync: look for the next page
       size_t i = 1;
       while (i + 4 <= avail && memcmp(p + i, "OggS", 4) != 0)
         i++;
-      ctx.pos += i;
+      ctx.pos += std::min(i, avail);
       continue;
     }
-    size_t len = oggPageLength(p, avail);
-    if (len == 0)
-      break; // needs more data
     ctx.pos += len;
 
-    bool bos = p[5] & 0x02;
-    if (bos) {
-      // First page of a logical stream: the start, or a new chained stream
-      // (server restart, new song with its own headers). Start over.
-      const uint8_t *body = p + 27 + p[26];
-      size_t bodyLen = len - 27 - p[26];
-      if (bodyLen >= 8 && memcmp(body, "OpusHead", 8) == 0) {
-        unsupported(ctx, "Ogg Opus is not supported");
+    ctx.packets.clear();
+    ctx.oggPackets.add(page, ctx.packets);
+    for (antn::OggPackets::Packet &pk : ctx.packets) {
+      if (pk.first) {
+        startOgg(ctx, pk.data, page.serial);
+        if (ctx.kind != KIND_AUDIO)
+          return;
+      }
+      else if (ctx.oggCodec == OGG_OPUS)
+        decodeOpus(ctx, pk.data.data(), pk.data.size());
+      else if (ctx.oggCodec == OGG_FLAC && pk.data.size() >= 2 && pk.data[0] == 0xFF && (pk.data[1] & 0xFE) == 0xF8)
+        ctx.flacBuf.insert(ctx.flacBuf.end(), pk.data.begin(), pk.data.end());
+      if (ctx.aborted || ctx.kind != KIND_AUDIO)
         return;
-      }
-      if (bodyLen < 7 || body[0] != 1 || memcmp(body + 1, "vorbis", 6) != 0) {
-        unsupported(ctx, "Ogg, but not Vorbis: not supported");
-        return;
-      }
-      if (ctx.vorbis) {
-        stb_vorbis_close(ctx.vorbis);
-        ctx.vorbis = NULL;
-      }
-      ctx.oggBuf.clear();
-      ctx.oggPos = 0;
-      ctx.oggStarted = true;
     }
-    if (!ctx.oggStarted)
-      continue; // joined in the middle of a stream: wait for its headers
-
-    ctx.oggBuf.insert(ctx.oggBuf.end(), p, p + len);
-
-    if (!ctx.vorbis) {
-      int used = 0, error = 0;
-      ctx.vorbis = stb_vorbis_open_pushdata(ctx.oggBuf.data(), (int) ctx.oggBuf.size(), &used, &error, NULL);
-      if (!ctx.vorbis) {
-        if (error != VORBIS_need_more_data || ctx.oggBuf.size() > OGG_MAX_BUFFER) {
-          // broken headers: wait for the next stream
-          ctx.oggBuf.clear();
-          ctx.oggStarted = false;
-        }
-        continue;
-      }
-      ctx.oggPos = used;
-    }
-
-    int rate = stb_vorbis_get_info(ctx.vorbis).sample_rate;
-    while (!ctx.aborted) {
-      int channels = 0, samples = 0;
-      float **outputs = NULL;
-      int used = stb_vorbis_decode_frame_pushdata(ctx.vorbis, ctx.oggBuf.data() + ctx.oggPos, (int)(ctx.oggBuf.size() - ctx.oggPos), &channels, &outputs, &samples);
-      if (used == 0)
-        break; // needs the next page
-      ctx.oggPos += used;
-      if (samples <= 0 || channels <= 0 || rate <= 0)
-        continue;
-      ctx.in.resize(samples);
-      for (int i = 0; i < samples; i++) {
-        ctx.in[i].samples[0] = outputs[0][i];
-        ctx.in[i].samples[1] = outputs[channels > 1 ? 1 : 0][i];
-      }
-      emit(ctx, samples, rate, "Vorbis", used);
-    }
-    if (ctx.oggPos > 65536) {
-      ctx.oggBuf.erase(ctx.oggBuf.begin(), ctx.oggBuf.begin() + ctx.oggPos);
-      ctx.oggPos = 0;
-    }
-    if (ctx.oggBuf.size() - ctx.oggPos > OGG_MAX_BUFFER) {
-      // no packet ends: resynchronise on the next pages
-      stb_vorbis_flush_pushdata(ctx.vorbis);
-      ctx.oggBuf.clear();
-      ctx.oggPos = 0;
-    }
+    // stb_vorbis reads whole pages of its own stream
+    if (ctx.oggCodec == OGG_VORBIS && page.serial == ctx.oggSerial)
+      decodeVorbisPage(ctx, p, len);
+    else if (ctx.oggCodec == OGG_FLAC)
+      decodeFlac(ctx, false);
   }
+  if (flush && ctx.oggCodec == OGG_FLAC && ctx.kind == KIND_AUDIO)
+    decodeFlac(ctx, true);
+}
+
+// The first packet of a logical stream: the start, or a new chained stream (server restart, new song). Start over.
+void ANTN::startOgg(StreamCtx &ctx, const std::vector<uint8_t> &packet, uint32_t serial) {
+  if (ctx.vorbis)
+    stb_vorbis_close(ctx.vorbis);
+  ctx.vorbis = NULL;
+  if (ctx.opus)
+    opus_multistream_decoder_destroy(ctx.opus);
+  ctx.opus = NULL;
+  if (ctx.flac)
+    drflac_close(ctx.flac);
+  ctx.flac = NULL;
+  ctx.oggBuf.clear();
+  ctx.oggPos = 0;
+  ctx.flacBuf.clear();
+  ctx.flacPos = 0;
+  ctx.flacErased = 0;
+  ctx.flacFails = 0;
+  ctx.oggCodec = OGG_NONE;
+  ctx.oggSerial = serial;
+
+  const uint8_t *d = packet.data();
+  size_t n = packet.size();
+  if (n >= 7 && d[0] == 1 && memcmp(d + 1, "vorbis", 6) == 0) {
+    ctx.oggCodec = OGG_VORBIS;
+    return;
+  }
+  if (n >= 8 && memcmp(d, "OpusHead", 8) == 0) {
+    antn::OpusHead &h = ctx.opusHead;
+    if (!antn::parseOpusHead(d, n, h)) {
+      unsupported(ctx, "broken Ogg Opus header");
+      return;
+    }
+    if (h.channels > 8) {
+      unsupported(ctx, "Opus with more than 8 channels: not supported");
+      return;
+    }
+    int err = 0;
+    ctx.opus = opus_multistream_decoder_create(48000, h.channels, h.streams, h.coupled, h.mapping, &err);
+    if (!ctx.opus || err != OPUS_OK) {
+      if (ctx.opus)
+        opus_multistream_decoder_destroy(ctx.opus);
+      ctx.opus = NULL;
+      unsupported(ctx, "broken Ogg Opus header");
+      return;
+    }
+    ctx.opusSkip = h.preSkip;
+    // the header's output gain (Q7.8 dB), kept within -24..+12 dB
+    ctx.opusGain = std::pow(10.f, std::clamp((int) h.gainQ8, -24 * 256, 12 * 256) / (20.f * 256.f));
+    ctx.opusTags = false;
+    antn::downmixGains(h.channels, true, ctx.gainL, ctx.gainR);
+    ctx.oggCodec = OGG_OPUS;
+    return;
+  }
+  if (antn::flacFromOggHead(d, n, ctx.flacBuf)) {
+    ctx.oggCodec = OGG_FLAC;
+    return;
+  }
+  unsupported(ctx, "Ogg, but not Vorbis, Opus or FLAC: not supported");
+}
+
+void ANTN::decodeVorbisPage(StreamCtx &ctx, const uint8_t *page, size_t len) {
+  ctx.oggBuf.insert(ctx.oggBuf.end(), page, page + len);
+
+  if (!ctx.vorbis) {
+    int used = 0, error = 0;
+    ctx.vorbis = stb_vorbis_open_pushdata(ctx.oggBuf.data(), (int) ctx.oggBuf.size(), &used, &error, NULL);
+    if (!ctx.vorbis) {
+      if (error != VORBIS_need_more_data || ctx.oggBuf.size() > OGG_MAX_BUFFER) {
+        // broken headers: wait for the next stream
+        ctx.oggBuf.clear();
+        ctx.oggCodec = OGG_NONE;
+      }
+      return;
+    }
+    ctx.oggPos = used;
+  }
+
+  int rate = stb_vorbis_get_info(ctx.vorbis).sample_rate;
+  while (!ctx.aborted) {
+    int channels = 0, samples = 0;
+    float **outputs = NULL;
+    int used = stb_vorbis_decode_frame_pushdata(ctx.vorbis, ctx.oggBuf.data() + ctx.oggPos, (int)(ctx.oggBuf.size() - ctx.oggPos), &channels, &outputs, &samples);
+    if (used == 0)
+      break; // needs the next page
+    ctx.oggPos += used;
+    if (samples <= 0 || channels <= 0 || rate <= 0)
+      continue;
+    ctx.in.resize(samples);
+    for (int i = 0; i < samples; i++) {
+      ctx.in[i].samples[0] = outputs[0][i];
+      ctx.in[i].samples[1] = outputs[channels > 1 ? 1 : 0][i];
+    }
+    emit(ctx, samples, rate, "Vorbis", used);
+  }
+  if (ctx.oggPos > 65536) {
+    ctx.oggBuf.erase(ctx.oggBuf.begin(), ctx.oggBuf.begin() + ctx.oggPos);
+    ctx.oggPos = 0;
+  }
+  if (ctx.oggBuf.size() - ctx.oggPos > OGG_MAX_BUFFER) {
+    // no packet ends: resynchronise on the next pages
+    stb_vorbis_flush_pushdata(ctx.vorbis);
+    ctx.oggBuf.clear();
+    ctx.oggPos = 0;
+  }
+}
+
+// One Opus packet (RFC 7845): always 48 kHz.
+void ANTN::decodeOpus(StreamCtx &ctx, const uint8_t *d, size_t n) {
+  if (!ctx.opusTags) {
+    ctx.opusTags = true;
+    if (n >= 8 && memcmp(d, "OpusTags", 8) == 0)
+      return;
+  }
+  if (n == 0 || n > 0x7FFFFFFF)
+    return;
+  const int ch = ctx.opusHead.channels;
+  ctx.pcm.resize(5760 * ch);
+  int frames = opus_multistream_decode_float(ctx.opus, d, (opus_int32) n, ctx.pcm.data(), 5760, 0);
+  if (frames <= 0)
+    return; // a broken packet: skip it
+  int skip = std::min(ctx.opusSkip, frames);
+  ctx.opusSkip -= skip;
+  int out = frames - skip;
+  if (out <= 0)
+    return;
+  ctx.in.resize(out);
+  const float *s = ctx.pcm.data() + skip * ch;
+  for (int i = 0; i < out; i++, s += ch) {
+    float l = 0.f, r = 0.f;
+    for (int c = 0; c < ch; c++) {
+      l += s[c] * ctx.gainL[c];
+      r += s[c] * ctx.gainR[c];
+    }
+    ctx.in[i].samples[0] = l * ctx.opusGain;
+    ctx.in[i].samples[1] = r * ctx.opusGain;
+  }
+  emit(ctx, out, 48000, "Opus", n);
+}
+
+// dr_flac pulls from flacBuf; flacErased bytes before it are gone.
+static size_t flacRead(void *user, void *out, size_t bytes) {
+  StreamCtx &ctx = *(StreamCtx*) user;
+  size_t k = std::min(bytes, ctx.flacBuf.size() - ctx.flacPos);
+  memcpy(out, ctx.flacBuf.data() + ctx.flacPos, k);
+  ctx.flacPos += k;
+  return k;
+}
+
+static drflac_bool32 flacSeek(void *user, int offset, drflac_seek_origin origin) {
+  StreamCtx &ctx = *(StreamCtx*) user;
+  int64_t to;
+  if (origin == DRFLAC_SEEK_SET)
+    to = (int64_t) offset - (int64_t) ctx.flacErased;
+  else if (origin == DRFLAC_SEEK_CUR)
+    to = (int64_t) ctx.flacPos + offset;
+  else
+    return DRFLAC_FALSE; // a live stream has no end
+  if (to < 0 || to > (int64_t) ctx.flacBuf.size())
+    return DRFLAC_FALSE;
+  ctx.flacPos = (size_t) to;
+  return DRFLAC_TRUE;
+}
+
+static drflac_bool32 flacTell(void *user, drflac_int64 *cursor) {
+  StreamCtx &ctx = *(StreamCtx*) user;
+  *cursor = (drflac_int64)(ctx.flacErased + ctx.flacPos);
+  return DRFLAC_TRUE;
+}
+
+// FLAC frames from flacBuf, native or from Ogg. dr_flac takes a short read for the end of the stream, so it only
+// decodes with a margin of whole frames ahead of it.
+void ANTN::decodeFlac(StreamCtx &ctx, bool flush) {
+  if (!ctx.flac) {
+    size_t audioOffset = 0, maxFrame = 0;
+    std::string why;
+    antn::ParseResult r = antn::parseFlacMetadata(ctx.flacBuf.data(), ctx.flacBuf.size(), audioOffset, maxFrame, why);
+    if (r == antn::ParseResult::Bad) {
+      unsupported(ctx, why);
+      return;
+    }
+    if (r == antn::ParseResult::NeedMore) {
+      if (flush)
+        unsupported(ctx, "broken FLAC header");
+      return;
+    }
+    ctx.flacMargin = std::max(FLAC_MIN_MARGIN, 2 * maxFrame + 8192);
+    if (ctx.flacBuf.size() - audioOffset < ctx.flacMargin && !flush)
+      return;
+    ctx.flacHead.assign(ctx.flacBuf.begin(), ctx.flacBuf.begin() + audioOffset);
+    ctx.flacPos = 0;
+    ctx.flacErased = 0;
+    ctx.flac = drflac_open(flacRead, flacSeek, flacTell, &ctx, NULL);
+    if (!ctx.flac) {
+      unsupported(ctx, "broken FLAC header");
+      return;
+    }
+    if (ctx.flac->channels > 8) {
+      unsupported(ctx, "FLAC with more than 8 channels: not supported");
+      return;
+    }
+    if (ctx.flac->channels < 1 || ctx.flac->sampleRate == 0) {
+      unsupported(ctx, "broken FLAC header");
+      return;
+    }
+    antn::downmixGains(ctx.flac->channels, false, ctx.gainL, ctx.gainR);
+  }
+
+  while (!ctx.aborted && ctx.kind == KIND_AUDIO && (flush || ctx.flacBuf.size() - ctx.flacPos >= ctx.flacMargin)) {
+    const int ch = ctx.flac->channels;
+    const int rate = (int) ctx.flac->sampleRate;
+    const size_t want = std::min<size_t>(4096, std::max<size_t>(16, ctx.flac->maxBlockSizeInPCMFrames));
+    ctx.pcm.resize(want * ch);
+    size_t before = ctx.flacPos;
+    size_t got = (size_t) drflac_read_pcm_frames_f32(ctx.flac, want, ctx.pcm.data());
+    if (got == 0) {
+      if (flush)
+        break;
+      // The decoder has stopped (the header's length is reached, or it lost its way): open it again on what follows.
+      if (++ctx.flacFails > 16) {
+        unsupported(ctx, "broken FLAC stream");
+        return;
+      }
+      drflac_close(ctx.flac);
+      ctx.flac = NULL;
+      std::vector<uint8_t> rest(ctx.flacHead);
+      rest.insert(rest.end(), ctx.flacBuf.begin() + ctx.flacPos, ctx.flacBuf.end());
+      ctx.flacBuf.swap(rest);
+      ctx.flacPos = 0;
+      ctx.flacErased = 0;
+      ctx.flac = drflac_open(flacRead, flacSeek, flacTell, &ctx, NULL);
+      if (!ctx.flac) {
+        unsupported(ctx, "broken FLAC stream");
+        return;
+      }
+      continue;
+    }
+    ctx.flacFails = 0;
+    ctx.in.resize(got);
+    const float *s = ctx.pcm.data();
+    for (size_t i = 0; i < got; i++, s += ch) {
+      float l = 0.f, r = 0.f;
+      for (int c = 0; c < ch; c++) {
+        l += s[c] * ctx.gainL[c];
+        r += s[c] * ctx.gainR[c];
+      }
+      ctx.in[i].samples[0] = l;
+      ctx.in[i].samples[1] = r;
+    }
+    emit(ctx, (int) got, rate, "FLAC", ctx.flacPos > before ? ctx.flacPos - before : 0);
+  }
+  if (ctx.flacPos > OGG_MAX_BUFFER) {
+    ctx.flacBuf.erase(ctx.flacBuf.begin(), ctx.flacBuf.begin() + ctx.flacPos);
+    ctx.flacErased += ctx.flacPos;
+    ctx.flacPos = 0;
+  }
+}
+
+// PCM in a RIFF/RF64 WAVE: a live one has no length.
+void ANTN::decodeWav(StreamCtx &ctx, bool flush) {
+  if (!ctx.wavReady) {
+    size_t off = 0;
+    std::string why;
+    antn::ParseResult r = antn::parseWavHeader(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos, ctx.wav, off, why);
+    if (r == antn::ParseResult::NeedMore) {
+      if (flush)
+        unsupported(ctx, "broken WAV header");
+      return;
+    }
+    if (r == antn::ParseResult::Bad) {
+      unsupported(ctx, why);
+      return;
+    }
+    ctx.pos += off;
+    ctx.wavReady = true;
+    ctx.wavLeft = ctx.wav.dataBytes;
+  }
+  const size_t block = ctx.wav.blockAlign;
+  while (!ctx.aborted) {
+    size_t frames = std::min<size_t>((ctx.pending.size() - ctx.pos) / block, 4096);
+    if (ctx.wav.dataBytes > 0)
+      frames = (size_t) std::min<uint64_t>(frames, ctx.wavLeft / block);
+    if (frames == 0)
+      break;
+    ctx.left.resize(frames);
+    ctx.right.resize(frames);
+    antn::wavToFloat(ctx.wav, ctx.pending.data() + ctx.pos, frames, ctx.left.data(), ctx.right.data());
+    ctx.pos += frames * block;
+    if (ctx.wav.dataBytes > 0)
+      ctx.wavLeft -= frames * block;
+    ctx.in.resize(frames);
+    for (size_t i = 0; i < frames; i++) {
+      ctx.in[i].samples[0] = ctx.left[i];
+      ctx.in[i].samples[1] = ctx.right[i];
+    }
+    emit(ctx, (int) frames, ctx.wav.rate, "WAV", frames * block);
+  }
+  if (ctx.wav.dataBytes > 0 && ctx.wavLeft < block)
+    ctx.pos = ctx.pending.size(); // chunks after the samples
 }
 
 // Resamples the frames in ctx.in to the engine rate and queues them.
 void ANTN::emit(StreamCtx &ctx, int frames, int rate, const char *label, size_t codedBytes) {
   ctx.decodedAny = true;
+  ctx.decodedSinceRestart = true;
   ctx.codedBytes += codedBytes;
   ctx.seconds += (double) frames / rate;
   if (ctx.label != label || ctx.rate != rate || ctx.seconds - ctx.statusAt >= 2.0) {
+    if (ctx.label.empty())
+      INFO("antN: playing %s%s %d Hz", ctx.labelPrefix.c_str(), label, rate);
     ctx.label = label;
     ctx.rate = rate;
     ctx.statusAt = ctx.seconds;
-    std::string s = label;
+    std::string s = ctx.labelPrefix + label;
     if (ctx.seconds >= 1.0) {
       char buf[32];
       snprintf(buf, sizeof(buf), " %d kbps", (int) std::round(ctx.codedBytes * 8.0 / 1000.0 / ctx.seconds));
@@ -979,16 +1325,82 @@ void ANTN::emit(StreamCtx &ctx, int frames, int rate, const char *label, size_t 
   }
 }
 
+// One whole HTTP body (an HLS playlist, init section or segment), at most `max` bytes.
+struct FetchCtx {
+  ANTN *module;
+  uint32_t gen;
+  std::chrono::steady_clock::time_point lastData;
+  size_t max = 0;
+  bool tooBig = false;
+  std::string body;
+};
+
+static int fetchProgress(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  FetchCtx *f = (FetchCtx*) userp;
+  return f->module->shouldAbort(f->gen) || std::chrono::steady_clock::now() - f->lastData > STALL_TIMEOUT ? 1 : 0;
+}
+
+static size_t fetchWrite(void *contents, size_t size, size_t nmemb, void *userp) {
+  FetchCtx *f = (FetchCtx*) userp;
+  size_t n = size * nmemb;
+  f->lastData = std::chrono::steady_clock::now();
+  if (n > f->max - f->body.size()) {
+    f->tooBig = true;
+    return 0;
+  }
+  f->body.append((const char*) contents, n);
+  return n;
+}
+
+// "" when body holds the resource (bytes start..start+length-1 when start >= 0), else why not.
+std::string ANTN::fetch(uint32_t g, const std::string &u, int64_t start, int64_t length, size_t max, std::string &body, std::string *effectiveUrl) {
+  FetchCtx f;
+  f.module = this;
+  f.gen = g;
+  f.max = max;
+  f.lastData = std::chrono::steady_clock::now();
+  CURL *curl = newCurl(u);
+  if (!curl)
+    return "network unavailable";
+  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, fetchProgress);
+  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &f);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fetchWrite);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &f);
+  std::string range;
+  if (start >= 0) {
+    range = std::to_string(start) + "-" + (length > 0 ? std::to_string(start + length - 1) : std::string());
+    curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+  }
+  CURLcode res = curl_easy_perform(curl);
+  long code = 0;
+  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+  if (effectiveUrl) {
+    char *eff = NULL;
+    *effectiveUrl = curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff) == CURLE_OK && eff ? std::string(eff) : u;
+  }
+  curl_easy_cleanup(curl);
+  if (res != CURLE_OK) {
+    if (f.tooBig)
+      return "too large";
+    if (code >= 400)
+      return "HTTP error " + std::to_string(code);
+    return curl_easy_strerror(res);
+  }
+  if (start >= 0 && code == 200) {
+    // the server sent the whole resource: keep the range
+    if ((uint64_t) start >= f.body.size())
+      return "byte range past the end";
+    f.body = f.body.substr((size_t) start, length > 0 ? (size_t) length : std::string::npos);
+  }
+  body.swap(f.body);
+  return "";
+}
+
 // Returns false if nothing could be played (bad URL, unsupported format, network error).
 bool ANTN::runStream(std::string u, uint32_t g) {
   setIcyName("");
   setStatus("connecting...");
   for (int depth = 0; ; depth++) {
-    if (isHlsUrl(u)) {
-      setStatus("HLS (.m3u8) not supported");
-      WARN("antN: %s is an HLS stream, not supported", u.c_str());
-      return false;
-    }
     StreamCtx ctx;
     ctx.module = this;
     ctx.gen = g;
@@ -1003,6 +1415,9 @@ bool ANTN::runStream(std::string u, uint32_t g) {
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    // relative URLs in an HLS playlist are relative to where the redirects led
+    char *eff = NULL;
+    std::string effectiveUrl = curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff) == CURLE_OK && eff ? std::string(eff) : u;
     curl_easy_cleanup(curl);
     if (shouldAbort(g))
       return ctx.decodedAny;
@@ -1016,11 +1431,8 @@ bool ANTN::runStream(std::string u, uint32_t g) {
         WARN("antN: cannot fetch playlist %s: %s", u.c_str(), curl_easy_strerror(res));
         return false;
       }
-      if (isHlsText(ctx.text)) {
-        setStatus("HLS (.m3u8) not supported");
-        WARN("antN: %s is an HLS playlist, not supported", u.c_str());
-        return false;
-      }
+      if (isHlsText(ctx.text))
+        return runHls(effectiveUrl, ctx.text, g);
       std::string next = parsePlaylist(ctx.text);
       if (next.empty()) {
         setStatus("no stream in the playlist");
@@ -1037,7 +1449,7 @@ bool ANTN::runStream(std::string u, uint32_t g) {
     }
 
     if (ctx.kind == KIND_UNSUPPORTED)
-      WARN("antN: %s: not played (%s)", u.c_str(), ctx.contentType.c_str());
+      WARN("antN: %s: not played: %s (%s)", u.c_str(), ctx.why.c_str(), ctx.contentType.c_str());
     else if (res != CURLE_OK) {
       if (!ctx.decodedAny)
         setStatus(httpCode >= 400 ? "HTTP error " + std::to_string(httpCode) : std::string(curl_easy_strerror(res)));
@@ -1049,10 +1461,225 @@ bool ANTN::runStream(std::string u, uint32_t g) {
       decode(ctx, true); // a finite file has ended: decode what is left
       if (!ctx.decodedAny && ctx.kind != KIND_UNSUPPORTED)
         unsupported(ctx, "not a supported format");
+      if (ctx.kind == KIND_UNSUPPORTED)
+        WARN("antN: %s: not played: %s (%s)", u.c_str(), ctx.why.c_str(), ctx.contentType.c_str());
     }
     pendingBytes = 0;
     return ctx.decodedAny;
   }
+}
+
+// Sleeps up to `seconds`, false if the stream was stopped meanwhile.
+static bool waitFor(ANTN *m, uint32_t g, double seconds) {
+  for (int i = 0; i < (int)(seconds * 10.0); i++) {
+    if (m->shouldAbort(g))
+      return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return !m->shouldAbort(g);
+}
+
+// HLS (RFC 8216): a master playlist leads to an audio media playlist, whose segments are fetched one after another
+// into the same decoders. A live playlist is reloaded for the segments that follow.
+bool ANTN::runHls(std::string u, std::string text, uint32_t g) {
+  antn::HlsPlaylist pl;
+  std::string why;
+  for (int depth = 0; ; depth++) {
+    pl = antn::HlsPlaylist();
+    if (!antn::parseHls(text, u, pl, why)) {
+      setStatus(why);
+      WARN("antN: HLS playlist %s: %s", u.c_str(), why.c_str());
+      return false;
+    }
+    if (!pl.master)
+      break;
+    std::string next = antn::pickAudio(pl);
+    if (next.empty()) {
+      setStatus("no audio in the HLS playlist");
+      WARN("antN: no audio in the HLS playlist %s", u.c_str());
+      return false;
+    }
+    if (depth + 1 >= PLAYLIST_MAX_DEPTH) {
+      setStatus("too many nested playlists");
+      return false;
+    }
+    std::string err = fetch(g, next, -1, -1, PLAYLIST_MAX_BYTES, text, &u);
+    if (shouldAbort(g))
+      return false;
+    if (!err.empty()) {
+      setStatus(err);
+      WARN("antN: cannot fetch HLS playlist %s: %s", next.c_str(), err.c_str());
+      return false;
+    }
+  }
+
+  StreamCtx ctx;
+  ctx.module = this;
+  ctx.gen = g;
+  ctx.hls = true;
+  ctx.labelPrefix = "HLS ";
+  mp3dec_init(&ctx.mp3d);
+  ctx.conv.setQuality(10);
+  INFO("antN: HLS media playlist %s", u.c_str());
+
+  int64_t next = -1;   // media sequence number of the next segment
+  bool started = false; // a segment has been fed since the start
+  std::string mapKey, init;
+  int failures = 0;
+  auto lastSegment = std::chrono::steady_clock::now();
+  auto fail = [&](const std::string &err) {
+    // the decoders start again on the next segment: there is a gap
+    restartDecoders(ctx);
+    if (++failures < HLS_MAX_FAILURES)
+      return false;
+    setStatus(ctx.decodedAny ? "connection lost" : err);
+    return true;
+  };
+
+  while (!shouldAbort(g)) {
+    const int64_t firstSeq = pl.mediaSequence;
+    const int64_t lastSeq = firstSeq + (int64_t) pl.segments.size() - 1;
+    const int64_t liveStart = pl.endList ? firstSeq : std::max(firstSeq, lastSeq - (HLS_LIVE_SEGMENTS - 1));
+    if (next < 0)
+      next = liveStart;
+    else if (next < firstSeq || next > lastSeq + 1) {
+      // fallen behind the live window, or the numbering started over: join at the live end
+      WARN("antN: HLS segment %lld is gone, going on at %lld", (long long) next, (long long) liveStart);
+      next = liveStart;
+      restartDecoders(ctx);
+    }
+
+    bool played = false;
+    while (next <= lastSeq && !shouldAbort(g)) {
+      const antn::HlsSegment &s = pl.segments[(size_t)(next - firstSeq)];
+      next++;
+      if (s.key.method != antn::HlsKey::NONE) {
+        setStatus("HLS with encrypted segments: not supported");
+        WARN("antN: %s: encrypted HLS segments, not supported", u.c_str());
+        pendingBytes = 0;
+        return ctx.decodedAny;
+      }
+      // A discontinuity or a new init section may change codec, rate or container.
+      std::string key = s.mapUri.empty() ? std::string() : s.mapUri + "#" + std::to_string(s.mapStart) + "+" + std::to_string(s.mapLength);
+      if (started && (s.discontinuity || key != mapKey))
+        restartDecoders(ctx);
+      if (key != mapKey) {
+        init.clear();
+        mapKey.clear();
+        if (!key.empty()) {
+          std::string err = fetch(g, s.mapUri, s.mapStart, s.mapLength, HLS_SEGMENT_MAX_BYTES, init, NULL);
+          if (shouldAbort(g))
+            break;
+          if (!err.empty()) {
+            WARN("antN: HLS init section %s: %s", s.mapUri.c_str(), err.c_str());
+            if (fail(err)) {
+              pendingBytes = 0;
+              return ctx.decodedAny;
+            }
+            continue;
+          }
+        }
+        mapKey = key;
+      }
+
+      std::string body;
+      std::string err = fetch(g, s.uri, s.start, s.length, HLS_SEGMENT_MAX_BYTES, body, NULL);
+      if (shouldAbort(g))
+        break;
+      if (err.empty() && body.empty())
+        err = "empty segment"; // a failure too, or an endless run of requests
+      if (!err.empty()) {
+        WARN("antN: HLS segment %s: %s", s.uri.c_str(), err.c_str());
+        if (fail(err)) {
+          pendingBytes = 0;
+          return ctx.decodedAny;
+        }
+        continue;
+      }
+      failures = 0;
+      started = true;
+      played = true;
+      lastSegment = std::chrono::steady_clock::now();
+
+      const uint8_t *d = (const uint8_t*) body.data();
+      size_t n = body.size();
+      ctx.received += n;
+      if (ctx.kind == KIND_UNDECIDED) {
+        // the init section first, then the segments until the format is known
+        if (ctx.pending.empty())
+          ctx.pending.insert(ctx.pending.end(), init.begin(), init.end());
+        ctx.pending.insert(ctx.pending.end(), d, d + n);
+      }
+      else if (ctx.demux != DEMUX_NONE) {
+        if (ctx.demux == DEMUX_MP4)
+          ctx.mp4.newSegment();
+        feedDemux(ctx, d, n);
+      }
+      else {
+        // packed audio: each segment starts with its own ID3 tag (the timestamp)
+        size_t off = std::min(antn::id3Length(d, n), n);
+        ctx.pending.insert(ctx.pending.end(), d + off, d + n);
+      }
+      if (ctx.kind != KIND_UNSUPPORTED)
+        decode(ctx, false);
+      if (ctx.kind == KIND_PLAYLIST)
+        unsupported(ctx, "not a supported HLS segment");
+      if (ctx.kind == KIND_UNSUPPORTED) {
+        WARN("antN: %s: not played: %s", u.c_str(), ctx.why.c_str());
+        pendingBytes = 0;
+        return ctx.decodedAny;
+      }
+    }
+    if (shouldAbort(g))
+      break;
+
+    if (pl.endList && next > lastSeq) {
+      // a finished presentation (VOD): decode what is left
+      decode(ctx, true);
+      if (!ctx.decodedAny && ctx.kind != KIND_UNSUPPORTED)
+        unsupported(ctx, "not a supported format");
+      if (ctx.kind == KIND_UNSUPPORTED)
+        WARN("antN: %s: not played: %s", u.c_str(), ctx.why.c_str());
+      pendingBytes = 0;
+      return ctx.decodedAny;
+    }
+    if (!played) {
+      // nothing new: the playlist stays as it was for too long, or wait half a target duration (RFC 8216 6.3.4)
+      double stalled = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastSegment).count();
+      if (stalled > std::clamp(3.0 * pl.targetDuration, std::chrono::duration<double>(STALL_TIMEOUT).count(), HLS_STALL_MAX)) {
+        setStatus(ctx.decodedAny ? "connection lost" : "the HLS playlist does not move");
+        WARN("antN: HLS playlist %s stopped moving", u.c_str());
+        pendingBytes = 0;
+        return ctx.decodedAny;
+      }
+      if (!waitFor(this, g, std::clamp(pl.targetDuration / 2.0, 1.0, 10.0)))
+        break;
+    }
+
+    std::string body;
+    std::string err = fetch(g, u, -1, -1, PLAYLIST_MAX_BYTES, body, NULL);
+    if (shouldAbort(g))
+      break;
+    antn::HlsPlaylist fresh;
+    if (err.empty() && !antn::parseHls(body, u, fresh, err) && err.empty())
+      err = "broken HLS playlist";
+    if (err.empty() && fresh.master)
+      err = "not a media playlist";
+    if (!err.empty()) {
+      WARN("antN: HLS playlist %s: %s", u.c_str(), err.c_str());
+      if (++failures >= HLS_MAX_FAILURES) {
+        setStatus(ctx.decodedAny ? "connection lost" : err);
+        pendingBytes = 0;
+        return ctx.decodedAny;
+      }
+      if (!waitFor(this, g, 1.0))
+        break;
+      continue; // the old playlist: its next segments, or the wait above
+    }
+    pl = std::move(fresh);
+  }
+  pendingBytes = 0;
+  return ctx.decodedAny;
 }
 
 void ANTN::workerLoop() {
