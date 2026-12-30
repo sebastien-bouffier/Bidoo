@@ -63,6 +63,7 @@ struct Grid {
 };
 inline const Grid kGrids[] = {{"1/8", 2}, {"1/8T", 3}, {"1/16", 4}, {"1/16T", 6}, {"1/32", 8}};
 constexpr int kNumGrids = 5;
+constexpr float kFreqDefault = 0.5f; // a new slot's filter frequency, on Mangle's map
 
 // The line-up of a new module
 inline g::Fx defaultEffect(int slot) {
@@ -75,7 +76,7 @@ inline g::Fx defaultEffect(int slot) {
 struct SlotData {
 	std::atomic<int> fx {(int)g::Fx::Off};
 	std::atomic<float> p[g::kNumEffectParams];
-	std::atomic<float> freq {0.5f};     // the slot's filter frequency (Mangle's map: 20 Hz to 20 kHz)
+	std::atomic<float> freq {kFreqDefault}; // the slot's filter frequency (Mangle's map: 20 Hz to 20 kHz)
 	std::atomic<int> filter {0};        // 0 none, 1 low pass, 2 high pass, 3 band pass, 4 notch
 	std::atomic<bool> live {false};     // LIVE: the live input's history; LOOP: the captured loop
 	std::atomic<float> weight {1.f};    // the Chance lane's odds
@@ -111,7 +112,7 @@ struct SlotData {
 	// a new module's slot: the effect f at its defaults, and the filter, LIVE, weight and Gate as declared above
 	void reset(g::Fx f) {
 		setEffect(f);
-		freq.store(0.5f);
+		freq.store(kFreqDefault);
 		filter.store(0);
 		live.store(false);
 		weight.store(1.f);
@@ -290,13 +291,25 @@ public:
 	Engine() {
 		for (auto &gt : laneGate)
 			gt.store(false);
-		for (auto &sc : scenes)
+		initScenes();
+		prepare(44100.0);
+	}
+
+	// a new module's scenes, for the constructor and Initialize: every slot as SlotData::reset gives it, the
+	// patterns empty with Pattern's first seed, and scene 1 in use and drawn by Rand, always the same draw
+	void initScenes() {
+		for (auto &sc : scenes) {
+			sc.pattern.clear();
+			sc.pattern.setSeed(1);
+			sc.used = false;
+			sc.grid = 2;
+			sc.bars = 1;
 			for (int s = 0; s < kSlots; s++)
-				sc.slot[s].setEffect(defaultEffect(s));
+				sc.slot[s].reset(defaultEffect(s));
+		}
 		scenes[0].used = true;
 		bidoo::dsp::Rng rnd(1);
 		randomizeScene(scenes[0], 4, rnd);
-		prepare(44100.0);
 	}
 
 	// the module calls it while the audio thread is held (its constructor, onSampleRateChange): the loops may grow

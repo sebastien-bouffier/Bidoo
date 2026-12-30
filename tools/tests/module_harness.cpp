@@ -530,7 +530,9 @@ static void copiaGateSettings(plugin::Model *model) {
 	drop(b);
 }
 
-// Initialize (Rack's onReset) gives every slot of every scene the freq, filter, live and weight of a new module.
+// Initialize (Rack's onReset) gives every slot of every scene the freq, filter, live and weight of a new module,
+// and the rest of what a new module has: its scenes (scene 1's pattern drawn as the constructor does, the others
+// empty, every seed and knob) and its mutes.
 static json_t *copiaSlot(json_t *data, int scene, int slot) {
 	json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), scene), "slots");
 	return json_array_get(slots, slot);
@@ -543,7 +545,7 @@ static double copiaVal(json_t *v) {
 }
 
 static void copiaReset(plugin::Model *model) {
-	step("COPIA", "Initialize gives each slot its freq, filter, live and weight back");
+	step("COPIA", "Initialize gives what a new module has: slots, scenes, mutes");
 	engine::Module *m = fresh(model);
 	json_t *base = dataOf(m);
 	json_t *j = m->toJson();
@@ -555,7 +557,32 @@ static void copiaReset(plugin::Model *model) {
 			json_object_set_new(o, "filter", json_integer(1 + (sc + s) % 4));
 			json_object_set_new(o, "live", json_true());
 			json_object_set_new(o, "weight", json_real(0.25));
+			json_t *ps = json_object_get(o, "p");
+			for (size_t k = 0; k < json_array_size(ps); k++)
+				json_array_set_new(ps, k, json_real(0.3));
 		}
+	json_t *mutes = json_object_get(data, "mute");
+	for (size_t s = 0; s < json_array_size(mutes); s++)
+		json_array_set_new(mutes, s, json_true());
+	json_object_set_new(data, "morphB", json_integer(3));
+	for (int sc = 0; sc < 8; sc++) {
+		json_t *sj = json_array_get(json_object_get(data, "scenes"), sc);
+		json_object_set_new(sj, "used", json_true());
+		json_object_set_new(sj, "seed", json_integer(777 + sc));
+		json_object_set_new(sj, "grid", json_integer(0));
+		json_object_set_new(sj, "bars", json_integer(2));
+		json_t *lanes = json_object_get(sj, "lanes"), *blocks = json_array();
+		for (size_t l = 0; l < json_array_size(lanes); l++) {
+			json_array_set_new(lanes, l, json_string("#---.#-.#"));
+			for (int s : {0, 5, 7}) {
+				json_t *bj = json_array();
+				for (int v : {(int)l, s, 50, 1, 60, 2})
+					json_array_append_new(bj, json_integer(v));
+				json_array_append_new(blocks, bj);
+			}
+		}
+		json_object_set_new(sj, "blocks", blocks);
+	}
 	engine::Module *b = fresh(model);
 	b->fromJson(j);
 	json_t *edited = dataOf(b);
@@ -576,6 +603,23 @@ static void copiaReset(plugin::Model *model) {
 			     k, wrong, sc0 + 1, s0 + 1, copiaVal(json_object_get(copiaSlot(after, sc0, s0), k)),
 			     copiaVal(json_object_get(copiaSlot(base, sc0, s0), k)));
 	}
+	for (int sc = 0; sc < 8; sc++) {
+		json_t *got = json_array_get(json_object_get(after, "scenes"), sc), *want = json_array_get(json_object_get(base, "scenes"), sc);
+		std::string keys;
+		const char *k;
+		json_t *v;
+		json_object_foreach(want, k, v)
+			if (!json_equal(v, json_object_get(got, k)))
+				keys += std::string(keys.empty() ? "" : ", ") + k;
+		json_object_foreach(got, k, v)
+			if (!json_object_get(want, k))
+				keys += std::string(keys.empty() ? "" : ", ") + k;
+		if (!keys.empty())
+			FAIL("COPIA: after Initialize, scene %d differs from a new module's in: %s", sc + 1, keys.c_str());
+	}
+	for (const char *k : {"mute", "morphB"})
+		if (!json_equal(json_object_get(after, k), json_object_get(base, k)))
+			FAIL("COPIA: after Initialize, %s differs from a new module's", k);
 	json_decref(after);
 	json_decref(edited);
 	json_decref(j);

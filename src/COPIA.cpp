@@ -148,15 +148,9 @@ struct COPIA : BidooModule {
 	void onReset(const ResetEvent &e) override {
 		Module::onReset(e);
 		engine.clearRequest = true;
-		for (auto &sc : engine.scenes) {
-			sc.pattern.clear();
-			sc.used = false;
-			sc.grid = 2;
-			sc.bars = 1;
-			for (int s = 0; s < copia::kSlots; s++)
-				sc.slot[s].reset(copia::defaultEffect(s));
-		}
-		engine.scenes[0].used = true;
+		engine.initScenes();
+		for (auto &mu : mute)
+			mu = false;
 		sceneTarget = 0;
 		morphB = 1;
 	}
