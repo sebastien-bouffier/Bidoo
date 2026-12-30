@@ -1,6 +1,6 @@
 {
- "comment": "antN station menu. Curated public broadcasters and independent stations, each checked to answer and decode (MP3, AAC or Ogg Vorbis) on 2026-11-07. Streams move: edit this file to fix or add one (continent: Europe, North America, Latin America, Africa, Asia, Oceania; category: News & talk or Music).",
- "verified": "2026-11-07",
+ "comment": "antN station menu. Curated public broadcasters and independent stations, each checked to answer and decode (MP3, AAC, Ogg Vorbis or FLAC) on 2026-12-30 by tools/antn_probe. Streams move: edit this file to fix or add one (continent: Europe, North America, Latin America, Africa, Asia, Oceania; category: News & talk or Music).",
+ "verified": "2026-12-30",
  "stations": [
   {
    "name": "France Inter",
@@ -297,6 +297,22 @@
    "category": "Music",
    "format": "AAC",
    "url": "https://stream.radioparadise.com/aac-128"
+  },
+  {
+   "name": "Radio Paradise FLAC",
+   "country": "USA",
+   "continent": "North America",
+   "category": "Music",
+   "format": "FLAC",
+   "url": "https://stream.radioparadise.com/flac"
+  },
+  {
+   "name": "Radio Paradise Mellow FLAC",
+   "country": "USA",
+   "continent": "North America",
+   "category": "Music",
+   "format": "FLAC",
+   "url": "https://stream.radioparadise.com/mellow-flacm"
   },
   {
    "name": "WQXR",

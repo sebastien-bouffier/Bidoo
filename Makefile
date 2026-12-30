@@ -3,7 +3,7 @@ RACK_DIR ?= G:/Rack-SDK
 DISTRIBUTABLES += $(wildcard LICENSE*) res presets
 # third-party licence texts, at the paths the README gives: their terms ask for them beside the binary
 DISTRIBUTABLES += src/dep/bidoo-dsp/third_party/pffft/LICENSE.txt $(wildcard src/dep/signalsmith/*/LICENSE.txt) \
-	src/dep/minimp3/LICENSE src/dep/faad2/COPYING src/dep/resampler/license.txt
+	src/dep/minimp3/LICENSE src/dep/faad2/COPYING src/dep/opus/COPYING src/dep/resampler/license.txt
 
 FLAGS += -Idep/include -I./src/dep/bidoo-dsp -I./src/dep/dr_wav -I./src/dep/filters -I./src/dep/minimp3 -I./src/dep/lodepng -I./src/dep/bidoo-dsp/third_party/pffft -I./src/dep/signalsmith -I./src/dep/resampler -I./src/dep
 
@@ -17,6 +17,11 @@ SOURCES += $(wildcard src/dep/bidoo-dsp/third_party/pffft/*.c)
 
 # bidoo-dsp's compiled sources (tools/sync-vcv.py copies them): before plugin.mk, which lists the objects
 SOURCES += $(wildcard src/dep/bidoo-dsp/src/*.cpp)
+
+# antN's stream readers (HLS, MPEG-TS, MP4, Ogg, FLAC, WAV): plain C++, no Rack
+SOURCES += $(wildcard src/antn/*.cpp)
+# libopus (antN's Opus decoder), float build, no SIMD, no deep-learning parts
+SOURCES += $(filter-out %_demo.c %opus_compare.c, $(wildcard src/dep/opus/celt/*.c src/dep/opus/silk/*.c src/dep/opus/silk/float/*.c src/dep/opus/src/*.c))
 
 include $(RACK_DIR)/plugin.mk
 
@@ -33,6 +38,11 @@ build/src/dep/faad2/%: CFLAGS += -DHAVE_CONFIG_H -Isrc/dep/faad2/include -Isrc/d
 build/src/dep/bidoo-dsp/third_party/%: CFLAGS += -fvisibility=hidden
 # stb_vorbis (antN's Ogg Vorbis decoder)
 build/src/dep/stb_vorbis/%: CFLAGS += -fno-unsafe-math-optimizations -w
+# libopus: its build defines in place of config.h, IEEE-exact maths, upstream code left as is,
+# its API hidden like the rest of the plugin
+build/src/dep/opus/%: CFLAGS += -DOPUS_BUILD -DVAR_ARRAYS -DHAVE_LRINTF -DHAVE_LRINT '-DOPUS_EXPORT=' \
+	-Isrc/dep/opus/include -Isrc/dep/opus/celt -Isrc/dep/opus/silk -Isrc/dep/opus/silk/float -Isrc/dep/opus/src \
+	-fno-unsafe-math-optimizations -w -fvisibility=hidden
 
 # The plugin needs C++17 (if constexpr in the sequencers, among others)
 CXXFLAGS := $(filter-out -std=c++11,$(CXXFLAGS)) -std=c++17
