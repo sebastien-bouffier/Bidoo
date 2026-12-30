@@ -530,6 +530,60 @@ static void copiaGateSettings(plugin::Model *model) {
 	drop(b);
 }
 
+// Initialize (Rack's onReset) gives every slot of every scene the freq, filter, live and weight of a new module.
+static json_t *copiaSlot(json_t *data, int scene, int slot) {
+	json_t *slots = json_object_get(json_array_get(json_object_get(data, "scenes"), scene), "slots");
+	return json_array_get(slots, slot);
+}
+
+static double copiaVal(json_t *v) {
+	if (!v)
+		return NAN;
+	return json_is_boolean(v) ? (json_is_true(v) ? 1.0 : 0.0) : json_number_value(v);
+}
+
+static void copiaReset(plugin::Model *model) {
+	step("COPIA", "Initialize gives each slot its freq, filter, live and weight back");
+	engine::Module *m = fresh(model);
+	json_t *base = dataOf(m);
+	json_t *j = m->toJson();
+	json_t *data = json_object_get(j, "data");
+	for (int sc = 0; sc < 8; sc++)
+		for (int s = 0; s < 8; s++) {
+			json_t *o = copiaSlot(data, sc, s);
+			json_object_set_new(o, "freq", json_real(0.1 + 0.05 * s));
+			json_object_set_new(o, "filter", json_integer(1 + (sc + s) % 4));
+			json_object_set_new(o, "live", json_true());
+			json_object_set_new(o, "weight", json_real(0.25));
+		}
+	engine::Module *b = fresh(model);
+	b->fromJson(j);
+	json_t *edited = dataOf(b);
+	if (copiaVal(json_object_get(copiaSlot(edited, 2, 5), "freq")) != (double)(float)(0.1 + 0.05 * 5))
+		FAIL("COPIA: the edited freq did not load (scene 3, slot 6)");
+	APP->engine->resetModule(b);
+	json_t *after = dataOf(b);
+	const char *keys[4] = {"freq", "filter", "live", "weight"};
+	for (const char *k : keys) {
+		int wrong = 0, sc0 = 0, s0 = 0;
+		for (int sc = 0; sc < 8; sc++)
+			for (int s = 0; s < 8; s++)
+				if (copiaVal(json_object_get(copiaSlot(after, sc, s), k)) != copiaVal(json_object_get(copiaSlot(base, sc, s), k)))
+					if (wrong++ == 0)
+						sc0 = sc, s0 = s;
+		if (wrong)
+			FAIL("COPIA: after Initialize, %s differs from a new module's in %d slots (first: scene %d slot %d, %g, expected %g)",
+			     k, wrong, sc0 + 1, s0 + 1, copiaVal(json_object_get(copiaSlot(after, sc0, s0), k)),
+			     copiaVal(json_object_get(copiaSlot(base, sc0, s0), k)));
+	}
+	json_decref(after);
+	json_decref(edited);
+	json_decref(j);
+	json_decref(base);
+	drop(m);
+	drop(b);
+}
+
 // A cOPIA patch saved when Delay had three modes ("choiceLists" 2) keeps its mode, and its Delay and Gate play
 // as then (Delay synced, Gate on its pattern: their fifth knob was not there). RAND and MUTATE leave those two
 // knobs alone (Rand draws the same knobs as before they came).
@@ -659,6 +713,8 @@ int main(int argc, char **argv) {
 			copiaDelayMode(model);
 		if (model->slug == "COPIA")
 			copiaGateSettings(model);
+		if (model->slug == "COPIA")
+			copiaReset(model);
 		if (model->slug == "FREIN")
 			freinTape(model);
 		damaged(model);

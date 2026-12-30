@@ -108,6 +108,15 @@ struct SlotData {
 			p[k].store(g::paramDef(f, k).def);
 		fx.store((int)f);
 	}
+	// a new module's slot: the effect f at its defaults, and the filter, LIVE, weight and Gate as declared above
+	void reset(g::Fx f) {
+		setEffect(f);
+		freq.store(0.5f);
+		filter.store(0);
+		live.store(false);
+		weight.store(1.f);
+		resetGate();
+	}
 	void copyFrom(const SlotData &o) {
 		fx.store(o.fx.load());
 		for (int k = 0; k < g::kNumEffectParams; k++)

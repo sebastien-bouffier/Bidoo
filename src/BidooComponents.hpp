@@ -4,6 +4,7 @@
 #include <vector>
 #include <jansson.h>
 #include "widget/Widget.hpp"
+#include "ui/Slider.hpp"
 #include <iostream>
 #include "BidooTheme.hpp"
 #include "WaveStyle.hpp"
@@ -388,6 +389,18 @@ struct SmallLEDLightBezelSwitch : SmallLEDBezelSwitch {
 	}
 
 	app::ModuleLightWidget* getLight() { return light;}
+};
+
+// A context menu slider that owns its quantity: Rack's ui::Slider never deletes it, so a `new` quantity
+// given to a plain ui::Slider is lost each time the menu closes.
+struct OwningSlider : ui::Slider {
+	OwningSlider(Quantity *q, float width) {
+		quantity = q;
+		box.size.x = width;
+	}
+	~OwningSlider() override {
+		delete quantity;
+	}
 };
 
 } // namespace rack

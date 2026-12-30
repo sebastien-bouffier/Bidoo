@@ -86,10 +86,7 @@ struct LambdaQuantity : Quantity {
 };
 
 inline ui::Slider *slider(Quantity *q) {
-	ui::Slider *s = new ui::Slider;
-	s->quantity = q;
-	s->box.size.x = 220.f;
-	return s;
+	return new OwningSlider(q, 220.f);
 }
 
 inline const char *const kFilterNames[] = {"None", "Low pass", "High pass", "Band pass", "Notch"};

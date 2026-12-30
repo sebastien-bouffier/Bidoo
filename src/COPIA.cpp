@@ -153,10 +153,8 @@ struct COPIA : BidooModule {
 			sc.used = false;
 			sc.grid = 2;
 			sc.bars = 1;
-			for (int s = 0; s < copia::kSlots; s++) {
-				sc.slot[s].setEffect(copia::defaultEffect(s));
-				sc.slot[s].resetGate();
-			}
+			for (int s = 0; s < copia::kSlots; s++)
+				sc.slot[s].reset(copia::defaultEffect(s));
 		}
 		engine.scenes[0].used = true;
 		sceneTarget = 0;
