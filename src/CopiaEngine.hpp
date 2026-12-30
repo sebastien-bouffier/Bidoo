@@ -26,6 +26,8 @@ constexpr int kSlots = g::kNumSlots;
 constexpr int kLanes = g::Pattern::kLanes;   // the eight slots' lanes and the Chance lane
 constexpr int kChance = g::Pattern::kChanceLane;
 constexpr int kScenes = 8;
+constexpr float kGateThresholdDbMin = -60.f;   // the Gate's Level threshold: -60 to 0 dB (Mangle's range)
+constexpr double kGateThresholdMin = 0.001;   // -60 dB
 constexpr int kBlock = 32;
 constexpr int kPeaks = 1536;                 // the loop's waveform for the display (finer than the screen up to a 400 % zoom)
 constexpr double kLoopSeconds = 32.0;        // each loop's room at any rate up to 96 kHz (16 s at 192 kHz)
@@ -77,10 +79,26 @@ struct SlotData {
 	std::atomic<int> filter {0};        // 0 none, 1 low pass, 2 high pass, 3 band pass, 4 notch
 	std::atomic<bool> live {false};     // LIVE: the live input's history; LOOP: the captured loop
 	std::atomic<float> weight {1.f};    // the Chance lane's odds
+	// the Gate's GateSettings that cOPIA edits: its Drawn mode's steps (0..1) and its Level mode's threshold
+	// (linear); its other Level settings stay bidoo-dsp's defaults
+	std::atomic<float> gateSteps[g::kGateSteps];
+	std::atomic<float> gateThreshold {g::GateSettings {}.threshold};
 
 	SlotData() {
 		for (auto &v : p)
 			v.store(0.f);
+		resetGate();
+	}
+	void resetGate() {
+		for (int i = 0; i < g::kGateSteps; i++)
+			gateSteps[i].store(g::defaultGateSteps()[i]);
+		gateThreshold.store(g::GateSettings {}.threshold);
+	}
+	bool gateEdited() const {
+		for (int i = 0; i < g::kGateSteps; i++)
+			if (gateSteps[i].load() != g::defaultGateSteps()[i])
+				return true;
+		return gateThreshold.load() != g::GateSettings {}.threshold;
 	}
 	g::Fx effect() const {
 		return (g::Fx)fx.load(std::memory_order_relaxed);
@@ -98,6 +116,9 @@ struct SlotData {
 		filter.store(o.filter.load());
 		live.store(o.live.load());
 		weight.store(o.weight.load());
+		for (int i = 0; i < g::kGateSteps; i++)
+			gateSteps[i].store(o.gateSteps[i].load());
+		gateThreshold.store(o.gateThreshold.load());
 	}
 };
 
@@ -746,6 +767,13 @@ private:
 			}
 			const float fa = sa.freq.load(std::memory_order_relaxed), fb = sb.freq.load(std::memory_order_relaxed);
 			ss.base[g::kTargetFreq] = blend ? fa + (fb - fa) * m : sn.freq.load(std::memory_order_relaxed);
+			// the Gate's drawn steps and threshold, blended by MORPH like its knobs
+			for (int i = 0; i < g::kGateSteps; i++) {
+				const float ga = sa.gateSteps[i].load(std::memory_order_relaxed), gb = sb.gateSteps[i].load(std::memory_order_relaxed);
+				ss.gate.steps[i] = blend ? ga + (gb - ga) * m : sn.gateSteps[i].load(std::memory_order_relaxed);
+			}
+			const float ta = sa.gateThreshold.load(std::memory_order_relaxed), tb = sb.gateThreshold.load(std::memory_order_relaxed);
+			ss.gate.threshold = blend ? ta + (tb - ta) * m : sn.gateThreshold.load(std::memory_order_relaxed);
 			// the drive (the block's level, or PUNCH) is the slot's wet mix
 			ss.base[g::kTargetMix] = 0.f;
 			for (int t = 0; t < g::kNumTargets; t++) {
