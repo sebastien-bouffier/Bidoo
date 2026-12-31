@@ -33,6 +33,7 @@
 #include "../../effects/mutable/Texture.h"
 #endif
 #include "../../filters/TptSvf.h"
+#include "../../filters/VocoderBank.h"
 #include "../../oversampling/IirHalfBand.h"
 #include "../../reverb/FdnEcoReverb.h"
 #include "../../shaping/AdaaTanhTable.h"
@@ -260,8 +261,26 @@ public:
         noise = noiseSeed;
 #endif
         activeFx = Fx::Off;
-        vocReady = false; // the vocoder's bands again at this rate
+        // the Vocoder: sixteen bands of 100 Hz .. 8 kHz, the bank's voiced path alone (no noise, no direct highs),
+        // the carrier as it comes (F-2011)
+        if (vocBank.empty())
+            vocBank.resize (1);
+        {
+            bidoo::dsp::VocoderBank& voc = vocBank.front();
+            voc.prepare (sampleRate);
+            bidoo::dsp::VocoderLayout layout;
+            layout.bands = kVocBands;
+            layout.lowHz = 100.0;
+            layout.highHz = 8000.0;
+            voc.setLayout (layout);
+            bidoo::dsp::VocoderUnvoiced unvoiced;
+            unvoiced.noiseDb = unvoiced.directDb = -96.0;
+            voc.setUnvoiced (unvoiced);
+            voc.setLevel (kVocLevelDb);
+        }
+        vocRelease = vocFormant = -1.0e9;
         (void) bidoo::dsp::ResampleKernel::shared (bidoo::dsp::ResampleQuality::Fast); // readHistory's slow kernel, made here and not on the audio thread
+        (void) bidoo::dsp::StepKernels::shared(); // and the history's pitchDown (History::prepare makes it too, with its copies)
         reset();
         clearTails();
         tailsDirty = tailsDue = 0; // the buffers were just made, empty
@@ -593,12 +612,7 @@ private:
         phaserLast[0] = phaserLast[1] = 0.0f;
         for (auto& f : formant)
             f.reset();
-        for (auto& b : vocAnalysis)
-            b.reset();
-        for (auto& b : vocSynthesis)
-            b.reset();
-        for (auto& e : vocEnv)
-            e = 0.0f;
+        vocDue = true; // the bank cleared before it next plays (its reset designs its bands: not on every start)
         for (auto& ph : sawPhase)
             ph = 0.0;
         reactorFast = reactorSlow = 0.0f;
@@ -659,36 +673,67 @@ private:
     // interpolation's images nor what lies above sr / (2 step) fold back as inharmonic aliases.
     // Slower than real time too (F-1011): Hermite's images of a slowed-down sound come back as
     // audible inharmonic tones (a 5 kHz sine at half speed), so every read between samples goes
-    // through the kernel; a read on a sample exactly (1x from a whole position) stays the sample.
-    // Within the kernel's half width of the newest sample its newer taps would all read that one
-    // sample, so there Hermite takes over, crossfaded over one more half width. The slow reads use the
-    // 16-tap kernel (66 dB, against Hermite's 30 to 40), its phases blended once for both channels:
-    // 32 taps cost Tape half again its CPU.
+    // through a kernel. From 1x down to StepKernels::kDownBelow (0.9x) the 16-tap Fast kernel (66 dB,
+    // its phases blended once for both channels; a read on a sample exactly stays the sample): its
+    // transition, centred on 0.5, lets the top of the band's images through ~8 dB down, but there they
+    // land above 0.45 of the output rate. Slower, the history's pitchDown kernel (readFast at k = 0:
+    // 64 taps, 90 dB, its stop band from 0.5 of the source rate; F-2007), as the >1x reads cost; the
+    // two cross over the 2 % of speed under 0.9x, so a moving speed (Tape's stops, Varispeed's ramp)
+    // does not jump (as VCV's BidooStepRead, F-2012). Within a kernel's half width of the newest sample
+    // its newer taps would all read that one sample, so there Hermite takes over, crossfaded over one
+    // more half width.
     static void readHistory (const History& h, double pos, double rate, double step, int64_t now, float& a, float& b)
     {
-        if (std::abs (rate) > 1.0)
+        const double speed = std::abs (rate);
+        if (speed > 1.0)
         {
             h.readFast (pos, step, now, a, b);
             return;
         }
-        if (pos == std::floor (pos))
+        constexpr double kCross = 0.02;
+        const double plain = (speed - (bidoo::dsp::StepKernels::kDownBelow - kCross)) / kCross; // the Fast kernel's share
+        if (plain >= 1.0)
         {
-            h.read (pos, now, a, b);
+            readSlow (h, pos, now, false, a, b);
+            return;
+        }
+        readSlow (h, pos, now, true, a, b);
+        if (plain <= 0.0)
+            return;
+        float pa, pb;
+        readSlow (h, pos, now, false, pa, pb);
+        const float w = (float) plain;
+        a += w * (pa - a);
+        b += w * (pb - b);
+    }
+
+    // One of readHistory's slow reads: the Fast kernel or (`down`) pitchDown, Hermite close to the newest sample
+    static void readSlow (const History& h, double pos, int64_t now, bool down, float& a, float& b)
+    {
+        if (! down && pos == std::floor (pos))
+        {
+            h.read (pos, now, a, b); // the Fast kernel's phase 0 is the sample; pitchDown's is not
             return;
         }
         const auto& slow = bidoo::dsp::ResampleKernel::shared (bidoo::dsp::ResampleQuality::Fast); // made in prepare
-        const double kEdge = slow.taps() / 2 + 2;
+        const auto kernelRead = [&] (float& ka, float& kb) {
+            if (down)
+                h.readFast (pos, 0.0, now, ka, kb); // k = 0 and below kDownBelow: pitchDown
+            else
+                h.readKernelBlend (slow, pos, now, ka, kb);
+        };
+        const double kEdge = (down ? bidoo::dsp::StepKernels::kWideTaps : slow.taps()) / 2 + 2;
         const double lag = (double) now - pos;
         if (lag >= 2.0 * kEdge)
         {
-            h.readKernelBlend (slow, pos, now, a, b);
+            kernelRead (a, b);
             return;
         }
         h.read (pos, now, a, b);
         if (lag <= kEdge)
             return;
         float ka, kb;
-        h.readKernelBlend (slow, pos, now, ka, kb);
+        kernelRead (ka, kb);
         const float w = (float) ((lag - kEdge) / kEdge);
         a += w * (ka - a);
         b += w * (kb - b);
@@ -898,11 +943,13 @@ private:
     // the big buffers written since they were last cleared, and those a start from silence asked to clear (Tail bits)
     int tailsDirty = 0, tailsDue = 0;
     // Vocoder
-    static constexpr int kVocBands = 16;
-    static constexpr float kVocQ = 3.4f;
-    Svf vocAnalysis[kVocBands], vocSynthesis[kVocBands];
-    float vocEnv[kVocBands] {}, vocShift = 1.0f;
-    bool vocReady = false;
+    static constexpr int kVocBands = 16, kVocPiece = 256; // the bank's inputs made a piece at a time (stack buffers)
+    static constexpr double kVocAttackMs = 2.0, kVocLevelDb = -30.0; // a sung vowel near its own level (the old bank's, within 3 dB)
+    // the bank (96 KB) on the heap, made at the first prepare: in the Effect it made an Engine (eight of them) overflow
+    // a 1 MB stack
+    std::vector<bidoo::dsp::VocoderBank> vocBank;
+    double vocRelease = -1.0e9, vocFormant = -1.0e9; // what the bank was last given (ms, semitones)
+    bool vocDue = false; // a start from silence: the bank cleared at its next block
     double sawPhase[4] {};
 #ifndef BIDOO_DSP_GLITCH_LITE
     // Texture, Cross Mod, Resonator, Modal

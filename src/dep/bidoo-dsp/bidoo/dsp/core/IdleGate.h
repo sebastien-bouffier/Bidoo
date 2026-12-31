@@ -18,7 +18,12 @@
 // `kNever` (or more) is a processor that holds what it has (a frozen loop, a loop or a filter that sings): it never
 // rests, and the silence it is given meanwhile is no part of its decay, which starts when its tail is finite again
 // (F-1791, F-1794: counted, it put the loop to sleep at once when FREEZE or FEEDBACK let it go, a click).
+// The silence is counted per sample, from the last sounding sample, whatever the blocks (F-2036: it was counted from
+// the end of the block that held it, so a processor fell asleep a block apart with the host's block size). A
+// processor that plays any block as it plays others computes only [from(), to()) of a computed block and outputs
+// zeros around it: it wakes on the block's first sounding sample and rests from the sample its tail ends on.
 
+#include <algorithm>
 #include <cstdint>
 
 namespace bidoo::dsp
@@ -35,36 +40,69 @@ public:
     bool asleep() const noexcept { return asleep_; }
     // True for the block that tipped the gate asleep (the caller may clear its state once).
     bool fellAsleep() const noexcept { return fell_; }
-    // Samples of silent input counted towards the tail so far (0 after a sounding or held block): a caller whose tail
+    // Samples of silent input counted towards the tail so far (from the last sounding sample; 0 after a held block): a caller whose tail
     // can shrink while the silence runs keeps the longest one meanwhile (a ring decays as it began).
     std::int64_t silentRun() const noexcept { return run_; }
 
     // True when the block (one or two channels, `b` may be null) is all exact zeros and the processor is asleep:
-    // output zeros, do no work. Otherwise false, and the block is to be computed.
+    // output zeros, do no work. Otherwise false, and the block is to be computed: [from(), to()) at least.
     bool skip (const float* a, const float* b, int n, std::int64_t tail) noexcept
     {
         fell_ = false;
-        if (! silent (a, n) || (b != nullptr && ! silent (b, n)))
+        from_ = 0;
+        to_ = n;
+        int first = firstSounding (a, n);
+        int last = first < n ? lastSounding (a, n) : -1; // a silent block is read once
+        if (b != nullptr && (first > 0 || last < n - 1))
         {
-            asleep_ = false;
-            run_ = 0;
+            const int fb = firstSounding (b, n);
+            if (fb < n)
+            {
+                first = std::min (first, fb);
+                last = std::max (last, lastSounding (b, n));
+            }
+        }
+        if (first == n) // all silent
+        {
+            if (asleep_)
+                return true;
+            if (tail >= kNever)
+            {
+                run_ = 0; // held: nothing decays while it holds
+                return false;
+            }
+            run_ += n;
+            if (run_ >= tail)
+            {
+                asleep_ = true;
+                fell_ = true;
+                // where the tail ends in this block; 0 when the tail shrank below a run already longer (VocoderBank's
+                // tail drops when its ensemble goes quiet): at rest from the block's start, never before it
+                to_ = (int) std::clamp<std::int64_t> (n - (run_ - tail), 0, n);
+            }
             return false;
         }
         if (asleep_)
-            return true;
+            from_ = first; // asleep until its first sounding sample
+        asleep_ = false;
         if (tail >= kNever)
         {
-            run_ = 0; // held: nothing decays while it holds
+            run_ = 0;
             return false;
         }
-        run_ += n;
+        run_ = n - 1 - last; // the silence after the last sounding sample counts
         if (run_ >= tail)
         {
             asleep_ = true;
             fell_ = true;
+            to_ = last + 1 + (int) std::max<std::int64_t> (tail, 0);
         }
         return false;
     }
+    // The computed block's samples a processor plays: before from() it was asleep, from to() on its tail is over
+    // (the block that tips it, with fellAsleep()). 0 and n for a block computed whole.
+    int from() const noexcept { return from_; }
+    int to() const noexcept { return to_; }
 
     static bool silent (const float* x, int n) noexcept
     {
@@ -75,7 +113,23 @@ public:
     }
 
 private:
+    static int firstSounding (const float* x, int n) noexcept
+    {
+        int i = 0;
+        while (i < n && x[i] == 0.0f)
+            ++i;
+        return i;
+    }
+    static int lastSounding (const float* x, int n) noexcept
+    {
+        int i = n - 1;
+        while (i >= 0 && x[i] == 0.0f)
+            --i;
+        return i;
+    }
+
     bool asleep_ = true, fell_ = false;
+    int from_ = 0, to_ = 0;
     std::int64_t run_ = 0;
 };
 } // namespace bidoo::dsp
