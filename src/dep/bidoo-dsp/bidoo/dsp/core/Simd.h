@@ -5,7 +5,7 @@
 // vec<float, 4> is four float lanes, mask<float, 4> four wide lane masks (all bits set or clear, SSE /
 // NEON style). vec<double, 2> (double2, 2026-11-28, Patriarch's POLY ladders: lanes = voices) is two double
 // lanes with the arithmetic, comparisons, select, load and store only. The names follow C++26 std::simd (vec, mask, select, reduce, unchecked_load,
-// unchecked_store, min, max, abs, floor, comparisons), so moving to std::simd later is a rename.
+// unchecked_store, min, max, abs, floor, sqrt, comparisons), so moving to std::simd later is a rename.
 //
 // Backends, chosen once here (each in an inline namespace of its own, so two translation units built
 // with different backends never clash):
@@ -587,6 +587,25 @@ BIDOO_DSP_INLINE float4 floor (float4 a, neon_tag) { return float4 (vrndmq_f32 (
 } // namespace detail
 
 BIDOO_DSP_INLINE float4 floor (float4 a) { return detail::floor (a, best_tag {}); }
+
+namespace detail
+{
+// square root, correctly rounded on every backend (IEEE 754 asks it of std::sqrt, sqrtps and fsqrt alike),
+// so all give the same bits; a negative lane gives a NaN (its sign and payload may differ)
+BIDOO_DSP_INLINE float4 sqrt (float4 a, generic_tag)
+{
+    const float r[4] = { std::sqrt (a[0]), std::sqrt (a[1]), std::sqrt (a[2]), std::sqrt (a[3]) };
+    return unchecked_load_f4 (r);
+}
+#if defined(BIDOO_DSP_SIMD_X86)
+BIDOO_DSP_INLINE float4 sqrt (float4 a, sse2_tag) { return float4 (_mm_sqrt_ps (a.native())); }
+#endif
+#if defined(BIDOO_DSP_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+BIDOO_DSP_INLINE float4 sqrt (float4 a, neon_tag) { return float4 (vsqrtq_f32 (a.native())); }
+#endif
+} // namespace detail
+
+BIDOO_DSP_INLINE float4 sqrt (float4 a) { return detail::sqrt (a, best_tag {}); }
 
 // the backend this translation unit uses, for tests and bench names
 inline const char* backendName()
