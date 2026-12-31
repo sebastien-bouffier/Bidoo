@@ -7,6 +7,8 @@
 #include "antn/MpegTs.hpp"
 #include "antn/IsoBmff.hpp"
 #include "antn/Hls.hpp"
+#define MINIMP3_IMPLEMENTATION
+#include "dep/minimp3/minimp3.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -511,25 +513,28 @@ static Bytes id3Tag(size_t body, bool footer) {
   return t;
 }
 
-// MPEG-1 Layer III frames, 128 kb/s at 44.1 kHz: 417 bytes each
+// MPEG-1 Layer III frames, 128 kb/s at 44.1 kHz: 417 bytes each, silent (side info at 0) and each one different
 static const size_t MP3_FRAME = 417;
 static Bytes mp3Frames(int count) {
   Bytes m;
   for (int k = 0; k < count; k++) {
     put(m, Bytes{0xFF, 0xFB, 0x90, 0x00});
-    for (size_t i = 4; i < MP3_FRAME; i++)
+    put(m, zeros(32));
+    for (size_t i = 36; i < MP3_FRAME; i++)
       m.push_back((uint8_t)(k + i) & 0x7F);
   }
   return m;
 }
 
-// antN's intake as ANTN.cpp does it, Rack left out: writeStreamCallback, detect, the MP3 decoder's resync (a frame
-// expected where the bytes do not start with one counts as garbage: minimp3 would hunt through it for a sync).
+// antN's intake as ANTN.cpp does it, Rack left out: writeStreamCallback, detect, decodeMp3 with minimp3. The bytes
+// minimp3 skips, or reads without a frame coming out, count as garbage.
 struct Mp3Intake {
   Id3Drop id3;
+  mp3dec_t mp3d;
   Bytes pending, decoded;
   size_t pos = 0, received = 0, held = 0, garbage = 0;
   bool decided = false, overLimit = false;
+  Mp3Intake() { mp3dec_init(&mp3d); }
   void arrive(const uint8_t *d, size_t n) {
     received += n;
     size_t k = id3.arriving(n);
@@ -551,28 +556,32 @@ struct Mp3Intake {
       overLimit = true;
   }
   void decode(bool flush) {
+    mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    mp3dec_frame_info_t info;
     while (pending.size() - pos >= (flush ? 1 : 16384)) {
       size_t k = id3.atFront(pending.data() + pos, pending.size() - pos);
       if (k) {
         pos += k;
         continue;
       }
-      if (pending.size() - pos < MP3_FRAME)
+      size_t span = mp3Span(pending.data() + pos, pending.size() - pos);
+      int samples = mp3dec_decode_frame(&mp3d, pending.data() + pos, (int)span, pcm, &info);
+      if (info.frame_bytes == 0)
         break;
-      if (pending[pos] != 0xFF || pending[pos + 1] != 0xFB) {
-        garbage++;
-        pos++;
-        continue;
-      }
-      decoded.insert(decoded.end(), pending.begin() + pos, pending.begin() + pos + MP3_FRAME);
-      pos += MP3_FRAME;
+      if (samples > 0) {
+        garbage += info.frame_offset;
+        decoded.insert(decoded.end(), pending.begin() + pos + info.frame_offset, pending.begin() + pos + info.frame_bytes);
+      } else
+        garbage += info.frame_bytes;
+      pos += info.frame_bytes;
     }
   }
 };
 
 // F-1954: an MP3 after an ID3v2 tag of 600 KB and of 2 MB, as curl hands it in pieces. The tag is dropped as it
 // arrives: never kept, not counted against the 512 KB limit, and every MP3 byte, nothing else, reaches the decoder.
-// Also two tags in a row, a footer, and a tag between two songs.
+// Also two tags in a row, a footer, and a tag between two songs, where the last frame before it comes out too and
+// minimp3 never searches inside the tag (F-2014).
 static void testId3Drop() {
   struct Case { std::vector<Bytes> parts; const char *name; };
   const Bytes a = mp3Frames(60), b = mp3Frames(45);
@@ -582,6 +591,7 @@ static void testId3Drop() {
     {{id3Tag(600 * 1024, true), a}, "600 KB tag with a footer"},
     {{id3Tag(300, false), id3Tag(2 * 1024 * 1024, false), a}, "two tags in a row"},
     {{a, id3Tag(600 * 1024, false), b}, "600 KB tag between two songs"},
+    {{a, id3Tag(300, false), b}, "300-byte tag between two songs"},
   };
   for (const Case &k : cases) {
     Bytes stream, audio, tags;
@@ -603,6 +613,23 @@ static void testId3Drop() {
             in.id3.dropped, tags.size());
     }
   }
+  // mp3Span's frame length is minimp3's, on every header minimp3 takes
+  int lengths = 0;
+  for (int b1 = 0xE0; b1 <= 0xFF; b1++)
+    for (int b2 = 0; b2 <= 0xFF; b2++) {
+      const uint8_t h[4] = {0xFF, (uint8_t) b1, (uint8_t) b2, 0};
+      if (!hdr_valid(h) || HDR_GET_BITRATE(h) == 0)
+        continue;
+      size_t want = hdr_frame_bytes(h, 0) + hdr_padding(h);
+      CHECK(mpegFrameLength(h) == want, "frame length %zu for FF %02X %02X, minimp3 %zu", mpegFrameLength(h), b1, b2, want);
+      lengths++;
+    }
+  CHECK(lengths > 1000, "%d headers checked", lengths);
+  Bytes cut = mp3Frames(3);
+  put(cut, id3Tag(20, false));
+  CHECK(mp3Span(cut.data(), cut.size()) == cut.size(), "span before a frame: %zu", mp3Span(cut.data(), cut.size()));
+  CHECK(mp3Span(cut.data() + 2 * MP3_FRAME, cut.size() - 2 * MP3_FRAME) == MP3_FRAME, "span before a tag");
+  hostile(cut, [](const uint8_t *d, size_t n) { CHECK(mp3Span(d, n) <= n, "span past the end"); });
   // the sniffer looks past every tag in front
   Bytes two = id3Tag(100, false);
   put(two, id3Tag(50, true));
