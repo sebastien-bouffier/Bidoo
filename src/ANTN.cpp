@@ -618,10 +618,13 @@ static void keep(StreamCtx &ctx, const uint8_t *d, size_t n) {
   ctx.pending.insert(ctx.pending.end(), d + k, d + n);
 }
 
-// The ID3v2 tags at the read position (between two songs): dropped, the rest as it arrives. minimp3 and the ADTS
-// resync would hunt through them for a sync, and a cover art may hold false ones. True if bytes were dropped.
+// The ID3v2 tags at the read position (between two songs), or an ID3v1 one: dropped, the rest as it arrives. minimp3
+// and the ADTS resync would hunt through them for a sync, and a cover art may hold false ones; mp3Span stops minimp3
+// at the frames before one, so the tag stays at the read position. True if bytes were dropped.
 static bool dropId3(StreamCtx &ctx) {
   size_t k = ctx.id3.atFront(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos);
+  if (k == 0)
+    k = ctx.id3.v1AtFront(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos);
   ctx.pos += k;
   return k > 0;
 }
@@ -877,7 +880,8 @@ void ANTN::decodeMp3(StreamCtx &ctx, bool flush) {
   while (!ctx.aborted && ctx.pending.size() - ctx.pos >= (flush ? 1 : DECODE_MIN_BYTES)) {
     if (dropId3(ctx))
       continue;
-    int samples = mp3dec_decode_frame(&ctx.mp3d, ctx.pending.data() + ctx.pos, (int)(ctx.pending.size() - ctx.pos), pcm, &info);
+    size_t span = antn::mp3Span(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos);
+    int samples = mp3dec_decode_frame(&ctx.mp3d, ctx.pending.data() + ctx.pos, (int) span, pcm, &info);
     if (info.frame_bytes == 0)
       break; // needs more data
     ctx.pos += info.frame_bytes;

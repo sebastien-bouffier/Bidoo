@@ -1,6 +1,6 @@
 // cOPIA's engine without Rack: the loops' memory made for the rate (F-1069), a loop read back from the patch
 // waiting for the audio to leave the loop it writes into (F-1067), the band-limited loop read above 1x (F-1068) and
-// below 0.9x (F-2012), and the effect knob's saved places (F-1946).
+// below 0.9x (F-2012), and the effect knob's saved places and the Vocoder slot (F-1946).
 //   g++ -std=c++20 -O2 -D_USE_MATH_DEFINES -DPFFFT_STATIC_DEFINE -I src/dep/bidoo-dsp -I src/dep/bidoo-dsp/third_party/pffft
 //       -c src/dep/bidoo-dsp/src/Fft.cpp -o Fft.o
 //   gcc -O2 -DPFFFT_STATIC_DEFINE -c src/dep/bidoo-dsp/third_party/pffft/pffft*.c
@@ -301,6 +301,54 @@ static void effectPlaces() {
 		CHECK(std::string(kEffects[i].shortName).size() <= 6, "%s: short name longer than 6", kEffects[i].shortName);
 }
 
+// F-1946: a slot that plays the Vocoder runs bidoo-dsp's VocoderBank, which cOPIA's prepare makes (a bank never
+// made plays silence): a buzz at the input sounds through the chord, and the bank comes to rest once every band
+// has fallen 140 dB (3 s after the buzz stops at the default Release, 60 ms): from 4 s on the slot plays exact 0
+static void vocoderSlot() {
+	const double sr = 48000.0, bpm = 120.0;
+	auto e = std::make_unique<Engine>();
+	e->prepare(sr);
+	Scene &sc = e->scenes[0];
+	sc.pattern.clear();
+	for (int s = 0; s < kSlots; s++)
+		sc.slot[s].reset(g::Fx::Off);
+	sc.slot[0].reset(g::Fx::Vocoder);
+	sc.slot[0].live.store(true);
+	sc.pattern.setBlock(0, 0, sc.steps(4) - 1);
+	Controls ctl;
+	ctl.inQuant = 0;
+	ctl.wantIn = true;
+	float inL[kBlock], inR[kBlock], outL[kBlock], outR[kBlock], wetL[kBlock], wetR[kBlock];
+	double ppq[kBlock];
+	double pos = 0.0, ph = 0.0, sound = 0.0;
+	int64_t soundN = 0, awake = 0;
+	const int blocks = (int)(7.0 * sr) / kBlock; // 2 s of a 150 Hz saw at -6 dBFS, then 5 s of silence
+	for (int b = 0; b < blocks; b++) {
+		const bool buzz = b < (int)(2.0 * sr) / kBlock;
+		for (int i = 0; i < kBlock; i++) {
+			ppq[i] = pos;
+			pos += bpm / 60.0 / sr;
+			ph += 150.0 / sr;
+			ph -= std::floor(ph);
+			inL[i] = inR[i] = buzz ? (float)(0.5 * (2.0 * ph - 1.0)) : 0.f;
+		}
+		e->process(inL, inR, ppq, true, bpm, false, ctl, outL, outR, wetL, wetR);
+		const int64_t at = (int64_t)b * kBlock;
+		for (int i = 0; i < kBlock; i++) {
+			if (buzz && at + i >= (int64_t)sr) {
+				sound += (double)wetL[i] * wetL[i] + (double)wetR[i] * wetR[i];
+				soundN += 2;
+			}
+			if (!buzz && at + i >= (int64_t)(6.0 * sr) && (wetL[i] != 0.f || wetR[i] != 0.f))
+				awake++;
+		}
+	}
+	const double db = 10.0 * std::log10(sound / (double)std::max<int64_t>(1, soundN) + 1e-30);
+	CHECK(db > -40.0, "the Vocoder slot plays %.1f dB RMS under the buzz", db);
+	CHECK(awake == 0, "%lld samples off 0 from 4 s after the input stopped", (long long)awake);
+	std::printf("vocoder slot: %.1f dB RMS under the buzz, %lld samples off 0 at rest\n", db, (long long)awake);
+}
+
 int main() {
 	effectPlaces();
 	memory();
@@ -309,6 +357,7 @@ int main() {
 	bandLimitedRead();
 	slowRead();
 	steadyKernel();
+	vocoderSlot();
 	std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }

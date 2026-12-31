@@ -649,65 +649,74 @@ inline void Effect::tonalizer (const float* p, const float* inL, const float* in
     }
 }
 
-// ---- Vocoder: sixteen bands of the input, played by a chord of saws ----
+// ---- Vocoder: VocoderBank's sixteen bands of the input (F-2011), played by a chord of saws ----
+// The shared bank: its envelopes follow each band's power (no ripple of a rectified band), its formant glides per
+// sample over 15 ms (the old bank set its bands at once on each move), it rests at no cost on a silent input and its
+// silent tail runs through no subnormals, whatever the host's flags.
 inline void Effect::vocoder (const float* p, const float* inL, const float* inR, float* l, float* r, int n)
 {
     const auto fx = Fx::Vocoder;
     const int root = stepValue (paramDef (fx, 0), p[0]);
     const auto& chord = chordNotes()[(size_t) stepValue (paramDef (fx, 1), p[1])];
     const int octave = countValue (paramDef (fx, 2), p[2]);
-    const float release = 1.0f - std::exp (-1.0f / (rangeValue (paramDef (fx, 3), p[3]) * 0.001f * (float) sr));
-    const float attack = 1.0f - std::exp (-1.0f / (0.002f * (float) sr));
-    const float formantShift = (float) semitonesToRatio (semitoneValue (paramDef (fx, 4), p[4]));
-    if (std::abs (formantShift - vocShift) > 1.0e-4f || ! vocReady)
+    if (vocBank.empty()) // never prepared: silence
     {
-        for (int k = 0; k < kVocBands; ++k)
-        {
-            // 100 Hz .. 8 kHz, 0.42 octave apart; Q 3.4 is a bandwidth of that spacing, so the bands
-            // meet near -3 dB (at Q 6 the summed response rippled 7 dB, notes between bands sank)
-            const float f = 100.0f * std::pow (80.0f, (float) k / (float) (kVocBands - 1));
-            vocAnalysis[k].set (f, kVocQ, sr);
-            vocSynthesis[k].set (jmin ((float) sr * 0.45f, f * formantShift), kVocQ, sr);
-        }
-        vocShift = formantShift;
-        vocReady = true;
+        std::fill (l, l + n, 0.0f);
+        std::fill (r, r + n, 0.0f);
+        return;
+    }
+    bidoo::dsp::VocoderBank& voc = vocBank.front(); // made by prepare
+    if (vocDue)
+    {
+        voc.reset();
+        vocDue = false;
+    }
+    const double release = rangeValue (paramDef (fx, 3), p[3]), formantSemis = semitoneValue (paramDef (fx, 4), p[4]);
+    if (release != vocRelease)
+    {
+        voc.setTimes (kVocAttackMs, release);
+        vocRelease = release;
+    }
+    if (formantSemis != vocFormant)
+    {
+        voc.setFormant (formantSemis);
+        vocFormant = formantSemis;
     }
     double inc[4];
     for (int v = 0; v < 4; ++v)
         inc[v] = 440.0 * std::pow (2.0, (12.0 * (octave + 1) + root + chord[(size_t) v] - 69.0) / 12.0) / sr;
-    for (int i = 0; i < n; ++i)
+    float voice[kVocPiece], carrier[kVocPiece];
+    for (int done = 0; done < n;)
     {
-        // the carrier: four band-limited saws (polyBLEP)
-        float carrier = 0.0f;
-        for (int v = 0; v < 4; ++v)
+        const int m = jmin (kVocPiece, n - done);
+        for (int i = 0; i < m; ++i)
         {
-            double& ph = sawPhase[v];
-            const double dt = inc[v];
-            double blep = 0.0;
-            if (ph < dt)
+            // the carrier: four band-limited saws (polyBLEP)
+            float c = 0.0f;
+            for (int v = 0; v < 4; ++v)
             {
-                const double t = ph / dt;
-                blep = t + t - t * t - 1.0;
+                double& ph = sawPhase[v];
+                const double dt = inc[v];
+                double blep = 0.0;
+                if (ph < dt)
+                {
+                    const double t = ph / dt;
+                    blep = t + t - t * t - 1.0;
+                }
+                else if (ph > 1.0 - dt)
+                {
+                    const double t = (ph - 1.0) / dt;
+                    blep = t * t + t + t + 1.0;
+                }
+                c += (float) (2.0 * ph - 1.0 - blep) * 0.25f;
+                ph += dt;
+                ph -= std::floor (ph);
             }
-            else if (ph > 1.0 - dt)
-            {
-                const double t = (ph - 1.0) / dt;
-                blep = t * t + t + t + 1.0;
-            }
-            const float s = (float) (2.0 * ph - 1.0 - blep);
-            carrier += s * 0.25f;
-            ph += dt;
-            ph -= std::floor (ph);
+            carrier[i] = c;
+            voice[i] = 0.5f * (inL[done + i] + inR[done + i]);
         }
-        const float x = 0.5f * (inL[i] + inR[i]);
-        float y = 0.0f;
-        for (int k = 0; k < kVocBands; ++k)
-        {
-            const float band = std::abs (vocAnalysis[k].tick (0, x, 3));
-            vocEnv[k] += (band > vocEnv[k] ? attack : release) * (band - vocEnv[k]);
-            y += vocSynthesis[k].tick (0, carrier, 3) * vocEnv[k];
-        }
-        l[i] = r[i] = y * 3.0f; // the wider bands pass 5 to 7 dB more (was 6 at Q 6): about the same level
+        voc.process (voice, carrier, nullptr, l + done, r + done, m); // a mono carrier: r gets l
+        done += m;
     }
 }
 

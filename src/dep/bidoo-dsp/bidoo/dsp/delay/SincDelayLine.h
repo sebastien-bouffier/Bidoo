@@ -78,9 +78,10 @@ struct SincTable
     float h[kPhases + 1][kTaps];
     float dh[kPhases + 1][kTaps]; // the step to the next phase, for the interpolation
 
-    SincTable()
+    // cutoff: the sinc's, a fraction of Nyquist (the shared table's 0.94 keeps the top; a lower one takes the images
+    // of tones near Nyquist further down: the kernel's transition band ends lower); beta: the Kaiser window's
+    explicit SincTable (double cutoff = 0.94, double beta = 7.0)
     {
-        const double beta = 7.0, cutoff = 0.94; // fraction of Nyquist
         auto bessel0 = [] (double x)
         {
             double sum = 1.0, term = 1.0;
@@ -102,7 +103,11 @@ struct SincTable
                 const double x = 3.14159265358979323846 * cutoff * u;
                 const double sinc = std::abs (u) < 1.0e-9 ? 1.0 : std::sin (x) / x;
                 const double r = u / (double) kHalf;
-                const double w = std::abs (r) >= 1.0 ? 0.0 : bessel0 (beta * std::sqrt (1.0 - r * r)) / i0b;
+                // the Kaiser window without its pedestal (1 / I0 (beta) at the edges): it ends at 0, so a moving
+                // read has no step when its delay crosses a whole sample; with the pedestal the edge tap jumped by
+                // 2e-4 there, a grit of highs at -80 dB under a chorus (F-2000); the response moves by 0.03 dB
+                const double w = std::abs (r) >= 1.0 ? 0.0
+                                                     : (bessel0 (beta * std::sqrt (1.0 - r * r)) - 1.0) / (i0b - 1.0);
                 row[j] = sinc * w;
                 sum += row[j];
             }
@@ -157,7 +162,8 @@ public:
         float wrapped[SincTable::kTaps]; // the samples, when they straddle the buffer's end
     };
 
-    void locate (float d, Spot& s) const
+    // t: the kernel (the shared one, or a table of the caller's that outlives the read: the Ensemble's, F-2029)
+    void locate (float d, Spot& s, const SincTable& t = sincTable) const
     {
         // min (max) maps a NaN delay to the shortest (std::clamp lets it through, and its cast would index
         // the sinc table out of bounds) (F-1096)
@@ -166,8 +172,8 @@ public:
         const float pf = (d - (float) di) * (float) SincTable::kPhases;
         const int pi = std::min ((int) pf, SincTable::kPhases - 1);
         s.pt = pf - (float) pi;
-        s.h = sincTable.h[pi];
-        s.dh = sincTable.dh[pi];
+        s.h = t.h[pi];
+        s.dh = t.dh[pi];
         // tap j reads the sample written di - (kHalf - 1) + j ago: x[-j]
         const int first = (w - di + (SincTable::kHalf - 1)) & mask;
         constexpr int n = SincTable::kTaps;

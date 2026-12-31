@@ -136,6 +136,49 @@ size_t Id3Drop::atFront(const uint8_t *d, size_t n) {
   return off;
 }
 
+size_t Id3Drop::v1AtFront(const uint8_t *d, size_t n) {
+  if (still > 0 || n < 128 || memcmp(d, "TAG", 3) != 0)
+    return 0;
+  dropped += 128;
+  return 128;
+}
+
+size_t mpegFrameLength(const uint8_t *d) {
+  int version = (d[1] >> 3) & 3, layer = (d[1] >> 1) & 3, rate = d[2] >> 4, hzIndex = (d[2] >> 2) & 3;
+  if (d[0] != 0xFF || (d[1] & 0xE0) != 0xE0 || version == 1 || layer == 0 || rate == 0 || rate == 15 || hzIndex == 3)
+    return 0;
+  static const uint16_t kbps[2][3][15] = {
+    {{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320},     // MPEG-1 Layer III
+     {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384},    // II
+     {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448}}, // I
+    {{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},         // MPEG-2 and 2.5 Layer III
+     {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},         // II
+     {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256}}};  // I
+  static const uint16_t hz[3] = {44100, 48000, 32000};
+  bool mpeg1 = version == 3;
+  size_t samples = layer == 3 ? 384 : (layer == 1 && !mpeg1) ? 576 : 1152;
+  size_t rateHz = hz[hzIndex] >> (mpeg1 ? 0 : version == 2 ? 1 : 2);
+  size_t len = samples * kbps[mpeg1 ? 0 : 1][layer - 1][rate] * 125 / rateHz;
+  if (layer == 3)
+    len &= ~(size_t) 3; // Layer I: 4-byte slots
+  if (d[2] & 2)
+    len += layer == 3 ? 4 : 1;
+  return len;
+}
+
+size_t mp3Span(const uint8_t *d, size_t n) {
+  size_t off = 0;
+  for (int k = 0; k < 10 && off + 4 <= n; k++) { // minimp3's MAX_FRAME_SYNC_MATCHES
+    size_t len = mpegFrameLength(d + off);
+    if (len == 0 || len >= n - off)
+      break;
+    off += len;
+    if (id3Length(d + off, n - off) > 0 || (n - off >= 3 && memcmp(d + off, "TAG", 3) == 0))
+      return off;
+  }
+  return n;
+}
+
 namespace {
 struct BitReader {
   const uint8_t *d;
