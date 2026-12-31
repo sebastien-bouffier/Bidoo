@@ -42,8 +42,11 @@
 //
 // The output stage, in order: Spread (bands panned alternately), the gate, the ensemble, Mix (the dry voice, after the
 // Input gain) and Level. Input, Mix, Level and Spread glide (two 10 ms one-poles); a layout change (band count, slope,
-// Low, High, Width) on a playing bank dips the output for 5 ms, redesigns at the bottom and comes back in 5 ms (no
-// click, but a dip on every change: a host sends a dragged knob once it settles). Both inputs are guarded: NaN and inf
+// Low, High, Width) on a playing bank dips the output for 5 ms, takes the new bands at the bottom and comes back in 5 ms
+// (no click, but a dip on every change: a host sends a dragged knob once it settles). The new layout is designed off
+// the audio thread (F-2034): one design worker per module (BackgroundWorker), started with the first bank and joined
+// with the last; process () asks it with an atomic store and a wake, no lock and no allocation, and copies the design
+// in when it is made (setNonRealtime (true): designed in place, for offline renders). Both inputs are guarded: NaN and inf
 // read as 0 and the rest is held within +-64, so a bad sample costs at most a click and the bank plays on.
 //
 // Denormals (F-2001): process() flushes them itself (ScopedNoDenormals, the caller's state back on return). A voice
@@ -54,6 +57,7 @@
 #pragma once
 
 #include <bidoo/dsp/analysis/PitchFollower.h>
+#include <bidoo/dsp/core/BackgroundWorker.h>
 #include <bidoo/dsp/core/Denormals.h>
 #include <bidoo/dsp/core/IdleGate.h>
 #include <bidoo/dsp/core/Inline.h>
@@ -66,10 +70,13 @@
 #include <bidoo/dsp/synth/Noise.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <initializer_list>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace bidoo::dsp
@@ -277,7 +284,7 @@ public:
     static constexpr float kRef = 0.1f; // a white voice of this RMS leaves the carrier at its own level
     static constexpr double kDensityRate = 48000.0; // the rate whose white noise defines the density units
 
-    VocoderBank() : weights ((size_t) (2 * kMaxBands * kMaxBands))
+    VocoderBank() : job (std::make_unique<DesignJob>()), weights ((size_t) (2 * kMaxBands * kMaxBands))
     {
         std::fill (levelTarget, levelTarget + kMaxBands, 1.0f);
         prepare (48000.0);
@@ -314,6 +321,7 @@ public:
         gateHoldN = (int) (0.010 * rate);
         ensemble.prepare (rate);
         reset();
+        fresh = true; // a layout set before the first process is designed at once, on prepare's thread
     }
 
     void setUnvoiced (const VocoderUnvoiced& in)
@@ -347,7 +355,13 @@ public:
     // A new layout (band count, range, width, slope) while the bank plays dips the output out and back in (a
     // smoothstep of 5 ms each way) and changes the bands at the bottom: the voice's levels follow by frequency,
     // the bands' filters start from rest. A knob that moves the range dips at every change: the host sends the
-    // value once it settles. Before the first process, or while the bank rests, it applies at once.
+    // value once it settles. While the bank rests it comes in without a dip. Called after prepare () and before
+    // the first process, it applies at once, designed on the caller's thread (prepare's).
+    // Otherwise the design (up to 2 ms at 80 bands) is made on the design worker, never on the audio thread
+    // (F-2034): the call costs a few stores and a wake, no lock and no allocation, and the bands change at the dip's
+    // bottom (or at rest, or at the first sample after a reset) once it is made; the voice waits there, silent, in
+    // the rare case it is not made yet. The samples where the bands change then depend on the machine:
+    // setNonRealtime (true) for offline renders.
     void setLayout (const VocoderLayout& l)
     {
         layoutAsked = l;
@@ -361,20 +375,30 @@ public:
         }
         pendingLayout = c;
         layoutWaiting = true;
-        if (! started || idle.asleep())
+        if (nonRealtime ? (! started || idle.asleep()) : fresh)
             switchLayout();
+        else if (! nonRealtime)
+            requestDesign();
     }
     const VocoderLayout& getLayout() const { return layoutWaiting ? pendingLayout : layout; }
 
+    // Offline renders and tests: a layout change is designed at once on the calling thread, at the dip's bottom or
+    // while the bank rests, so the output is the same, bit for bit, on any machine (a design costs up to 2 ms there).
+    // Off by default: the design worker makes it (setLayout).
+    void setNonRealtime (bool on) { nonRealtime = on; }
+    bool isNonRealtime() const { return nonRealtime; }
+    // no layout waits, or the waiting one is designed (it comes in at the dip's bottom or at rest); audio thread only
+    bool layoutDesigned() const { return ! layoutWaiting || nonRealtime || readyDesign() != nullptr; }
+
     // Attack and release of the voice's envelopes at 1 kHz; low bands are slower, high bands faster
-    // (sqrt (1 kHz / f), 0.5 .. 2.5 times)
+    // (sqrt (1 kHz / f), 0.5 .. 2.5 times, from the design)
     void setTimes (double attack, double release)
     {
         attackMs = std::max (0.05, attack);
         releaseMs = std::max (0.05, release);
         for (int b = 0; b < nb; ++b)
         {
-            const double scale = std::clamp (std::sqrt (1000.0 / centres[b]), 0.5, 2.5);
+            const double scale = timeScale[b] > 0.0 ? timeScale[b] : 2.5; // 0 before the first design
             atk[b] = (float) (1.0 - std::exp (-1000.0 / (attackMs * scale * rate)));
             rel[b] = (float) (1.0 - std::exp (-1000.0 / (releaseMs * scale * rate)));
             carrierRate[b] = 1000.0 / (kCarrierMs * scale * rate);
@@ -585,8 +609,15 @@ public:
         resetGate();
         resetShaping();
         ensemble.reset();
+        // a layout still waiting (set less than a design's time before): the worker's design if it is made, else one
+        // made here, the same bit for bit, so a restart plays as a fresh bank (rule 4.6b); up to 2 ms, only then
         if (layoutWaiting)
-            switchLayout();
+        {
+            const Design* d = nonRealtime ? nullptr : readyDesign();
+            switchLayout (d);
+            if (d != nullptr)
+                job->state.store (0, std::memory_order_release);
+        }
         dipState = 0;
         dipPos = 1.0f;
         dipHold = 0;
@@ -597,6 +628,7 @@ public:
         outA = outNow = levelOut;
         snapSpread();
         started = false;
+        fresh = false; // after a reset a layout is designed on the worker (prepare () sets it again)
         gridPos = 0;
         idle.reset(); // everything is at rest
     }
@@ -605,6 +637,7 @@ public:
     void process (const float* voice, const float* carrierL, const float* carrierR, float* outL, float* outR, int n)
     {
         const ScopedNoDenormals noDenormals; // a silent tail never runs through subnormals, whatever the caller set (F-2001)
+        fresh = false; // a layout set from now on is designed on the worker
         // At rest without a voice (the study: no CPU then): once the voice has been silent until every band's
         // envelope is below -140 dB, the bank sleeps and a silent voice gives silence at no cost, whatever the
         // carrier plays. A held sound (freeze, a capture to take) never sleeps. It rests and wakes on the sample,
@@ -689,12 +722,22 @@ private:
     // one piece of a chunk of the grid played: [done, done + m) of the block
     void playPiece (const float* voice, const float* carrierL, const float* carrierR, float* outL, float* outR, int done, int m)
     {
+        // nothing played since prepare or reset: a waiting layout comes in at once if it is made (no dip), else the
+        // voice waits for it at the dip's bottom, silent, as after a rest
+        if (! started && layoutWaiting && ! trySwitchLayout())
+        {
+            dipState = 1;
+            dipPos = 0.0f;
+            dipHold = 0;
+        }
         started = true;
         // the inputs guarded (NaN, inf and absurd levels read as silence), the voice through Input, the dry voice
         // kept for Mix (the outputs may alias the inputs)
         const bool dry = mixNow != 1.0f || mixA != 1.0f || mixTarget != 1.0f;
         takeInputs (voice + done, carrierL + done, carrierR != nullptr ? carrierR + done : nullptr, m);
         const float* v = voiceIn;
+        if (layoutWaiting && ! nonRealtime)
+            requestDesign(); // asked again as soon as the worker has made a design that came too late
         if (layoutWaiting || dipState != 0)
             dipState = layoutWaiting ? 1 : 2; // out to the new bands, or back in once they play (or are dropped)
         switch (ns)
@@ -789,11 +832,18 @@ private:
     // starts from it when the voice comes back) and the grid's place
     void restPiece (const float* carrierL, const float* carrierR, float* outL, float* outR, int done, int m)
     {
-        if (layoutWaiting)
-            switchLayout(); // nothing sounds: no dip
-        dipState = 0;
-        dipPos = 1.0f;
-        dipHold = 0;
+        if (layoutWaiting && ! trySwitchLayout())
+        {
+            dipState = 1; // not designed yet: a voice that comes waits for it at the dip's bottom, silent
+            dipPos = 0.0f;
+            dipHold = 0;
+        }
+        else
+        {
+            dipState = 0; // nothing sounds: no dip
+            dipPos = 1.0f;
+            dipHold = 0;
+        }
         if (noiseGain > 0.0f)
         {
             if (! unvoicedLive)
@@ -818,44 +868,139 @@ private:
         }
     };
 
-    std::complex<double> bandResponse (int b, double W) const
+    // A layout's design: the bands' filters, gains and weights, as computeDesign makes them (on the design worker,
+    // or on the bank's thread at prepare (), reset (), offline or before the first process) and installDesign copies
+    // them into the bank (F-2034).
+    struct Design
     {
-        std::complex<double> h (bandNorm[b], 0.0);
-        for (int s = 0; s < ns; ++s)
-            h *= vocoder_detail::sectionResponse (sections[s][b], W);
+        VocoderLayout layout; // clamped
+        double rate = 0.0;
+        int nb = 0, ns = 1;
+        double edgeLo = 1.0, edgeHi = 1.0;
+        double centres[kMaxBands] {}, logCentres[kMaxBands] {}, timeScale[kMaxBands] {}, bandNorm[kMaxBands] {},
+            anaBw[kMaxBands] {}, carrierDensity[kMaxBands] {}, weightW[kMaxBands] {};
+        float anaGain[kMaxBands] {}, outGain[kMaxBands] {};
+        vocoder_detail::Section sections[kMaxSections][kMaxBands] {};
+        float coefG[kMaxSections][kMaxBands] {}, coefA[kMaxSections][kMaxBands] {}, coefD[kMaxSections][kMaxBands] {},
+            coefR2[kMaxSections][kMaxBands] {};
+    };
+
+    struct DesignJob;
+
+    // The design worker of every bank in the module: one thread, started with the first bank and joined with the last
+    // (no thread outlives the banks). It designs the layouts the banks ask for; the audio thread only stores an
+    // atomic and wakes it (no lock, no allocation). The locks are taken by the worker and by the banks' constructors
+    // and destructors alone.
+    class DesignService
+    {
+    public:
+        static DesignService& get()
+        {
+            static DesignService service;
+            return service;
+        }
+
+        void add (DesignJob* j)
+        {
+            const std::lock_guard<std::mutex> life (lifeLock);
+            {
+                const std::lock_guard<std::mutex> g (jobsLock);
+                jobs.push_back (j);
+            }
+            if (! worker.isRunning())
+                worker.start ([this] { run(); }, 250);
+        }
+
+        void remove (DesignJob* j)
+        {
+            const std::lock_guard<std::mutex> life (lifeLock);
+            bool last = false;
+            {
+                const std::lock_guard<std::mutex> g (jobsLock);
+                jobs.erase (std::remove (jobs.begin(), jobs.end(), j), jobs.end());
+                last = jobs.empty();
+            }
+            if (last)
+                worker.stop();
+        }
+
+        void wake() noexcept { worker.wake(); }
+
+    private:
+        DesignService() : response ((size_t) (2 * kMaxBands * kMaxBands)) {}
+
+        void run()
+        {
+            const std::lock_guard<std::mutex> g (jobsLock);
+            for (DesignJob* j : jobs)
+                if (j->state.load (std::memory_order_acquire) == 1)
+                {
+                    computeDesign (j->ask, j->askRate, j->result, response.data());
+                    j->state.store (2, std::memory_order_release);
+                }
+        }
+
+        std::mutex lifeLock, jobsLock;
+        std::vector<DesignJob*> jobs;
+        std::vector<std::complex<double>> response; // computeDesign's scratch, the worker's alone
+        BackgroundWorker worker; // last: joined before the rest goes
+    };
+
+    // A bank's link to the worker. state 0: the bank holds ask and result; 1: asked, the worker holds them; 2: made
+    // (result is ask at askRate), the bank holds them again. `now` is the bank's own design, made on its thread.
+    struct DesignJob
+    {
+        std::atomic<int> state { 0 };
+        VocoderLayout ask;
+        double askRate = 48000.0;
+        Design result, now;
+        DesignService* service = nullptr;
+
+        DesignJob() : service (&DesignService::get()) { service->add (this); }
+        ~DesignJob() { service->remove (this); }
+        DesignJob (const DesignJob&) = delete;
+        DesignJob& operator= (const DesignJob&) = delete;
+    };
+
+    static std::complex<double> bandResponse (const Design& d, int b, double W)
+    {
+        std::complex<double> h (d.bandNorm[b], 0.0);
+        for (int s = 0; s < d.ns; ++s)
+            h *= vocoder_detail::sectionResponse (d.sections[s][b], W);
         return h;
     }
 
-    void design (const VocoderLayout& l)
+    // the design of a clamped layout at a rate (any thread: it reads nothing of the bank); response: 2 kMaxBands^2
+    static void computeDesign (const VocoderLayout& lay, double atRate, Design& out, std::complex<double>* response)
     {
-        double oldCentres[kMaxBands];
-        const int oldN = nb;
-        std::copy (centres, centres + kMaxBands, oldCentres);
-        layout = clamped (l);
-        nb = layout.bands;
-        const double ratio = std::pow (layout.highHz / layout.lowHz, 1.0 / (nb - 1));
-        edgeLo = std::pow (ratio, -0.5 * layout.width * vocoder_detail::kWidth[(int) layout.slope]);
-        edgeHi = std::pow (ratio, 0.5 * layout.width * vocoder_detail::kWidth[(int) layout.slope]);
+        out.layout = lay;
+        out.rate = atRate;
+        const int nBands = out.nb = lay.bands;
+        const double ratio = std::pow (lay.highHz / lay.lowHz, 1.0 / (nBands - 1));
+        out.edgeLo = std::pow (ratio, -0.5 * lay.width * vocoder_detail::kWidth[(int) lay.slope]);
+        out.edgeHi = std::pow (ratio, 0.5 * lay.width * vocoder_detail::kWidth[(int) lay.slope]);
         double w0[kMaxBands];
-        for (int b = 0; b < nb; ++b)
+        for (int b = 0; b < nBands; ++b)
         {
-            centres[b] = layout.lowHz * std::pow (ratio, (double) b);
-            const auto d = vocoder_detail::designBand (centres[b], ratio, layout.width, layout.slope, rate);
-            ns = d.count;
-            w0[b] = d.w0;
-            bandNorm[b] = d.norm;
-            anaBw[b] = d.f2 - d.f1;
-            for (int s = 0; s < ns; ++s)
+            out.centres[b] = lay.lowHz * std::pow (ratio, (double) b);
+            out.logCentres[b] = std::log (out.centres[b]);
+            out.timeScale[b] = std::clamp (std::sqrt (1000.0 / out.centres[b]), 0.5, 2.5);
+            const auto bd = vocoder_detail::designBand (out.centres[b], ratio, lay.width, lay.slope, atRate);
+            out.ns = bd.count;
+            w0[b] = bd.w0;
+            out.bandNorm[b] = bd.norm;
+            out.anaBw[b] = bd.f2 - bd.f1;
+            for (int s = 0; s < out.ns; ++s)
             {
-                sections[s][b] = d.sections[s];
-                storeSection (d.sections[s], coefG[s][b], coefA[s][b], coefD[s][b], coefR2[s][b]);
+                out.sections[s][b] = bd.sections[s];
+                storeSection (bd.sections[s], out.coefG[s][b], out.coefA[s][b], out.coefD[s][b], out.coefR2[s][b]);
             }
             // density units: the band's analytic signal on white noise of RMS v is complex Gaussian, its magnitude
             // Rayleigh of mean v sqrt (noise gain * pi / 2); the share is of 0 .. 24 kHz (kDensityRate), not of
             // 0 .. fs / 2, so the envelopes of a sound do not move with the rate
-            const double share = d.noiseGain * (rate / kDensityRate);
-            anaGain[b] = (float) (d.norm / std::sqrt (share * 0.5 * kPi));
-            carrierDensity[b] = d.norm * d.norm / share; // a band's mean square to density squared
+            const double share = bd.noiseGain * (atRate / kDensityRate);
+            out.anaGain[b] = (float) (bd.norm / std::sqrt (share * 0.5 * kPi));
+            out.carrierDensity[b] = bd.norm * bd.norm / share; // a band's mean square to density squared
         }
         // weights: the sum near 0 dB at every band centre and halfway between centres (the end bands have no outer
         // neighbour, so centres alone leave a dip inside them): each pass moves a band's weight by the sum at its
@@ -864,21 +1009,21 @@ private:
         // width goes to 0.25 (the halfway points raised there boosted a tone at a centre by 24 dB), and no weight
         // goes above +12 dB (at width 4 and 12 dB/oct the neighbours, of opposite signs, cancel; wide bands need
         // weights far under 0 dB, and get them)
-        const double polarity = layout.slope == VocoderSlope::dB12 ? -1.0 : 1.0;
+        const double polarity = lay.slope == VocoderSlope::dB12 ? -1.0 : 1.0;
         double sign[kMaxBands], w[kMaxBands];
-        for (int b = 0; b < nb; ++b)
+        for (int b = 0; b < nBands; ++b)
         {
             sign[b] = (b & 1) != 0 ? polarity : 1.0;
             w[b] = 1.0;
         }
-        const int points = 2 * nb - 1; // centre b at 2b, halfway b..b+1 at 2b+1
+        const int points = 2 * nBands - 1; // centre b at 2b, halfway b..b+1 at 2b+1
         for (int p = 0; p < points; ++p)
         {
             const double W = (p & 1) == 0 ? w0[p / 2] : std::sqrt (w0[p / 2] * w0[p / 2 + 1]);
-            for (int c = 0; c < nb; ++c)
-                weights[(size_t) (p * nb + c)] = sign[c] * bandResponse (c, W);
+            for (int c = 0; c < nBands; ++c)
+                response[(size_t) (p * nBands + c)] = sign[c] * bandResponse (out, c, W);
         }
-        const double atCentre = layout.width >= 1.0 ? 0.5 : 0.5 + 0.5 * (1.0 - layout.width) / 0.75,
+        const double atCentre = lay.width >= 1.0 ? 0.5 : 0.5 + 0.5 * (1.0 - lay.width) / 0.75,
                      atHalf = 0.5 * (1.0 - atCentre);
         for (int pass = 0; pass < kWeightPasses; ++pass)
         {
@@ -886,28 +1031,104 @@ private:
             for (int p = 0; p < points; ++p)
             {
                 std::complex<double> s (0.0, 0.0);
-                for (int c = 0; c < nb; ++c)
-                    s += w[c] * weights[(size_t) (p * nb + c)];
+                for (int c = 0; c < nBands; ++c)
+                    s += w[c] * response[(size_t) (p * nBands + c)];
                 level[p] = std::log (std::max (1e-6, std::abs (s)));
             }
-            for (int b = 0; b < nb; ++b)
+            for (int b = 0; b < nBands; ++b)
             {
-                const double lo = b > 0 ? level[2 * b - 1] : level[0], hi = b < nb - 1 ? level[2 * b + 1] : level[2 * b];
+                const double lo = b > 0 ? level[2 * b - 1] : level[0], hi = b < nBands - 1 ? level[2 * b + 1] : level[2 * b];
                 w[b] = std::clamp (w[b] * std::exp (-0.5 * (atCentre * level[2 * b] + atHalf * (lo + hi))), 1e-3, 4.0);
             }
         }
-        for (int b = 0; b < nb; ++b)
+        for (int b = 0; b < nBands; ++b)
         {
-            weightW[b] = sign[b] * w[b];
-            outGain[b] = (float) (weightW[b] * bandNorm[b]);
+            out.weightW[b] = sign[b] * w[b];
+            out.outGain[b] = (float) (out.weightW[b] * out.bandNorm[b]);
+        }
+    }
+
+    // a design becomes the bank's (its thread): the bands it covers copied, the synthesis bands, the voice's levels
+    // and the route follow
+    void installDesign (const Design& d)
+    {
+        double oldLog[kMaxBands];
+        const int oldN = nb;
+        const bool had = centres[0] > 0.0;
+        std::copy (logCentres, logCentres + kMaxBands, oldLog);
+        layout = d.layout;
+        nb = d.nb;
+        ns = d.ns;
+        edgeLo = d.edgeLo;
+        edgeHi = d.edgeHi;
+        std::copy (d.centres, d.centres + nb, centres);
+        std::copy (d.logCentres, d.logCentres + nb, logCentres);
+        std::copy (d.timeScale, d.timeScale + nb, timeScale);
+        std::copy (d.bandNorm, d.bandNorm + nb, bandNorm);
+        std::copy (d.anaBw, d.anaBw + nb, anaBw);
+        std::copy (d.carrierDensity, d.carrierDensity + nb, carrierDensity);
+        std::copy (d.weightW, d.weightW + nb, weightW);
+        std::copy (d.anaGain, d.anaGain + nb, anaGain);
+        std::copy (d.outGain, d.outGain + nb, outGain);
+        for (int s = 0; s < ns; ++s)
+        {
+            std::copy (d.sections[s], d.sections[s] + nb, sections[s]);
+            std::copy (d.coefG[s], d.coefG[s] + nb, coefG[s]);
+            std::copy (d.coefA[s], d.coefA[s] + nb, coefA[s]);
+            std::copy (d.coefD[s], d.coefD[s] + nb, coefD[s]);
+            std::copy (d.coefR2[s], d.coefR2[s] + nb, coefR2[s]);
         }
         designSynthesis (formantNow);
         commitSynthesis();
-        if (oldCentres[0] > 0.0) // the slots, the freeze's and the voice's levels follow the spectrum to the new bands
-            for (float* v : { slots[0], slots[1], hold, frozenTarget, frozenMid, frozenNow, env, depthEnv })
-                remapBands (oldCentres, oldN, v);
+        if (had) // the slots, the freeze's and the voice's levels follow the spectrum to the new bands
+            remapBands (oldLog, oldN);
         restartDepth(); // its line was drawn between the old bands
         snapRoute();
+    }
+
+    // a layout designed here, on the bank's thread (up to 2 ms at 80 bands)
+    void design (const VocoderLayout& l)
+    {
+        computeDesign (clamped (l), rate, job->now, weights.data());
+        installDesign (job->now);
+    }
+
+    // the worker's design of the waiting layout at this rate, once made
+    const Design* readyDesign() const
+    {
+        if (job->state.load (std::memory_order_acquire) != 2)
+            return nullptr;
+        const Design& d = job->result;
+        return d.rate == rate && d.layout.sameAs (pendingLayout) ? &d : nullptr;
+    }
+
+    // asks the worker for the waiting layout (audio thread: stores and a wake, no lock); nothing while it designs
+    void requestDesign()
+    {
+        if (job->state.load (std::memory_order_acquire) == 1 || readyDesign() != nullptr)
+            return;
+        job->ask = pendingLayout;
+        job->askRate = rate;
+        job->state.store (1, std::memory_order_release);
+        job->service->wake();
+    }
+
+    // the waiting layout comes in if it is designed (offline: designed here); false while the worker makes it
+    bool trySwitchLayout()
+    {
+        if (nonRealtime)
+        {
+            switchLayout();
+            return true;
+        }
+        if (const Design* d = readyDesign())
+        {
+            switchLayout (d);
+            job->state.store (0, std::memory_order_release);
+            return true;
+        }
+        requestDesign();
+        return false;
     }
 
     static void storeSection (const vocoder_detail::Section& sec, float& g, float& a, float& d, float& r2)
@@ -1776,26 +1997,42 @@ private:
     }
 
     // a per-band state carried to another layout, interpolated in log frequency from the old centres
-    void remapBands (const double* oldC, int oldN, float* v) const
+    // the slots, the freeze's and the voice's levels read at the new bands, between the two old bands around each
+    // (on a log scale; one walk for all of them, no libm call: this runs on the audio thread at a layout's switch)
+    void remapBands (const double* oldLog, int oldN)
     {
-        float out[kMaxBands];
+        int lo[kMaxBands], hi[kMaxBands];
+        double frac[kMaxBands];
+        int i = 0;
         for (int b = 0; b < nb; ++b)
         {
-            const double c = centres[b];
-            if (c <= oldC[0])
-                out[b] = v[0];
-            else if (c >= oldC[oldN - 1])
-                out[b] = v[oldN - 1];
+            const double c = logCentres[b];
+            if (c <= oldLog[0])
+            {
+                lo[b] = hi[b] = 0;
+                frac[b] = 0.0;
+            }
+            else if (c >= oldLog[oldN - 1])
+            {
+                lo[b] = hi[b] = oldN - 1;
+                frac[b] = 0.0;
+            }
             else
             {
-                int i = 0;
-                while (oldC[i + 1] < c)
+                while (oldLog[i + 1] < c) // the centres rise: the walk never goes back
                     ++i;
-                const double f = std::log (c / oldC[i]) / std::log (oldC[i + 1] / oldC[i]);
-                out[b] = (float) (v[i] + f * (v[i + 1] - v[i]));
+                lo[b] = i;
+                hi[b] = i + 1;
+                frac[b] = (c - oldLog[i]) / (oldLog[i + 1] - oldLog[i]);
             }
         }
-        std::copy (out, out + nb, v);
+        float out[kMaxBands];
+        for (float* v : { slots[0], slots[1], hold, frozenTarget, frozenMid, frozenNow, env, depthEnv })
+        {
+            for (int b = 0; b < nb; ++b)
+                out[b] = (float) (v[lo[b]] + frac[b] * (v[hi[b]] - v[lo[b]]));
+            std::copy (out, out + nb, v);
+        }
     }
 
     void resetUnvoiced()
@@ -2065,9 +2302,8 @@ private:
             if (stereo)
                 accR[i] *= g;
         }
-        if (dipState == 1 && dipPos == 0.0f)
+        if (dipState == 1 && dipPos == 0.0f && trySwitchLayout()) // or it waits here, silent, for the design
         {
-            switchLayout();
             dipState = 2;
             dipHold = dipHoldLength;
         }
@@ -2091,13 +2327,16 @@ private:
         return c;
     }
 
-    // the waiting layout becomes the bank's: its filters start from rest, the voice's levels follow by frequency,
-    // the whitening measures the carrier again
-    void switchLayout()
+    // the waiting layout becomes the bank's (designed by the worker, or here): its filters start from rest, the
+    // voice's levels follow by frequency, the whitening measures the carrier again
+    void switchLayout (const Design* designed = nullptr)
     {
         layoutWaiting = false;
         whitenLive = false;
-        design (pendingLayout);
+        if (designed != nullptr)
+            installDesign (*designed);
+        else
+            design (pendingLayout);
         setTimes (attackMs, releaseMs);
         voiceState.clear();
         voiceStateQ.clear();
@@ -2185,7 +2424,7 @@ private:
     double rate = 48000.0, attackMs = 4.0, releaseMs = 40.0;
     VocoderLayout layout;
     int nb = 20, ns = 2;
-    double centres[kMaxBands] {}, bandNorm[kMaxBands] {};
+    double centres[kMaxBands] {}, logCentres[kMaxBands] {}, timeScale[kMaxBands] {}, bandNorm[kMaxBands] {};
     vocoder_detail::Section sections[kMaxSections][kMaxBands] {};
     float coefG[kMaxSections][kMaxBands] {}, coefA[kMaxSections][kMaxBands] {}, coefD[kMaxSections][kMaxBands] {},
         coefR2[kMaxSections][kMaxBands] {};
@@ -2207,7 +2446,8 @@ private:
     // the smoothed gains' distance behind the ramps; the one-pole's decay over 1 .. kChunk samples, and its lag per
     // unit of slope
     float whitenLag[kMaxBands] {}, whitenDecay[kChunk] {}, whitenLagRatio = 0.0f;
-    std::vector<std::complex<double>> weights; // the design's band responses at the centres (allocated once)
+    std::unique_ptr<DesignJob> job; // the bank's link to the design worker (before weights: built first)
+    std::vector<std::complex<double>> weights; // design ()'s band responses at the centres (allocated once)
     // the synthesis bands (moved by the formant shift): current, targets (a glide's chunk end), shape
     double weightW[kMaxBands] {}, anaBw[kMaxBands] {}, edgeLo = 1.0, edgeHi = 1.0;
     float synG[kMaxSections][kMaxBands] {}, synA[kMaxSections][kMaxBands] {}, synD[kMaxSections][kMaxBands] {},
@@ -2277,6 +2517,8 @@ private:
     VocoderLayout pendingLayout;
     VocoderLayout layoutAsked; // as the host set it (prepare clamps it to the rate again)
     bool layoutWaiting = false;
+    bool nonRealtime = false; // layouts designed on the bank's thread (setNonRealtime)
+    bool fresh = true; // prepare () and no process or reset since: a layout set now is designed at once
     int dipState = 0; // 0 none, 1 out, 2 back in
     int dipHold = 0, dipHoldLength = 48; // samples of silence left after a layout change, and their number
     float dipPos = 1.0f, dipStep = 1.0f / 240.0f, chunkFollow = 1.0f;

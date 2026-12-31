@@ -59,6 +59,9 @@ struct GlobalSettings
     int hitDivider = 1;                                              // one hit in n counts (the first one does)
     float hitReleaseMs = 150.0f, hitDepth = 0.5f;                    // the pulse's fall, its depth
     bool hitAnchor = false;                                          // a slice whose attack began early starts on it
+    // F-1886: 0 the pattern follows the clock; n: each hit counted plays the pattern's next n steps, then it
+    // rests (no block) until the next one; a hit before the n steps are over starts the next n at once.
+    int hitSteps = 0;
 };
 
 struct EngineSettings
@@ -146,6 +149,11 @@ public:
             g = 0.0f;
         intClock.reset();
         lastStep = -1;
+        hitChunk = -1;
+        chunkHit = -1;
+        chunkAt = -1;
+        chunkBase = chunkRate = 0.0;
+        heldStep = 0;
         chosen = -1;
         for (auto& w : laneWasOn)
             w = false;
@@ -207,6 +215,11 @@ public:
             g = 0.0f;
         intClock.reset();
         lastStep = -1;
+        hitChunk = -1;
+        chunkHit = -1;
+        chunkAt = -1;
+        chunkBase = chunkRate = 0.0;
+        heldStep = 0;
         chosen = -1;
         for (auto& w : laneWasOn)
             w = false;
@@ -289,6 +302,8 @@ public:
     void restart()
     {
         lastStep = -1;
+        hitChunk = -1; // Steps per hit: the next hit plays the pattern from its first step
+        heldStep = 0;  // and the Step source waits on it
         for (auto& w : laneWasOn)
             w = false;
     }
@@ -697,28 +712,69 @@ private:
         const int beats = set.beats, div = set.divisions;
         const int steps = jmin (Pattern::kMaxSteps, beats * div);
         const double samplesPerBeat = 1.0 / beatsPerSample;
+        const bool byHits = running && set.global.hits && set.global.hitSteps > 0; // Steps per hit (F-1886)
 
         for (int i = 0; i < n;)
         {
             const Clock c { history.getWritten(), origin, offset + i, beatsPerSample, samplesPerBeat, beats, playStart };
-            const double rawF = c.posAt (0) * div;                         // straight
+            // Steps per hit (F-1886): the hits counted at the control points (the same at every buffer size) start
+            // the chunks; the pattern's place is the time since the chunk's hit, and it rests once its steps played
+            bool newChunk = false, resting = false;
+            int inChunk = 0;
+            double rawF = c.posAt (0) * div;                               // straight
+            if (byHits)
+            {
+                const double rate = beatsPerSample * div; // raw steps a sample
+                if (c.counter % kControl == 0)
+                {
+                    countHits (set.global);
+                    if (hitTime >= 0 && hitTime != chunkHit)
+                    {
+                        chunkHit = hitTime;
+                        ++hitChunk;
+                        newChunk = true;
+                        chunkAt = hitTime;
+                        chunkBase = 0.0;
+                        chunkRate = rate;
+                    }
+                }
+                if (hitChunk >= 0 && rate != chunkRate)
+                {
+                    // a change of tempo in mid-chunk: the chunk goes on from where it is, at the new tempo
+                    chunkBase += (double) jmax ((int64_t) 0, c.counter - chunkAt) * chunkRate;
+                    chunkAt = c.counter;
+                    chunkRate = rate;
+                }
+                const double at = hitPlace (c.counter, steps, set.swing, set.global.hitSteps, inChunk);
+                resting = at < 0.0;
+                if (! resting)
+                    rawF = at;
+            }
+            else
+            {
+                hitChunk = -1; // from the next hit when it is on again
+                chunkHit = hitTime;
+                heldStep = 0;
+            }
             const double stepF = swungStepAt (rawF, set.swing, steps);     // swung (the same at 50 %)
-            const int step = jlimit (0, steps - 1, (int) std::floor (stepF + 1.0e-9));
-            const double toNext = (swungStepStart (step + 1, set.swing, steps) - rawF) / div * samplesPerBeat;
+            const int step = resting ? jlimit (0, steps - 1, heldStep)      // resting: the Step source holds
+                                     : jlimit (0, steps - 1, (int) std::floor (stepF + 1.0e-9));
+            const double toNext = resting ? (double) n : (swungStepStart (step + 1, set.swing, steps) - rawF) / div * samplesPerBeat;
             const int toControl = kControl - (int) (c.counter % kControl);
             int len = (int) std::min (std::max (1.0, std::ceil (toNext - 1.0e-6)), (double) jmin (toControl, n - i)); // clamped before the cast (F-1096)
 
-            const bool stepChanged = ! running || step != lastStep;
+            const int stepKey = resting ? kResting : step;
+            const bool stepChanged = ! running || stepKey != lastStep || newChunk;
             const bool control = c.counter % kControl == 0 || stepChanged;
             if (control)
                 updateGlobals (set, c, step, steps, div);
             takeNotes (c.counter);
             if (stepChanged)
             {
-                if (set.keepGestures && running)
+                if (set.keepGestures && running && ! resting)
                     keepGesture (set, step, steps, div);
                 // REC: the knobs in control write the step they start
-                if (set.record != nullptr && running)
+                if (set.record != nullptr && running && ! resting)
                     for (int s = 0; s < kNumSlots; ++s)
                     {
                         if (set.slots[s].knobInControl && set.laneOn[s])
@@ -728,11 +784,23 @@ private:
                     }
                 // the blocks under the play head, read again when the step changes
                 const auto loop = (int64_t) std::floor ((c.ppqAt (0) - c.patternStart) / beats + 1.0e-9);
-                if (lastStep < 0 || loop < lastLoop)
+                if (lastStep == -1 || loop < lastLoop) // not a rest's end (kResting): Steps per hit keeps the pass
                     firstLoop = loop; // play started, or the host jumped back: a first pass again
                 lastLoop = loop;
-                for (int lane = 0; lane < Pattern::kLanes; ++lane)
-                    readBlock (pattern, lane, step, steps, running, loop, set.seed, loop == firstLoop, set.fill);
+                if (byHits)
+                {
+                    // the blocks cut to the chunk; its passes counted from the first hit (conditions, probabilities)
+                    const auto walked = hitChunk * set.global.hitSteps + inChunk;
+                    const auto hitLoop = (int64_t) (walked / jmax (1, steps));
+                    const int chunkFirst = jmax (0, step - inChunk);
+                    for (int lane = 0; lane < Pattern::kLanes; ++lane)
+                        readBlock (pattern, lane, step, steps, ! resting, hitLoop, set.seed, hitLoop == 0, set.fill, chunkFirst);
+                    if (! resting)
+                        heldStep = step;
+                }
+                else
+                    for (int lane = 0; lane < Pattern::kLanes; ++lane)
+                        readBlock (pattern, lane, step, steps, running, loop, set.seed, loop == firstLoop, set.fill);
                 // a Chance block plays one slot, picked by weight when it starts
                 auto& ch = blocks[Pattern::kChanceLane];
                 if (ch.on && (ch.start || chosen < 0))
@@ -825,7 +893,7 @@ private:
                 }
                 laneWasOn[s] = on;
             }
-            lastStep = running ? step : -1;
+            lastStep = running ? stepKey : -1;
 
             history.write (l + i, r + i, len);
             if (set.global.hits)
@@ -959,7 +1027,10 @@ private:
         if (display)
         {
             const Clock end { 0, origin, offset, beatsPerSample, samplesPerBeat, beats, playStart };
-            shownStep = running ? (float) (end.posAt (n) * div) : -1.0f;
+            int inChunk = 0;
+            shownStep = ! running ? -1.0f
+                      : byHits    ? (float) hitPlace (history.getWritten(), steps, set.swing, set.global.hitSteps, inChunk)
+                                  : (float) (end.posAt (n) * div);
         }
     }
 
@@ -1000,6 +1071,49 @@ private:
             liveGlobal[k].store (globalMods[k], rlx);
     }
 
+    // The hits detected so far, one in hitDivider counted (hitTime: the last one's detected sample).
+    void countHits (const GlobalSettings& g)
+    {
+        if (g.hits)
+        {
+            const auto& det = sideConnected ? hitsSide : hitsIn;
+            const bool fromSide = &det == &hitsSide;
+            if (fromSide != hitsFromSide)
+            {
+                hitsFromSide = fromSide; // a side chain came or went: count from its detector's next hit
+                seenHits = det.hits();
+            }
+            seenHits = jmax (seenHits, det.hits() - HitDetector::kLog);
+            for (; seenHits < det.hits(); ++seenHits)
+                if (hitIndex++ % jmax (1, g.hitDivider) == 0)
+                    hitTime = det.hit (seenHits).detected;
+        }
+        else
+        {
+            hitTime = -1; // off: nothing counted, and on again from the next hit
+            hitIndex = 0;
+            seenHits = (sideConnected ? hitsSide : hitsIn).hits();
+        }
+    }
+
+    // Steps per hit (F-1886): where the pattern is at `counter` (raw steps, straight, 0..steps) in the chunk the last
+    // hit started (its perHit steps from step hitChunk x perHit, round the pattern), or -1 while it rests (no hit
+    // yet, or the chunk played). The time since the hit counts at the tempo of each stretch (chunkBase up to chunkAt,
+    // then chunkRate raw steps a sample). inChunk: the step's place in the chunk.
+    double hitPlace (int64_t counter, int steps, double swing, int perHit, int& inChunk) const
+    {
+        inChunk = 0;
+        if (hitChunk < 0 || steps < 1)
+            return -1.0;
+        const int from = (int) (hitChunk * perHit % steps);
+        const double u = swungStepStart (from, swing, steps) + chunkBase + (double) jmax ((int64_t) 0, counter - chunkAt) * chunkRate;
+        const double rounds = std::floor (u / steps);
+        const double x = jlimit (0.0, (double) steps, u - rounds * steps);
+        const int at = jlimit (0, steps - 1, (int) std::floor (swungStepAt (x, swing, steps) + 1.0e-9));
+        inChunk = (int) jlimit (0.0, (double) perHit, rounds * steps + at - from);
+        return inChunk < perHit ? x : -1.0;
+    }
+
     // The global sources at a control point: the sidechain envelope, the seeded random (a new value
     // on its grid, gliding), the step index.
     void updateGlobals (const EngineSettings& set, const Clock& c, int step, int steps, int div)
@@ -1027,28 +1141,9 @@ private:
 
         // the hits detected before this control point (the same at every block size), one in hitDivider counted
         float hitPulse = 0.0f;
-        if (g.hits)
-        {
-            const auto& det = sideConnected ? hitsSide : hitsIn;
-            const bool fromSide = &det == &hitsSide;
-            if (fromSide != hitsFromSide)
-            {
-                hitsFromSide = fromSide; // a side chain came or went: count from its detector's next hit
-                seenHits = det.hits();
-            }
-            seenHits = jmax (seenHits, det.hits() - HitDetector::kLog);
-            for (; seenHits < det.hits(); ++seenHits)
-                if (hitIndex++ % jmax (1, g.hitDivider) == 0)
-                    hitTime = det.hit (seenHits).detected;
-            if (hitTime >= 0)
-                hitPulse = std::exp (-(float) (c.counter - hitTime) / (float) (jmax (1.0f, g.hitReleaseMs) * 0.001 * sr));
-        }
-        else
-        {
-            hitTime = -1; // off: nothing counted, and on again from the next hit
-            hitIndex = 0;
-            seenHits = (sideConnected ? hitsSide : hitsIn).hits();
-        }
+        countHits (g);
+        if (g.hits && hitTime >= 0)
+            hitPulse = std::exp (-(float) (c.counter - hitTime) / (float) (jmax (1.0f, g.hitReleaseMs) * 0.001 * sr));
 
         globalMods[0] = sc; // natural ranges; the depths scale them after each assignment's UNI / BI
         globalMods[1] = randomValue;
@@ -1090,23 +1185,26 @@ private:
             scEnv = 0.0f;
     }
 
-    void readBlock (const Pattern& pattern, int lane, int step, int steps, bool running, int64_t loop, int seed, bool firstPass, bool fill)
+    // chunkFirst: Steps per hit's chunk starts there (F-1886): a block under it starts again on it, as on step 0,
+    // its own settings kept (the rest after the chunk stops it)
+    void readBlock (const Pattern& pattern, int lane, int step, int steps, bool running, int64_t loop, int seed, bool firstPass, bool fill,
+                    int chunkFirst = 0)
     {
         auto& b = blocks[lane];
         b.on = running && pattern.isOn (lane, step);
-        b.start = b.on && (pattern.isStart (lane, step) || step == 0);
+        b.start = b.on && (pattern.isStart (lane, step) || step == 0 || step == chunkFirst);
         if (! b.on)
             return;
         int first = step, last = step;
         pattern.blockAt (lane, step, first, last);
         if (step == 0)
             first = 0; // a block never runs on from the end of the pattern
-        b.first = first;
-        b.length = jmax (1, jmin (last, steps - 1) - first + 1);
+        b.first = jmax (first, chunkFirst);
+        b.length = jmax (1, jmin (last, steps - 1) - b.first + 1);
         b.level = pattern.levelAt (lane, first);
         b.shape = pattern.shapeAt (lane, first);
         b.ratchets = pattern.ratchetsAt (lane, first);
-        b.offset = pattern.offsetAt (lane, first);
+        b.offset = b.first == first ? pattern.offsetAt (lane, first) : 0; // cut by a hit: it starts on the hit
         b.locked = pattern.isLocked (lane, first);
         for (int k = 0; k < kLockValues; ++k)
             b.lock[k] = pattern.lockValue (lane, first, k);
@@ -1197,6 +1295,12 @@ private:
     float globalMods[kNumGlobalMods] {}, globalScales[kNumGlobalMods] {}, scEnv = 0.0f, randomValue = 0.0f;
     bidoo::dsp::HitDetector hitsIn, hitsSide; // the input's attacks, the side chain's (F-1545)
     int64_t hitTime = -1, hitIndex = 0, seenHits = 0; // the last hit counted (detected at), hits seen, counted
+    // Steps per hit (F-1886): the chunk the last hit started (-1: none, the pattern rests), that hit's time, the
+    // step the pattern rests on
+    int64_t hitChunk = -1, chunkHit = -1, chunkAt = -1; // the chunk's count, its hit, where its tempo last changed
+    double chunkBase = 0.0, chunkRate = 0.0;            // raw steps walked up to chunkAt, raw steps a sample since
+    int heldStep = 0;
+    static constexpr int kResting = -2; // lastStep while the pattern waits for a hit
     bool hitsFromSide = false, sideConnected = false;
     int64_t lastGlobalControl = 0;
     float dryL[kChunk] {}, dryR[kChunk] {};
