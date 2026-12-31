@@ -513,6 +513,14 @@ static Bytes id3Tag(size_t body, bool footer) {
   return t;
 }
 
+// An ID3v1 tag, the 128 bytes a song from an MP3 file ends with
+static Bytes id3v1Tag() {
+  Bytes t = {'T', 'A', 'G'};
+  for (int i = 3; i < 128; i++)
+    t.push_back(rnd());
+  return t;
+}
+
 // MPEG-1 Layer III frames, 128 kb/s at 44.1 kHz: 417 bytes each, silent (side info at 0) and each one different
 static const size_t MP3_FRAME = 417;
 static Bytes mp3Frames(int count) {
@@ -560,6 +568,8 @@ struct Mp3Intake {
     mp3dec_frame_info_t info;
     while (pending.size() - pos >= (flush ? 1 : 16384)) {
       size_t k = id3.atFront(pending.data() + pos, pending.size() - pos);
+      if (k == 0)
+        k = id3.v1AtFront(pending.data() + pos, pending.size() - pos);
       if (k) {
         pos += k;
         continue;
@@ -581,7 +591,7 @@ struct Mp3Intake {
 // F-1954: an MP3 after an ID3v2 tag of 600 KB and of 2 MB, as curl hands it in pieces. The tag is dropped as it
 // arrives: never kept, not counted against the 512 KB limit, and every MP3 byte, nothing else, reaches the decoder.
 // Also two tags in a row, a footer, and a tag between two songs, where the last frame before it comes out too and
-// minimp3 never searches inside the tag (F-2014).
+// minimp3 never searches inside the tag (F-2014), behind an ID3v1 tag or a song shorter than minimp3's 10-frame sync.
 static void testId3Drop() {
   struct Case { std::vector<Bytes> parts; const char *name; };
   const Bytes a = mp3Frames(60), b = mp3Frames(45);
@@ -592,12 +602,15 @@ static void testId3Drop() {
     {{id3Tag(300, false), id3Tag(2 * 1024 * 1024, false), a}, "two tags in a row"},
     {{a, id3Tag(600 * 1024, false), b}, "600 KB tag between two songs"},
     {{a, id3Tag(300, false), b}, "300-byte tag between two songs"},
+    {{a, id3v1Tag(), id3Tag(600 * 1024, false), b}, "ID3v1 and 600 KB tags between two songs"},
+    {{mp3Frames(5), id3Tag(300, false), b}, "a 5-frame song, then a tag"},
+    {{id3Tag(300, false), mp3Frames(1), id3Tag(300, false), b}, "a 1-frame song between two tags"},
   };
   for (const Case &k : cases) {
     Bytes stream, audio, tags;
     for (const Bytes &p : k.parts) {
       put(stream, p);
-      put(p[0] == 'I' ? tags : audio, p);
+      put(p[0] == 'I' || p[0] == 'T' ? tags : audio, p);
     }
     for (size_t piece : {(size_t) 16384, (size_t) 1500, (size_t) 7}) { // 7: a tag header cut in two
       Mp3Intake in;
@@ -627,8 +640,13 @@ static void testId3Drop() {
   CHECK(lengths > 1000, "%d headers checked", lengths);
   Bytes cut = mp3Frames(3);
   put(cut, id3Tag(20, false));
-  CHECK(mp3Span(cut.data(), cut.size()) == cut.size(), "span before a frame: %zu", mp3Span(cut.data(), cut.size()));
+  CHECK(mp3Span(cut.data(), cut.size()) == 3 * MP3_FRAME, "span 3 frames before a tag: %zu",
+        mp3Span(cut.data(), cut.size()));
   CHECK(mp3Span(cut.data() + 2 * MP3_FRAME, cut.size() - 2 * MP3_FRAME) == MP3_FRAME, "span before a tag");
+  Bytes eleven = mp3Frames(11);
+  put(eleven, id3Tag(20, false));
+  CHECK(mp3Span(eleven.data(), eleven.size()) == eleven.size(), "span 11 frames before a tag: %zu",
+        mp3Span(eleven.data(), eleven.size()));
   hostile(cut, [](const uint8_t *d, size_t n) { CHECK(mp3Span(d, n) <= n, "span past the end"); });
   // the sniffer looks past every tag in front
   Bytes two = id3Tag(100, false);

@@ -618,11 +618,13 @@ static void keep(StreamCtx &ctx, const uint8_t *d, size_t n) {
   ctx.pending.insert(ctx.pending.end(), d + k, d + n);
 }
 
-// The ID3v2 tags at the read position (between two songs): dropped, the rest as it arrives. minimp3 and the ADTS
-// resync would hunt through them for a sync, and a cover art may hold false ones; mp3Span stops minimp3 at the frame
-// before one, so the tag stays at the read position. True if bytes were dropped.
+// The ID3v2 tags at the read position (between two songs), or an ID3v1 one: dropped, the rest as it arrives. minimp3
+// and the ADTS resync would hunt through them for a sync, and a cover art may hold false ones; mp3Span stops minimp3
+// at the frames before one, so the tag stays at the read position. True if bytes were dropped.
 static bool dropId3(StreamCtx &ctx) {
   size_t k = ctx.id3.atFront(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos);
+  if (k == 0)
+    k = ctx.id3.v1AtFront(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos);
   ctx.pos += k;
   return k > 0;
 }

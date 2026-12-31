@@ -136,6 +136,13 @@ size_t Id3Drop::atFront(const uint8_t *d, size_t n) {
   return off;
 }
 
+size_t Id3Drop::v1AtFront(const uint8_t *d, size_t n) {
+  if (still > 0 || n < 128 || memcmp(d, "TAG", 3) != 0)
+    return 0;
+  dropped += 128;
+  return 128;
+}
+
 size_t mpegFrameLength(const uint8_t *d) {
   int version = (d[1] >> 3) & 3, layer = (d[1] >> 1) & 3, rate = d[2] >> 4, hzIndex = (d[2] >> 2) & 3;
   if (d[0] != 0xFF || (d[1] & 0xE0) != 0xE0 || version == 1 || layer == 0 || rate == 0 || rate == 15 || hzIndex == 3)
@@ -160,10 +167,16 @@ size_t mpegFrameLength(const uint8_t *d) {
 }
 
 size_t mp3Span(const uint8_t *d, size_t n) {
-  if (n < 4)
-    return n;
-  size_t len = mpegFrameLength(d);
-  return len > 0 && len < n && id3Length(d + len, n - len) > 0 ? len : n;
+  size_t off = 0;
+  for (int k = 0; k < 10 && off + 4 <= n; k++) { // minimp3's MAX_FRAME_SYNC_MATCHES
+    size_t len = mpegFrameLength(d + off);
+    if (len == 0 || len >= n - off)
+      break;
+    off += len;
+    if (id3Length(d + off, n - off) > 0 || (n - off >= 3 && memcmp(d + off, "TAG", 3) == 0))
+      return off;
+  }
+  return n;
 }
 
 namespace {

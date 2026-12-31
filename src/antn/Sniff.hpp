@@ -30,14 +30,17 @@ struct Id3Drop {
   // The tags one after another at d: how many bytes of d to drop now. What of the last tag has not arrived yet is
   // left to arriving(). 0 if d does not start with a tag (or not with a whole tag header yet).
   size_t atFront(const uint8_t *d, size_t n);
+  // The ID3v1 tag at d (the 128 bytes, "TAG" first, that end a song taken from an MP3 file): 128 to drop, or 0.
+  size_t v1AtFront(const uint8_t *d, size_t n);
 };
 
 // Length of the MPEG audio frame whose header is at d, padding included (as minimp3 counts it), 0 if d holds no valid
 // header or a free-format one. Needs 4 bytes.
 size_t mpegFrameLength(const uint8_t *d);
-// The bytes the MP3 decoder may see at d: n, or the frame at d alone when an ID3v2 tag follows it (the last frame of a
-// song). minimp3 takes a frame only when the next one's header follows; on a tag it would search on inside it, the
-// frame lost and the tag no longer at the read position to be dropped (F-2014).
+// The bytes the MP3 decoder may see at d: n, or the frames at d up to an ID3v2 or ID3v1 tag met within 10 frames (the
+// end of a song). minimp3 takes a frame only when the next one's header follows, and after a resync only when the
+// next 10 headers match or the buffer ends; on a tag it would search on inside it, the frames lost and the tag no
+// longer at the read position to be dropped (F-2014).
 size_t mp3Span(const uint8_t *d, size_t n);
 
 // ADTS header: 12-bit sync and layer 00 (an MP3 header never has layer 00). Needs 2 bytes; the length 6.
