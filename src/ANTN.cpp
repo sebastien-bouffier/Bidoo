@@ -177,6 +177,8 @@ const size_t NOT_SUPPORTED_BYTES = 512 * 1024;
 const size_t DEMUX_NOT_SUPPORTED_BYTES = 4 * 1024 * 1024;
 // An MP4 file may keep its index (moov) after the samples.
 const size_t MP4_NOT_SUPPORTED_BYTES = 40 * 1024 * 1024;
+// ID3v2 tags skipped before the first audio: past this (no cover weighs it), a stream of tags alone is refused.
+const size_t ID3_MAX_BYTES = 32 * 1024 * 1024;
 // An Ogg packet larger than this is not audio we can use.
 const size_t OGG_MAX_BUFFER = 1024 * 1024;
 // Bytes kept ahead of the FLAC decoder, so it never reads half a frame.
@@ -256,6 +258,8 @@ struct StreamCtx {
   std::vector<uint8_t> pending;
   size_t pos = 0;
   size_t received = 0;
+  // ID3v2 tags, dropped as they arrive whatever their size (F-1954)
+  antn::Id3Drop id3;
   bool decodedAny = false;
   // since the decoders last started again (an HLS discontinuity): the limit on undecodable bytes
   size_t receivedAtRestart = 0;
@@ -608,6 +612,20 @@ static size_t headerCallback(char *buffer, size_t size, size_t nitems, void *use
   return n;
 }
 
+// Bytes for the decoders: what of an ID3v2 tag is still arriving is dropped, never kept (F-1954).
+static void keep(StreamCtx &ctx, const uint8_t *d, size_t n) {
+  size_t k = ctx.id3.arriving(n);
+  ctx.pending.insert(ctx.pending.end(), d + k, d + n);
+}
+
+// The ID3v2 tags at the read position (between two songs): dropped, the rest as it arrives. minimp3 and the ADTS
+// resync would hunt through them for a sync, and a cover art may hold false ones. True if bytes were dropped.
+static bool dropId3(StreamCtx &ctx) {
+  size_t k = ctx.id3.atFront(ctx.pending.data() + ctx.pos, ctx.pending.size() - ctx.pos);
+  ctx.pos += k;
+  return k > 0;
+}
+
 static size_t writeStreamCallback(void *contents, size_t size, size_t nmemb, void *userp) {
   StreamCtx *ctx = (StreamCtx*) userp;
   size_t realsize = size * nmemb;
@@ -623,7 +641,7 @@ static size_t writeStreamCallback(void *contents, size_t size, size_t nmemb, voi
   if (ctx->demux != DEMUX_NONE)
     ctx->module->feedDemux(*ctx, bytes, realsize);
   else
-    ctx->pending.insert(ctx->pending.end(), bytes, bytes + realsize);
+    keep(*ctx, bytes, realsize);
   ctx->module->decode(*ctx, false);
   if (ctx->kind == KIND_PLAYLIST) {
     ctx->text.assign((const char*) ctx->pending.data() + ctx->pos, ctx->pending.size() - ctx->pos);
@@ -742,9 +760,13 @@ void ANTN::detect(StreamCtx &ctx, bool flush) {
     return;
   }
 
-  // An ID3v2 tag in front: wait for its end and some audio after it.
-  size_t off = antn::id3Length(d, n);
-  if (off > 0 && off + DETECT_BYTES > n && !flush)
+  // ID3v2 tags in front, whatever their size (a cover art can weigh megabytes): dropped as they arrive, then wait
+  // for some audio after them.
+  size_t off = ctx.id3.atFront(d, n);
+  ctx.pos += off;
+  d += off;
+  n -= off;
+  if (n < DETECT_BYTES && !flush)
     return;
   antn::Container c = antn::sniffAudio(d, n, flush);
   if (c == antn::Container::NeedMore)
@@ -753,7 +775,6 @@ void ANTN::detect(StreamCtx &ctx, bool flush) {
     c = antn::containerFromType(ct);
 
   ctx.kind = KIND_AUDIO;
-  ctx.pos += std::min(off, n);
   switch (c) {
     case antn::Container::Ogg: ctx.format = FMT_OGG; break;
     case antn::Container::Flac: ctx.format = FMT_FLAC; break;
@@ -783,7 +804,7 @@ void ANTN::feedDemux(StreamCtx &ctx, const uint8_t *d, size_t n) {
     unsupported(ctx, ctx.demux == DEMUX_MP4 ? ctx.mp4.error() : ctx.ts.error());
     return;
   }
-  ctx.pending.insert(ctx.pending.end(), ctx.es.begin(), ctx.es.end());
+  keep(ctx, ctx.es.data(), ctx.es.size());
   bool mpeg = ctx.demux == DEMUX_MP4 ? ctx.mp4.codec() == antn::Mp4Demuxer::Codec::Mpeg
     : ctx.ts.codec() == antn::TsDemuxer::Codec::Mpeg;
   ctx.format = mpeg ? FMT_MP3 : FMT_AAC;
@@ -797,6 +818,7 @@ void ANTN::restartDecoders(StreamCtx &ctx) {
   ctx.pos = 0;
   ctx.receivedAtRestart = ctx.received;
   ctx.decodedSinceRestart = false;
+  ctx.id3.reset();
   ctx.kind = KIND_UNDECIDED;
   ctx.demux = DEMUX_NONE;
   ctx.mp4.reset();
@@ -839,7 +861,11 @@ void ANTN::decode(StreamCtx &ctx, bool flush) {
   }
   size_t limit = ctx.demux == DEMUX_MP4 ? MP4_NOT_SUPPORTED_BYTES
     : (ctx.demux == DEMUX_TS || ctx.hls || ctx.format == FMT_FLAC || ctx.format == FMT_OGG) ? DEMUX_NOT_SUPPORTED_BYTES : NOT_SUPPORTED_BYTES;
-  if (!ctx.decodedSinceRestart && ctx.kind != KIND_PLAYLIST && ctx.kind != KIND_UNSUPPORTED && ctx.received - ctx.receivedAtRestart > limit)
+  // ID3v2 tags are not audio that does not decode (F-1954), up to ID3_MAX_BYTES of them
+  size_t counted = ctx.received - ctx.receivedAtRestart;
+  if (ctx.id3.dropped <= ID3_MAX_BYTES)
+    counted -= std::min(counted, ctx.id3.dropped);
+  if (!ctx.decodedSinceRestart && ctx.kind != KIND_PLAYLIST && ctx.kind != KIND_UNSUPPORTED && counted > limit)
     unsupported(ctx, "not a supported format");
   pendingBytes = ctx.pending.size() - ctx.pos + ctx.flacBuf.size() - ctx.flacPos;
 }
@@ -849,6 +875,8 @@ void ANTN::decodeMp3(StreamCtx &ctx, bool flush) {
   mp3dec_frame_info_t info;
 
   while (!ctx.aborted && ctx.pending.size() - ctx.pos >= (flush ? 1 : DECODE_MIN_BYTES)) {
+    if (dropId3(ctx))
+      continue;
     int samples = mp3dec_decode_frame(&ctx.mp3d, ctx.pending.data() + ctx.pos, (int)(ctx.pending.size() - ctx.pos), pcm, &info);
     if (info.frame_bytes == 0)
       break; // needs more data
@@ -883,6 +911,8 @@ void ANTN::decodeAac(StreamCtx &ctx, bool flush) {
     size_t avail = ctx.pending.size() - ctx.pos;
     if (avail < (flush ? 7 : DECODE_MIN_BYTES))
       break;
+    if (dropId3(ctx))
+      continue;
     uint8_t *p = ctx.pending.data() + ctx.pos;
     if (!isAdtsSync(p)) {
       size_t i = 1;
@@ -1522,7 +1552,7 @@ bool ANTN::runHls(std::string u, std::string text, uint32_t g) {
   ctx.conv.setQuality(10);
   INFO("antN: HLS media playlist %s", u.c_str());
 
-  int64_t next = -1;   // media sequence number of the next segment
+  antn::HlsFollow follow; // where to go on, refresh after refresh (F-1953)
   bool started = false; // a segment has been fed since the start
   std::string mapKey, init;
   int failures = 0;
@@ -1537,21 +1567,20 @@ bool ANTN::runHls(std::string u, std::string text, uint32_t g) {
   };
 
   while (!shouldAbort(g)) {
-    const int64_t firstSeq = pl.mediaSequence;
-    const int64_t lastSeq = firstSeq + (int64_t) pl.segments.size() - 1;
-    const int64_t liveStart = pl.endList ? firstSeq : std::max(firstSeq, lastSeq - (HLS_LIVE_SEGMENTS - 1));
-    if (next < 0)
-      next = liveStart;
-    else if (next < firstSeq || next > lastSeq + 1) {
-      // fallen behind the live window, or the numbering started over: join at the live end
-      WARN("antN: HLS segment %lld is gone, going on at %lld", (long long) next, (long long) liveStart);
-      next = liveStart;
+    bool restart = false;
+    size_t next = follow.place(pl, HLS_LIVE_SEGMENTS, restart);
+    if (restart) {
+      // segments lost (fallen behind the window), or a new stream (its numbering started over): the decoders start
+      // again, with a fade
+      WARN("antN: HLS playlist %s: segments lost or a new stream, going on at segment %lld", u.c_str(),
+           next < pl.segments.size() ? (long long) pl.segments[next].sequence : -1LL);
       restartDecoders(ctx);
     }
 
     bool played = false;
-    while (next <= lastSeq && !shouldAbort(g)) {
-      const antn::HlsSegment &s = pl.segments[(size_t)(next - firstSeq)];
+    while (next < pl.segments.size() && !shouldAbort(g)) {
+      const antn::HlsSegment &s = pl.segments[next];
+      follow.take(pl, next);
       next++;
       if (s.key.method != antn::HlsKey::NONE) {
         setStatus("HLS with encrypted segments: not supported");
@@ -1604,6 +1633,7 @@ bool ANTN::runHls(std::string u, std::string text, uint32_t g) {
       const uint8_t *d = (const uint8_t*) body.data();
       size_t n = body.size();
       ctx.received += n;
+      ctx.id3.still = 0; // a tag never runs from one segment into the next
       if (ctx.kind == KIND_UNDECIDED) {
         // the init section first, then the segments until the format is known
         if (ctx.pending.empty())
@@ -1617,7 +1647,7 @@ bool ANTN::runHls(std::string u, std::string text, uint32_t g) {
       }
       else {
         // packed audio: each segment starts with its own ID3 tag (the timestamp)
-        size_t off = std::min(antn::id3Length(d, n), n);
+        size_t off = ctx.id3.atFront(d, n);
         ctx.pending.insert(ctx.pending.end(), d + off, d + n);
       }
       if (ctx.kind != KIND_UNSUPPORTED)
@@ -1633,7 +1663,7 @@ bool ANTN::runHls(std::string u, std::string text, uint32_t g) {
     if (shouldAbort(g))
       break;
 
-    if (pl.endList && next > lastSeq) {
+    if (pl.endList && next >= pl.segments.size()) {
       // a finished presentation (VOD): decode what is left
       decode(ctx, true);
       if (!ctx.decodedAny && ctx.kind != KIND_UNSUPPORTED)

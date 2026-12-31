@@ -13,6 +13,7 @@ void TsDemuxer::reset() {
   psiPid = pmtPid = audioPid = -1;
   audioCodec = Codec::Unknown;
   inPes = false;
+  synced = false;
   packets = 0;
   why.clear();
 }
@@ -23,17 +24,22 @@ bool TsDemuxer::push(const uint8_t *d, size_t n, std::vector<uint8_t> &es) {
   buf.insert(buf.end(), d, d + n);
   size_t i = 0;
   while (i + TS <= buf.size()) {
-    // a packet starts at a sync byte followed, one packet later, by another (or by the end of what we have)
+    // a packet starts at a sync byte followed, one packet later, by another; right after a packet, the end of what we
+    // have will do (the last packet of a segment). Out of sync, a lone sync byte may be garbage: wait for the next one.
     if (buf[i] != 0x47 || (i + 2 * TS <= buf.size() && buf[i + TS] != 0x47)) {
       i++;
+      synced = false;
       continue;
     }
+    if (i + 2 * TS > buf.size() && !synced)
+      break;
     packet(buf.data() + i, es);
     i += TS;
+    synced = true;
     if (!why.empty())
       break;
   }
-  buf.erase(buf.begin(), buf.begin() + i); // fewer than 188 bytes stay
+  buf.erase(buf.begin(), buf.begin() + i); // fewer than two packets stay
   return why.empty();
 }
 

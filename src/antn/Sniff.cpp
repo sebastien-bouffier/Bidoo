@@ -111,6 +111,31 @@ size_t id3Length(const uint8_t *d, size_t n) {
   return len;
 }
 
+size_t Id3Drop::arriving(size_t n) {
+  size_t k = std::min(still, n);
+  still -= k;
+  dropped += k;
+  return k;
+}
+
+size_t Id3Drop::atFront(const uint8_t *d, size_t n) {
+  size_t off = 0;
+  while (still == 0) {
+    size_t len = id3Length(d + off, n - off);
+    if (len == 0)
+      break;
+    if (len > n - off) {
+      // the rest comes later: dropped as it arrives
+      still = len - (n - off);
+      dropped += n - off;
+      return n;
+    }
+    off += len;
+    dropped += len;
+  }
+  return off;
+}
+
 namespace {
 struct BitReader {
   const uint8_t *d;
@@ -192,7 +217,10 @@ static bool isBoxType(const uint8_t *t) {
 }
 
 Container sniffAudio(const uint8_t *d, size_t n, bool final) {
-  size_t off = id3Length(d, n);
+  // every ID3v2 tag in front, one after another (the last may run past n)
+  size_t off = 0;
+  for (size_t len; off < n && (len = id3Length(d + off, n - off)) > 0; )
+    off += len;
   if (off >= n || n - off < 12)
     return final ? Container::Unknown : Container::NeedMore;
   const uint8_t *p = d + off;

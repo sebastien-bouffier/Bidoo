@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_set>
 
 namespace antn {
 
@@ -233,6 +234,135 @@ std::string pickAudio(const HlsPlaylist &m) {
     if (!lightest || v.bandwidth < lightest->bandwidth)
       lightest = &v;
   return lightest ? lightest->uri : "";
+}
+
+HlsFollow::Name HlsFollow::nameOf(const HlsSegment &s) {
+  Name n;
+  std::string range = "#" + std::to_string(s.start) + "+" + std::to_string(s.length);
+  n.full = s.uri + range;
+  n.path = s.uri.substr(0, s.uri.find_first_of("?#")) + range;
+  return n;
+}
+
+// Segments kept by name, enough for any live window antN follows
+static const size_t TAKEN_MAX = 64;
+// A restart plays at most this many times antN's live segments of a long window
+static const size_t RESTART_SEGMENTS = 4;
+
+size_t HlsFollow::place(const HlsPlaylist &pl, size_t liveSegments, bool &restart) {
+  restart = false;
+  const size_t size = pl.segments.size();
+  if (size == 0)
+    return 0; // nothing to go by: the next playlist will tell
+  std::vector<Name> names;
+  names.reserve(size);
+  for (const HlsSegment &s : pl.segments)
+    names.push_back(nameOf(s));
+  // What tells this playlist's segments apart: their paths (a token in the query may change at each refresh), else
+  // their whole URIs, else nothing (one URI for all): then the numbers alone.
+  auto distinct = [&](std::string Name::*part) {
+    std::vector<const std::string*> v;
+    for (const Name &n : names)
+      v.push_back(&(n.*part));
+    std::sort(v.begin(), v.end(), [](const std::string *a, const std::string *b) { return *a < *b; });
+    return std::adjacent_find(v.begin(), v.end(), [](const std::string *a, const std::string *b) { return *a == *b; })
+           == v.end();
+  };
+  std::string Name::*part = distinct(&Name::path) ? &Name::path : distinct(&Name::full) ? &Name::full : nullptr;
+  auto in = [&](const Name &n, const std::vector<Name> &list) {
+    for (const Name &m : list)
+      if (m.*part == n.*part)
+        return true;
+    return false;
+  };
+
+  const int64_t firstSeq = pl.mediaSequence;
+  bool stale = false;
+  const bool inWindow = next >= firstSeq && next - firstSeq <= (int64_t) size;
+  size_t at;
+  if (!started) {
+    started = true;
+    at = pl.endList ? 0 : size - std::min(size, liveSegments);
+  }
+  else if (!part || taken.empty()) {
+    // the numbers alone: out of the window, segments were lost or the numbering started over
+    at = inWindow ? (size_t) (next - firstSeq) : 0;
+    restart = !inWindow;
+  }
+  else {
+    // the last segment played, where the numbers put it, else anywhere (the segments were renumbered)
+    const Name &last = taken.back();
+    size_t k = inWindow ? (size_t) (next - firstSeq) : 0;
+    size_t found = size;
+    if (k > 0 && names[k - 1].*part == last.*part)
+      found = k - 1;
+    for (size_t i = size; found == size && i-- > 0;)
+      if (names[i].*part == last.*part)
+        found = i;
+    if (found < size) {
+      at = found + 1;
+      namesKnown = true;
+    }
+    else {
+      // Played lately: within the last playlist's worth of segments. A name played long ago may be used again by a
+      // new stream (seg0.ts, seg1.ts... from 0 again).
+      const size_t lately = std::max(size, (size_t) 8);
+      auto playedLately = [&](const Name &n) {
+        for (size_t i = taken.size(), j = 0; i-- > 0 && j < lately; j++)
+          if (taken[i].*part == n.*part)
+            return true;
+        return false;
+      };
+      std::unordered_set<std::string> before; // the last playlist, a hash set: a playlist may hold thousands
+      for (const Name &m : seen)
+        before.insert(m.*part);
+      const Name &end = names[size - 1];
+      bool known = false;
+      for (size_t i = 0; !known && i < size; i++)
+        known = before.count(names[i].*part) > 0 || in(names[i], taken);
+      if (known)
+        namesKnown = true;
+      if (playedLately(end) || (before.count(end.*part) > 0 && !in(end, taken))) {
+        // an older playlist than the last one (a lagging server), or one older than where antN joined: nothing new
+        at = size;
+        stale = true;
+      }
+      else if (known) {
+        // the last segment played is gone: what follows the last one played lately that is still there, else the
+        // window's start (a new stream that uses old names again)
+        at = 0;
+        for (size_t i = size; i-- > 0;)
+          if (playedLately(names[i])) {
+            at = i + 1;
+            break;
+          }
+        restart = true;
+      }
+      else if (namesKnown) {
+        // none of these segments was ever seen: a new stream (the numbering started over) or segments lost
+        at = 0;
+        restart = next != firstSeq;
+      }
+      else {
+        at = inWindow ? k : 0;
+        restart = !inWindow;
+      }
+    }
+  }
+  // A restart in a long window (hours kept behind the live end): near the live end, not at the window's start, whose
+  // segments are the next to go. A short window plays whole.
+  if (restart && !pl.endList)
+    at = std::max(at, size - std::min(size, RESTART_SEGMENTS * std::max(liveSegments, (size_t) 1)));
+  if (!stale)
+    seen = std::move(names); // a stale playlist tells nothing newer than the last one
+  return at;
+}
+
+void HlsFollow::take(const HlsPlaylist &pl, size_t i) {
+  next = pl.segments[i].sequence + 1;
+  if (taken.size() >= TAKEN_MAX)
+    taken.erase(taken.begin());
+  taken.push_back(nameOf(pl.segments[i]));
 }
 
 } // namespace antn
