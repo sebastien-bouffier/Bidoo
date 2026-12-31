@@ -533,9 +533,12 @@ static void ringReads() {
 
 // A change of sample rate (REC on, the buffer recorded at another rate): a sine at 0.9 of the old Nyquist, taken down
 // to a lower rate, leaves nothing above -80 dB but itself where it is still under the new Nyquist (F-1083; Hermite
-// folded it back, at 96 -> 48 kHz near 0 dB)
-static double worstAlias(double fromRate, double toRate) {
-	const double f = 0.45 * fromRate;
+// folded it back, at 96 -> 48 kHz near 0 dB). Taken up to a rate over 1 / 0.9 of the old one, the read is slower than
+// 0.9x: the images of the top of the old band (0.46, 0.48 of it) lie just above the old Nyquist, where the plain Good
+// kernel left them about 12 dB down (an octave-down grain then played them at 12.5 kHz); StepKernels' pitchDown()
+// stops them (F-2012, as F-1978)
+static double worstAlias(double fromRate, double toRate, double tone = 0.45) {
+	const double f = tone * fromRate;
 	const int64_t n = (int64_t)(fromRate * 1.0);
 	std::vector<float> l((size_t)n), r((size_t)n);
 	for (int64_t i = 0; i < n; i++)
@@ -575,6 +578,13 @@ static void resampleNoAlias() {
 		std::printf("resample %.0f -> %.0f: worst alias %.1f dB\n", rt[0], rt[1], a);
 		CHECK(a < -80.0, "resample %.0f -> %.0f: alias %.1f dB", rt[0], rt[1], a);
 	}
+	const double up[][2] = {{48000.0, 96000.0}, {44100.0, 96000.0}, {44100.0, 88200.0}};
+	for (auto &rt : up)
+		for (double tone : {0.46, 0.48}) {
+			const double a = worstAlias(rt[0], rt[1], tone);
+			std::printf("resample %.0f -> %.0f, a tone at %.2f of the old rate: worst image %.1f dB\n", rt[0], rt[1], tone, a);
+			CHECK(a < -80.0, "resample %.0f -> %.0f, tone at %.2f: image %.1f dB", rt[0], rt[1], tone, a);
+		}
 }
 
 int main() {

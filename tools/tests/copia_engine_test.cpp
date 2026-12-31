@@ -1,6 +1,6 @@
 // cOPIA's engine without Rack: the loops' memory made for the rate (F-1069), a loop read back from the patch
-// waiting for the audio to leave the loop it writes into (F-1067), the band-limited loop read above 1x (F-1068), and
-// the effect knob's saved places (F-1946).
+// waiting for the audio to leave the loop it writes into (F-1067), the band-limited loop read above 1x (F-1068) and
+// below 0.9x (F-2012), and the effect knob's saved places (F-1946).
 //   g++ -std=c++20 -O2 -D_USE_MATH_DEFINES -DPFFFT_STATIC_DEFINE -I src/dep/bidoo-dsp -I src/dep/bidoo-dsp/third_party/pffft
 //       -c src/dep/bidoo-dsp/src/Fft.cpp -o Fft.o
 //   gcc -O2 -DPFFFT_STATIC_DEFINE -c src/dep/bidoo-dsp/third_party/pffft/pffft*.c
@@ -127,6 +127,140 @@ static void bandLimitedRead() {
 	}
 }
 
+// F-2012: a loop read slower than 0.9x (a tempo below the capture's) is an upsampling read, whose images of the top of
+// the loop's band lie just above 0.5 of its rate, at (1 - f) step of the output. The plain Good kernel's transition is
+// centred on 0.5 and let them through about 12 dB down (a 22 kHz partial at 0.5x left an image at 12.5 kHz); the
+// read takes StepKernels' pitchDown(), whose stop band starts at 0.5, as HistoryTap's slow heads do (F-1978).
+static double slowImageDb(double f, double step) {
+	static Loop lp;
+	const int64_t n = 1 << 16;
+	lp.allocate(n);
+	lp.pre = 0;
+	lp.frames = n;
+	for (int64_t i = 0; i < n; i++)
+		lp.l[(size_t)i] = lp.r[(size_t)i] = (float)std::sin(2.0 * M_PI * f * (double)i);
+	constexpr int m = 16384;
+	const double g = (1.0 - f) * step;
+	double a = 0.0, b = 0.0;
+	for (int i = 0; i < m; i++) {
+		float l, r;
+		Engine::readLoop(lp, 1000.25 + (double)i * step, step, l, r);
+		const double w = 0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i / (double)m);   // Hann: the tone itself leaks nothing
+		a += w * l * std::sin(2.0 * M_PI * g * i);
+		b += w * l * std::cos(2.0 * M_PI * g * i);
+	}
+	return 20.0 * std::log10(4.0 * std::sqrt(a * a + b * b) / (double)m + 1e-30);
+}
+static void slowRead() {
+	bidoo::dsp::StepKernels::shared();
+	double worst = -300.0;
+	for (double step : {0.5, 0.75}) {
+		for (double f : {0.46, 0.48}) {
+			const double img = slowImageDb(f, step);
+			std::printf("read %.2fx: a tone at %.2f of the loop's rate, image at %.3f of the output %.1f dB\n", step, f,
+			            (1.0 - f) * step, img);
+			worst = std::max(worst, img);
+		}
+		const double pass = readRms(0.2, step);
+		CHECK(std::fabs(pass - M_SQRT1_2) < 0.01, "passband at %.2fx: rms %.3f", step, pass);
+	}
+	CHECK(worst < -80.0, "a slow read lets an image of the top of the band through at %.1f dB", worst);
+}
+
+// F-2012: the step that chooses the loop's kernel. The read itself: from 0.88 to 0.9x the kernel blends from
+// pitchDown into the Good kernel, so a step a few in 10^4 off (a pulse clock's tempo moves by that much from one pulse
+// to the next; COPIA.cpp's free clock rounds by far less, but always to the same side) moves the read by a few
+// hundredths of the switch it made there; at 1x the Good kernel holds up to 1.001x, so a clock that lands either side
+// of 1 changes nothing. A white-noise loop shows any change: above 0.4 of its rate the kernels differ by several dB.
+// Then the engine: it chooses the kernel for the clock's tempo, not for the step of each sample, where a pulse
+// clock's position holds half a sample below the next pulse and one or two samples a pulse move half as far.
+static void steadyKernel() {
+	bidoo::dsp::StepKernels::shared();
+	static Loop lp;
+	const int64_t n = 1 << 16;
+	lp.allocate(n);
+	lp.pre = 0;
+	lp.frames = n;
+	uint32_t seed = 12345u;
+	for (int64_t i = 0; i < n; i++) {
+		seed = seed * 1664525u + 1013904223u;
+		lp.l[(size_t)i] = (float)((double)(seed >> 8) / 8388608.0 - 1.0);
+		seed = seed * 1664525u + 1013904223u;
+		lp.r[(size_t)i] = (float)((double)(seed >> 8) / 8388608.0 - 1.0);
+	}
+	// the largest change, against the read at exactly `ratio`, of the read at the steps stepAt(i) gives
+	auto change = [&](double ratio, auto &&stepAt) {
+		double worst = 0.0;
+		for (int i = 0; i < 16384; i++) {
+			const double at = 1000.25 + (double)i * ratio;
+			float l, r, el, er;
+			Engine::readLoop(lp, at, stepAt(i), l, r);
+			Engine::readLoop(lp, at, ratio, el, er);
+			worst = std::max(worst, (double)std::max(std::fabs(l - el), std::fabs(r - er)));
+		}
+		return worst;
+	};
+	const double framesPerBeat = 96000.0 / 4.0;   // 4 beats captured at 120 BPM at 48 kHz, as source() divides
+	const double kernels = change(0.9, [](int) { return 0.85; });   // pitchDown against the Good kernel
+	for (double ratio : {0.9, 1.0}) {
+		double ppq = 0.0;
+		const double inc = 120.0 * ratio / 60.0 / 48000.0;
+		for (int k = 0; k < 48000 * 20; k++)   // 20 s in: the position's rounding grows with it
+			ppq += inc;
+		int below = 0, above = 0;
+		const double rounded = change(ratio, [&](int) {
+			const double prev = ppq;
+			ppq += inc;
+			const double step = framesPerBeat * (ppq - prev);
+			below += step < ratio;
+			above += step > ratio;
+			return step;
+		});
+		// a pulse clock's tempo, 5 in 10^4 either side from one pulse (1111 samples at 108 BPM, 24 PPQN) to the next
+		const double wobble = change(ratio, [&](int i) { return ratio * ((i / 1111) % 2 ? 1.0005 : 0.9995); });
+		std::printf("read at a clock's %.1fx: rounded under %d times, over %d, change %.2g; tempo +-5e-4, change %.2g "
+		            "(pitchDown against Good: %.2f)\n", ratio, below, above, rounded, wobble, kernels);
+		const double most = ratio < 1.0 ? 0.05 * kernels : 1e-6;
+		CHECK(rounded < most && wobble < most, "a clock's step switches the kernel at %.1fx: %.2g, %.2g off the exact step",
+		      ratio, rounded, wobble);
+	}
+
+	auto e = std::make_unique<Engine>();
+	e->prepare(48000.0);
+	bidoo::dsp::PulseClock clock;
+	clock.setPpqn(24);
+	const double period = 48000.0 * 60.0 / (108.0 * 24.0);   // 1111.1 samples: pulses 1111 or 1112 apart
+	Controls ctl;
+	float in[kBlock] = {}, oL[kBlock], oR[kBlock], wL[kBlock], wR[kBlock];
+	double ppq[kBlock];
+	double nextPulse = 0.0, prev = 0.0, lo = 1e9, hi = 0.0, rawLo = 1e9, rawHi = 0.0;
+	int64_t t = 0;
+	for (int b = 0; b < 48000 * 3 / kBlock; b++) {
+		for (int i = 0; i < kBlock; i++, t++) {
+			const bool pulse = (double)t >= nextPulse;
+			if (pulse)
+				nextPulse += period;
+			clock.tick(pulse, 48000.0);
+			ppq[i] = clock.position();
+			if (t > 48000) {
+				rawLo = std::min(rawLo, ppq[i] - prev);
+				rawHi = std::max(rawHi, ppq[i] - prev);
+			}
+			prev = ppq[i];
+		}
+		e->process(in, in, ppq, clock.running(), clock.bpm(), false, ctl, oL, oR, wL, wR);
+		if (t > 48000) {
+			lo = std::min(lo, e->readStep);
+			hi = std::max(hi, e->readStep);
+		}
+	}
+	const double nominal = 108.0 / 60.0 / 48000.0;
+	std::printf("pulse clock at 108 BPM: the clock moves %.3f to %.3f of its speed a sample, the kernel's step %.5f to "
+	            "%.5f\n", rawLo / nominal, rawHi / nominal, lo / nominal, hi / nominal);
+	CHECK(lo / nominal > 0.999 && hi / nominal < 1.001, "the kernel's step follows a pulse clock's pulses: %.5f to %.5f",
+	      lo / nominal, hi / nominal);
+}
+
 // a loop of whole sine cycles read across its end: the wrap reads the start again, no jump
 static void wrapRead() {
 	static Loop lp;
@@ -138,7 +272,7 @@ static void wrapRead() {
 	for (int64_t i = 0; i < n; i++)
 		lp.l[(size_t)i] = lp.r[(size_t)i] = (float)std::sin(2.0 * M_PI * f * (double)i);
 	double worst = 0.0;
-	for (double step : {1.0, 1.5, 3.0}) {
+	for (double step : {0.5, 0.89, 1.0, 1.5, 3.0}) {
 		for (double at = (double)n - 80.0; at < (double)n + 80.0; at += step) {
 			float l, r;
 			Engine::readLoop(lp, std::fmod(at, (double)n), step, l, r);
@@ -173,6 +307,8 @@ int main() {
 	wrapRead();
 	installWait();
 	bandLimitedRead();
+	slowRead();
+	steadyKernel();
 	std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }

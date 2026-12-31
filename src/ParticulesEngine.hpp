@@ -148,7 +148,12 @@ struct Buffer {
 			step *= 0.5;
 			level++;
 		}
-		const StepKernels::Kernel k = StepKernels::shared().forStep(step, level > 0, StepKernels::levelStop());
+		// up to a rate over 1 / 0.9 of the old one, pitchDown(): the plain kernel left the images of the top of the old
+		// band just above its Nyquist, about 12 dB down, for an octave-down grain to play (F-2012)
+		const StepKernels &ks = StepKernels::shared();
+		const StepKernels::Kernel k = level == 0 && step < StepKernels::kDownBelow
+		                                  ? ks.pitchDown()
+		                                  : ks.forStep(step, level > 0, StepKernels::levelStop());
 		const int taps = k.taps, phases = StepKernels::kPhases;
 		const float *dl = cl.data(level), *dr = cr.data(level);
 		const int len = cl.length(level);
