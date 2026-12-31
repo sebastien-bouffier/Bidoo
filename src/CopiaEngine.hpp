@@ -45,7 +45,7 @@ inline const EffectChoice kEffects[] = {
 	{g::Fx::Flanger, "Flange"}, {g::Fx::Phaser, "Phaser"}, {g::Fx::FilterPattern, "F.Patt"}, {g::Fx::Reactor, "React"},
 	{g::Fx::Stretch, "Strtch"}, {g::Fx::Varispeed, "VSpeed"}, {g::Fx::Pitch, "Pitch"}, {g::Fx::Freeze, "Freeze"},
 	{g::Fx::Smear, "Smear"}, {g::Fx::Scatter, "Scattr"}, {g::Fx::Spread, "Spread"}, {g::Fx::Twist, "Twist"},
-	{g::Fx::Cascade, "Cascad"}, {g::Fx::Corrupt, "Corrpt"},
+	{g::Fx::Cascade, "Cascad"}, {g::Fx::Corrupt, "Corrpt"}, {g::Fx::Vocoder, "Vocodr"},
 };
 constexpr int kNumEffects = (int)(sizeof(kEffects) / sizeof(kEffects[0]));
 
