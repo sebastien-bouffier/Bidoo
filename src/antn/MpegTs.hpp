@@ -26,6 +26,7 @@ private:
   int audioPid = -1;
   Codec audioCodec = Codec::Unknown;
   bool inPes = false;
+  bool synced = false; // buf starts right after a packet
   size_t packets = 0;
   std::string why;
 };

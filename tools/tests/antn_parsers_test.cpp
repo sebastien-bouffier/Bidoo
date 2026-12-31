@@ -500,6 +500,124 @@ static void testId3AndAdts() {
   }
 }
 
+// An ID3v2.4 tag of `body` random bytes (a cover art), with its footer if asked
+static Bytes id3Tag(size_t body, bool footer) {
+  Bytes t = {'I', 'D', '3', 4, 0, (uint8_t)(footer ? 0x10 : 0), (uint8_t)((body >> 21) & 0x7F),
+             (uint8_t)((body >> 14) & 0x7F), (uint8_t)((body >> 7) & 0x7F), (uint8_t)(body & 0x7F)};
+  for (size_t i = 0; i < body; i++)
+    t.push_back(rnd());
+  if (footer)
+    put(t, Bytes{'3', 'D', 'I', 4, 0, 0x10, t[6], t[7], t[8], t[9]});
+  return t;
+}
+
+// MPEG-1 Layer III frames, 128 kb/s at 44.1 kHz: 417 bytes each
+static const size_t MP3_FRAME = 417;
+static Bytes mp3Frames(int count) {
+  Bytes m;
+  for (int k = 0; k < count; k++) {
+    put(m, Bytes{0xFF, 0xFB, 0x90, 0x00});
+    for (size_t i = 4; i < MP3_FRAME; i++)
+      m.push_back((uint8_t)(k + i) & 0x7F);
+  }
+  return m;
+}
+
+// antN's intake as ANTN.cpp does it, Rack left out: writeStreamCallback, detect, the MP3 decoder's resync (a frame
+// expected where the bytes do not start with one counts as garbage: minimp3 would hunt through it for a sync).
+struct Mp3Intake {
+  Id3Drop id3;
+  Bytes pending, decoded;
+  size_t pos = 0, received = 0, held = 0, garbage = 0;
+  bool decided = false, overLimit = false;
+  void arrive(const uint8_t *d, size_t n) {
+    received += n;
+    size_t k = id3.arriving(n);
+    pending.insert(pending.end(), d + k, d + n);
+    if (!decided && pending.size() - pos >= 4096) {
+      pos += id3.atFront(pending.data() + pos, pending.size() - pos);
+      decided = pending.size() - pos >= 4096; // then sniffs the audio after the tags
+    }
+    if (decided)
+      decode(false);
+    if (pos == pending.size()) {
+      pending.clear();
+      pos = 0;
+    }
+    held = std::max(held, pending.size());
+    // the limit on bytes that do not decode (NOT_SUPPORTED_BYTES)
+    size_t counted = received - std::min(received, id3.dropped);
+    if (decoded.empty() && counted > 512 * 1024)
+      overLimit = true;
+  }
+  void decode(bool flush) {
+    while (pending.size() - pos >= (flush ? 1 : 16384)) {
+      size_t k = id3.atFront(pending.data() + pos, pending.size() - pos);
+      if (k) {
+        pos += k;
+        continue;
+      }
+      if (pending.size() - pos < MP3_FRAME)
+        break;
+      if (pending[pos] != 0xFF || pending[pos + 1] != 0xFB) {
+        garbage++;
+        pos++;
+        continue;
+      }
+      decoded.insert(decoded.end(), pending.begin() + pos, pending.begin() + pos + MP3_FRAME);
+      pos += MP3_FRAME;
+    }
+  }
+};
+
+// F-1954: an MP3 after an ID3v2 tag of 600 KB and of 2 MB, as curl hands it in pieces. The tag is dropped as it
+// arrives: never kept, not counted against the 512 KB limit, and every MP3 byte, nothing else, reaches the decoder.
+// Also two tags in a row, a footer, and a tag between two songs.
+static void testId3Drop() {
+  struct Case { std::vector<Bytes> parts; const char *name; };
+  const Bytes a = mp3Frames(60), b = mp3Frames(45);
+  Case cases[] = {
+    {{id3Tag(600 * 1024, false), a}, "600 KB tag"},
+    {{id3Tag(2 * 1024 * 1024, false), a}, "2 MB tag"},
+    {{id3Tag(600 * 1024, true), a}, "600 KB tag with a footer"},
+    {{id3Tag(300, false), id3Tag(2 * 1024 * 1024, false), a}, "two tags in a row"},
+    {{a, id3Tag(600 * 1024, false), b}, "600 KB tag between two songs"},
+  };
+  for (const Case &k : cases) {
+    Bytes stream, audio, tags;
+    for (const Bytes &p : k.parts) {
+      put(stream, p);
+      put(p[0] == 'I' ? tags : audio, p);
+    }
+    for (size_t piece : {(size_t) 16384, (size_t) 1500, (size_t) 7}) { // 7: a tag header cut in two
+      Mp3Intake in;
+      for (size_t at = 0; at < stream.size(); at += piece)
+        in.arrive(stream.data() + at, std::min(piece, stream.size() - at));
+      in.decode(true);
+      CHECK(!in.overLimit, "%s in %zu-byte pieces: the tag counted as undecodable audio", k.name, piece);
+      CHECK(in.held <= 64 * 1024, "%s in %zu-byte pieces: %zu bytes held", k.name, piece, in.held);
+      CHECK(in.garbage == 0, "%s in %zu-byte pieces: %zu bytes of the tag reached the decoder", k.name, piece, in.garbage);
+      CHECK(in.decoded == audio, "%s in %zu-byte pieces: %zu of %zu MP3 bytes decoded", k.name, piece, in.decoded.size(),
+            audio.size());
+      CHECK(in.id3.dropped == tags.size(), "%s in %zu-byte pieces: %zu of %zu tag bytes dropped", k.name, piece,
+            in.id3.dropped, tags.size());
+    }
+  }
+  // the sniffer looks past every tag in front
+  Bytes two = id3Tag(100, false);
+  put(two, id3Tag(50, true));
+  put(two, adtsFrames(6, true));
+  CHECK(sniffAudio(two.data(), two.size(), false) == Container::Adts, "ADTS behind two tags sniffed as %s",
+        containerName(sniffAudio(two.data(), two.size(), false)));
+  CHECK(sniffAudio(two.data(), 140, false) == Container::NeedMore, "a second tag cut short");
+  hostile(two, [](const uint8_t *d, size_t n) {
+    Id3Drop x;
+    size_t k = x.atFront(d, n);
+    CHECK(k <= n, "dropped %zu of %zu", k, n);
+    CHECK(x.arriving(n) <= n, "arriving");
+  });
+}
+
 static void testSniff() {
   struct { Bytes data; Container want; const char *name; } cases[] = {
     {adtsFrames(6, true), Container::Adts, "ADTS"},
@@ -548,6 +666,14 @@ static void testTs() {
     at += n;
   }
   CHECK(out == es, "TS in pieces (%zu of %zu bytes)", out.size(), es.size());
+  // a first piece of less than two packets, with a false sync byte in front: not taken for a packet (it lost the PAT)
+  for (size_t first : {(size_t) 190, (size_t) 250, (size_t) 377}) {
+    d.reset();
+    out.clear();
+    d.push(noisy.data(), first, out);
+    d.push(noisy.data() + first, noisy.size() - first, out);
+    CHECK(out == es, "TS after a %zu-byte first piece (%zu of %zu bytes)", first, out.size(), es.size());
+  }
   // MP3 in TS, then a codec we do not play
   d.reset();
   out.clear();
@@ -944,10 +1070,182 @@ static void testHls() {
   }
 }
 
+// A live media playlist: its first number and its segments' names (an ENDLIST one with end).
+static HlsPlaylist livePlaylist(int64_t seq, const std::vector<std::string> &names, bool end = false) {
+  std::string t = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:" + std::to_string(seq) + "\n";
+  for (const std::string &n : names)
+    t += "#EXTINF:6,\n" + n + "\n";
+  if (end)
+    t += "#EXT-X-ENDLIST\n";
+  HlsPlaylist pl;
+  std::string why;
+  CHECK(parseHls(t, "http://h.org/live/p.m3u8", pl, why) && pl.segments.size() == names.size(), "live playlist: %s",
+        why.c_str());
+  return pl;
+}
+
+// Segments a<first>..a<last> (prefix and suffix around the number)
+static std::vector<std::string> run(const char *prefix, int64_t first, int64_t last, const char *suffix = ".aac") {
+  std::vector<std::string> v;
+  for (int64_t k = first; k <= last; k++)
+    v.push_back(prefix + std::to_string(k) + suffix);
+  return v;
+}
+
+// antN's HLS loop without the network: each refresh, what it plays, as "name,name" (the URI's last part).
+struct HlsListener {
+  HlsFollow follow;
+  bool restart = false;
+  std::string refresh(const HlsPlaylist &pl) {
+    std::string played;
+    size_t i = follow.place(pl, 3, restart);
+    for (; i < pl.segments.size(); i++) {
+      follow.take(pl, i);
+      const std::string &u = pl.segments[i].uri;
+      std::string name = u.substr(u.find_last_of('/') + 1);
+      played += (played.empty() ? "" : ",") + name.substr(0, name.find('?'));
+    }
+    return played;
+  }
+};
+
+// F-1953: a radio whose numbering starts over, or that renumbers its segments, without EXT-X-DISCONTINUITY-SEQUENCE:
+// no segment replayed, none skipped; a jump past the window goes on at the window's start, with a fade.
+static void testHlsFollow() {
+  auto expect = [](HlsListener &l, const HlsPlaylist &pl, const char *played, bool restart, const char *what) {
+    std::string got = l.refresh(pl);
+    CHECK(got == played && l.restart == restart, "%s: played \"%s\"%s, want \"%s\"%s", what, got.c_str(),
+          l.restart ? " (restart)" : "", played, restart ? " (restart)" : "");
+  };
+  {
+    HlsListener l;
+    expect(l, livePlaylist(100, run("a", 100, 105)), "a103.aac,a104.aac,a105.aac", false, "join");
+    expect(l, livePlaylist(101, run("a", 101, 106)), "a106.aac", false, "slide");
+    expect(l, livePlaylist(101, run("a", 101, 106)), "", false, "same playlist");
+    expect(l, livePlaylist(103, run("a", 103, 108)), "a107.aac,a108.aac", false, "slide by two");
+    expect(l, livePlaylist(102, run("a", 102, 107)), "", false, "stale playlist");
+    expect(l, livePlaylist(100, run("a", 100, 105)), "", false, "staler playlist");
+    expect(l, livePlaylist(104, run("a", 104, 109)), "a109.aac", false, "fresh again");
+    expect(l, livePlaylist(0, run("b", 0, 4)), "b0.aac,b1.aac,b2.aac,b3.aac,b4.aac", true, "numbering back to 0");
+    expect(l, livePlaylist(1, run("b", 1, 5)), "b5.aac", false, "slide after the reset");
+    expect(l, livePlaylist(3, run("c", 3, 8)), "c3.aac,c4.aac,c5.aac,c6.aac,c7.aac,c8.aac", true,
+           "numbering back below the last played, inside the window");
+    expect(l, livePlaylist(0, run("c", 5, 9)), "c9.aac", false, "renumbered from 0");
+    expect(l, livePlaylist(7, run("c", 9, 12)), "c10.aac,c11.aac,c12.aac", false, "renumbered again");
+    expect(l, livePlaylist(200, run("d", 200, 205)), "d200.aac,d201.aac,d202.aac,d203.aac,d204.aac,d205.aac", true,
+           "jump forward past the window");
+    expect(l, livePlaylist(207, run("d", 207, 212)), "d207.aac,d208.aac,d209.aac,d210.aac,d211.aac,d212.aac", true,
+           "a segment lost");
+  }
+  {
+    // a token in the query, new at each refresh
+    HlsListener l;
+    expect(l, livePlaylist(10, run("t", 10, 14, ".ts?tok=1")), "t12.ts,t13.ts,t14.ts", false, "token: join");
+    expect(l, livePlaylist(11, run("t", 11, 15, ".ts?tok=2")), "t15.ts", false, "token: slide");
+    expect(l, livePlaylist(0, run("t", 13, 16, ".ts?tok=3")), "t16.ts", false, "token: renumbered");
+    expect(l, livePlaylist(3, run("u", 3, 7, ".ts?tok=4")), "u3.ts,u4.ts,u5.ts,u6.ts,u7.ts", true, "token: reset");
+  }
+  {
+    // names that change at each refresh: the numbers alone
+    HlsListener l;
+    expect(l, livePlaylist(50, run("s1/a", 50, 55)), "a53.aac,a54.aac,a55.aac", false, "new names: join");
+    expect(l, livePlaylist(51, run("s2/a", 51, 56)), "a56.aac", false, "new names: slide");
+    expect(l, livePlaylist(53, run("s3/a", 53, 58)), "a57.aac,a58.aac", false, "new names: slide by two");
+    expect(l, livePlaylist(80, run("s4/a", 80, 85)), "a80.aac,a81.aac,a82.aac,a83.aac,a84.aac,a85.aac", true,
+           "new names: jump");
+    expect(l, livePlaylist(0, run("s5/a", 0, 4)), "a0.aac,a1.aac,a2.aac,a3.aac,a4.aac", true, "new names: back to 0");
+  }
+  {
+    // names used again and again (seg0..seg9), and one name for every segment
+    HlsListener l;
+    std::string all, want;
+    for (int64_t seq = 100; seq < 130; seq++) {
+      std::vector<std::string> names;
+      for (int64_t k = seq; k < seq + 6; k++)
+        names.push_back("seg" + std::to_string(k % 10) + ".ts");
+      std::string got = l.refresh(livePlaylist(seq, names));
+      all += (all.empty() || got.empty() ? "" : ",") + got;
+      CHECK(!l.restart, "names used again: restart at %lld", (long long) seq);
+    }
+    for (int64_t k = 103; k < 135; k++)
+      want += (want.empty() ? "" : ",") + ("seg" + std::to_string(k % 10) + ".ts");
+    CHECK(all == want, "names used again: played %s", all.c_str());
+    HlsListener one;
+    std::vector<std::string> same(5, "live.aac");
+    expect(one, livePlaylist(0, same), "live.aac,live.aac,live.aac", false, "one name: join");
+    expect(one, livePlaylist(1, same), "live.aac", false, "one name: slide");
+  }
+  auto names = [](const std::vector<std::string> &v) {
+    std::string t;
+    for (const std::string &n : v)
+      t += (t.empty() ? "" : ",") + n;
+    return t;
+  };
+  {
+    // names made of the numbers, used again by a new stream from 0
+    HlsListener l;
+    expect(l, livePlaylist(0, run("seg", 0, 5, ".ts")), "seg3.ts,seg4.ts,seg5.ts", false, "names again: join");
+    for (int64_t seq = 1; seq <= 25; seq++)
+      expect(l, livePlaylist(seq, run("seg", seq, seq + 5, ".ts")), names(run("seg", seq + 5, seq + 5, ".ts")).c_str(),
+             false, "names again: slide");
+    expect(l, livePlaylist(0, run("seg", 0, 5, ".ts")), names(run("seg", 0, 5, ".ts")).c_str(), true,
+           "names again: a new stream from 0");
+    expect(l, livePlaylist(1, run("seg", 1, 6, ".ts")), "seg6.ts", false, "names again: slide after the reset");
+    expect(l, livePlaylist(25, run("seg", 25, 30, ".ts")), "", false, "names again: the old stream, stale");
+    expect(l, livePlaylist(2, run("seg", 2, 7, ".ts")), "seg7.ts", false, "names again: fresh again");
+  }
+  {
+    // playlists older than where antN joined
+    HlsListener l;
+    expect(l, livePlaylist(100, run("a", 100, 105)), "a103.aac,a104.aac,a105.aac", false, "older: join");
+    expect(l, livePlaylist(95, run("a", 95, 100)), "", false, "older than the join");
+    expect(l, livePlaylist(96, run("a", 96, 101)), "", false, "older than the join, again");
+    expect(l, livePlaylist(101, run("a", 101, 106)), "a106.aac", false, "older: fresh again");
+    HlsPlaylist empty;
+    empty.mediaSequence = 107;
+    expect(l, empty, "", false, "no segment");
+    expect(l, livePlaylist(102, run("a", 102, 107)), "a107.aac", false, "after no segment");
+  }
+  {
+    // a long window (timeshift): a jump goes on near the live end, not hours behind it
+    HlsListener l;
+    expect(l, livePlaylist(0, run("w", 0, 99)), "w97.aac,w98.aac,w99.aac", false, "long window: join");
+    expect(l, livePlaylist(300, run("w", 300, 399)), names(run("w", 388, 399)).c_str(), true, "long window: jump");
+    expect(l, livePlaylist(301, run("w", 301, 400)), "w400.aac", false, "long window: slide");
+    expect(l, livePlaylist(0, run("x", 0, 99)), names(run("x", 88, 99)).c_str(), true, "long window: new stream");
+    HlsListener byNumber; // one name for all: the numbers alone
+    std::vector<std::string> same(100, "live.aac");
+    expect(byNumber, livePlaylist(0, same), "live.aac,live.aac,live.aac", false, "long window by number: join");
+    expect(byNumber, livePlaylist(500, same), names(std::vector<std::string>(12, "live.aac")).c_str(), true,
+           "long window by number: jump");
+  }
+  {
+    HlsListener l;
+    expect(l, livePlaylist(7, run("v", 7, 10), true), "v7.aac,v8.aac,v9.aac,v10.aac", false, "VOD");
+  }
+  for (int k = 0; k < 2000; k++) {
+    // hostile playlists: never an index past the end
+    HlsListener l;
+    for (int r = 0; r < 6; r++) {
+      std::vector<std::string> names;
+      for (int n = rnd() % 8; n > 0; n--)
+        names.push_back("x" + std::to_string(rnd() % 6) + (rnd() % 2 ? ".ts?q=" + std::to_string(rnd() % 3) : ".ts"));
+      int64_t seq = rnd() % 3 ? (int64_t) (rnd() % 20) : INT64_MAX - (int64_t) (rnd() % 4);
+      HlsPlaylist pl = livePlaylist(seq, names, rnd() % 5 == 0);
+      bool restart;
+      size_t i = l.follow.place(pl, 1 + rnd() % 4, restart);
+      CHECK(i <= pl.segments.size(), "hostile: index %zu of %zu", i, pl.segments.size());
+      for (; i < pl.segments.size() && rnd() % 4; i++)
+        l.follow.take(pl, i);
+    }
+  }
+}
+
 int main() {
   testText();
   testId3AndAdts();
   testSniff();
+  testId3Drop();
   testTs();
   testMp4();
   testOgg();
@@ -956,6 +1254,7 @@ int main() {
   testWav();
   testDownmix();
   testHls();
+  testHlsFollow();
   std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "passed", failures);
   return failures ? 1 : 0;
 }

@@ -19,6 +19,19 @@ std::string resolveUrl(const std::string &base, const std::string &ref);
 // Length of the ID3v2 tag at d (header, body, footer), 0 if d does not start with one. Needs 10 bytes.
 size_t id3Length(const uint8_t *d, size_t n);
 
+// The ID3v2 tags of a stream (in front, or between two songs), dropped as their bytes arrive whatever their size (a
+// cover art can weigh megabytes): their bytes are never kept, nor counted as audio that does not decode (F-1954).
+struct Id3Drop {
+  size_t still = 0;   // bytes of the last tag yet to arrive, dropped as they come
+  size_t dropped = 0; // tag bytes dropped since the last reset
+  void reset() { still = 0; dropped = 0; }
+  // Of n arriving bytes, how many at the front belong to a tag being dropped (the caller drops them).
+  size_t arriving(size_t n);
+  // The tags one after another at d: how many bytes of d to drop now. What of the last tag has not arrived yet is
+  // left to arriving(). 0 if d does not start with a tag (or not with a whole tag header yet).
+  size_t atFront(const uint8_t *d, size_t n);
+};
+
 // ADTS header: 12-bit sync and layer 00 (an MP3 header never has layer 00). Needs 2 bytes; the length 6.
 inline bool isAdtsSync(const uint8_t *p) { return p[0] == 0xFF && (p[1] & 0xF6) == 0xF0; }
 inline size_t adtsFrameLength(const uint8_t *p) {

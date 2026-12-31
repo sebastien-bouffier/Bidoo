@@ -51,4 +51,27 @@ bool parseHls(const std::string &text, const std::string &baseUrl, HlsPlaylist &
 // variant (audio is taken out of it). "" when there is none.
 std::string pickAudio(const HlsPlaylist &master);
 
+// Where to go on in a media playlist, refresh after refresh. A segment is known by its URI and byte range as well as
+// by its number: a radio may renumber its segments, or start its numbering over (an encoder restart) without
+// EXT-X-DISCONTINUITY-SEQUENCE, and the numbers alone would replay segments or skip new ones (F-1953).
+struct HlsFollow {
+  // The index in pl.segments of the next segment to play (pl.segments.size(): none yet). restart: what comes next does
+  // not follow what was played (segments lost, or a new stream): the decoders start again, with a fade. The first
+  // time, a live playlist is joined liveSegments from its end.
+  size_t place(const HlsPlaylist &pl, size_t liveSegments, bool &restart);
+  // pl.segments[i] is played (or tried)
+  void take(const HlsPlaylist &pl, size_t i);
+
+private:
+  struct Name {
+    std::string full, path; // the URI and byte range; the same without the query (a token that changes)
+  };
+  static Name nameOf(const HlsSegment &s);
+  bool started = false;
+  int64_t next = 0;        // the number of the next segment
+  std::vector<Name> taken; // the last segments played, newest last
+  std::vector<Name> seen;  // the segments of the last playlist
+  bool namesKnown = false; // two playlists have shared segments: their names tell the old ones from the new
+};
+
 } // namespace antn
