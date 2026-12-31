@@ -30,6 +30,7 @@ struct ModSettings
     int steps = 8;           // step shapes: steps in the cycle, 1..32
     int hits = 3;            // Euclid: hits among the steps
     int rotate = 0;          // Euclid: the pattern's rotation in steps
+    bool hitRestart = false; // F-1886: a hit counted by the Hits source (divider applied) restarts the cycle too
 };
 
 // A slot's drawn envelope: up to Breakpoints::kMax points (a fixed array) over a length in beats, started by a
@@ -358,7 +359,7 @@ public:
     float getModScale (int m) const { return modScaleNow[m]; }  // and its depth (x the drive with By drive)
     float getLfoPhase (int m) const                              // 0..1 through the cycle (display only: worked out when read)
     {
-        const double cycles = lfoBeats / jmax (1.0e-6, lfoRateBeats[m]);
+        const double cycles = lfoBeats[m] / jmax (1.0e-6, lfoRateBeats[m]);
         return (float) (cycles - std::floor (cycles));
     }
 
@@ -703,10 +704,17 @@ private:
     // The targets now: knob + amount x curve(drive) + the modulators, 0..1.
     void computeTargets (const SlotSettings& s, const Clock& c, int seed)
     {
+        // Each LFO runs from the slot's trigger (a block or the knob) or, with hitRestart, from the last hit
+        // counted when that came later (F-1886).
         const double beats = (double) sinceTrigger * c.beatsPerSample;
-        lfoBeats = beats; // the LFOs' phases for the display: getLfoPhase
+        const int64_t sinceHit = hitTime != nullptr && *hitTime >= 0 ? jmax ((int64_t) 0, c.counter - *hitTime) : sinceTrigger;
+        double lfoAt[2];
         for (int m = 0; m < 2; ++m)
+        {
+            lfoAt[m] = s.lfo[m].hitRestart && sinceHit < sinceTrigger ? (double) sinceHit * c.beatsPerSample : beats;
+            lfoBeats[m] = lfoAt[m]; // the LFOs' phases for the display: getLfoPhase
             lfoRateBeats[m] = s.lfo[m].rateBeats;
+        }
         // Each modulator in its natural range (LFOs and random -1..1, the envelopes and the step 0..1)
         // and its depth; each assignment converts it to its own UNI / BI (the shared modulation model,
         // bidoo-dsp ModPolarity) and scales it by its signed depth. At depth 100 % on both, a BI
@@ -716,7 +724,7 @@ private:
         {
             const bool on = s.lfo[m].depth > 0.0f;
             scales[m] = on ? s.lfo[m].depth * (s.lfo[m].byDrive ? drive : 1.0f) : 0.0f;
-            mods[m] = on ? lfoValue (s.lfo[m], beats, seed, m) : 0.0f;
+            mods[m] = on ? lfoValue (s.lfo[m], lfoAt[m], seed, m) : 0.0f;
         }
         mods[2] = env > 1.0e-5f ? jlimit (0.0f, 1.0f, (gainToDecibels (env) + 48.0f) / 48.0f) : 0.0f;
         scales[2] = s.envDepth * (s.envByDrive ? drive : 1.0f);
@@ -843,7 +851,7 @@ private:
             snapParams();
     }
     float modNow[kNumMods] {}, modScaleNow[kNumMods] {};
-    double lfoBeats = 0.0, lfoRateBeats[2] { 1.0, 1.0 };
+    double lfoBeats[2] {}, lfoRateBeats[2] { 1.0, 1.0 };
     Fx lastFx = Fx::Off;
     static constexpr int kDryFade = 64; // samples: the dry tap's crossfade when the latency changes
 public:

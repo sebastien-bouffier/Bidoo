@@ -17,6 +17,9 @@ SOURCES += $(wildcard src/dep/bidoo-dsp/third_party/pffft/*.c)
 
 # bidoo-dsp's compiled sources (tools/sync-vcv.py copies them): before plugin.mk, which lists the objects
 SOURCES += $(wildcard src/dep/bidoo-dsp/src/*.cpp)
+# bidoo-dsp's BackgroundWorker (cOPIA's Vocoder designer) wakes on a condition variable everywhere: the C++17 modules
+# have no std::counting_semaphore, and the C++20 sources below would otherwise see another class
+FLAGS += -DBIDOO_DSP_NO_SEMAPHORE
 
 # antN's stream readers (HLS, MPEG-TS, MP4, Ogg, FLAC, WAV): plain C++, no Rack
 SOURCES += $(wildcard src/antn/*.cpp)
@@ -57,5 +60,5 @@ build/src/MixetteEngine.cpp.o: CXXFLAGS += -std=c++20 -Isrc/dep/bidoo-dsp
 build/src/RICOCHET.cpp.o: CXXFLAGS += -Isrc/dep/bidoo-dsp
 build/src/PARTICULES.cpp.o: CXXFLAGS += -Isrc/dep/bidoo-dsp
 
-# bidoo-dsp's Fft.cpp (REI's shimmer: Prism's PhaseVocoderShifter)
+# bidoo-dsp's compiled sources: Fft.cpp and Prism.cpp (REI's shimmer), BackgroundWorker.cpp (cOPIA's Vocoder)
 build/src/dep/bidoo-dsp/src/%: CXXFLAGS += -std=c++20 -Isrc/dep/bidoo-dsp
