@@ -328,6 +328,7 @@ public:
 		jumpFade = 0;
 		havePos = false;
 		beatStep = 0.0;
+		readStep = 0.0;
 		playGain = 0.f;
 		stalled = 0;
 		mixNow = -1.f;
@@ -372,6 +373,11 @@ public:
 				capState = 0;
 			front = -1;
 		}
+		// the kernel the loop is read with is chosen for the clock's tempo (where it reads follows the clock's
+		// position, sample by sample): a pulse clock holds its position half a sample below the next pulse, so one
+		// or two samples a pulse move half as far, and their own step chose another kernel at each pulse (F-2012)
+		if (bpm > 0.0)
+			readStep = bpm / 60.0 / sr;
 		bpm = std::clamp(bpm, 20.0, 999.0);
 		const int bpb = std::max(1, ctl.beatsPerBar);
 		const float *capL = resampleOut ? lastOutL : inL;
@@ -648,7 +654,7 @@ private:
 		const Loop &lp = loops[k];
 		const double at = phase(lp, pos) * (double)lp.frames;
 		// the loop's own samples per output sample: its frames per beat times the beats per sample
-		const double step = beatStep > 0.0 ? (double)lp.frames / lp.beats * beatStep : 1.0;
+		const double step = readStep > 0.0 ? (double)lp.frames / lp.beats * readStep : 1.0;
 		readLoop(lp, at, step, l, r);
 		const double fadeFrom = (double)(lp.frames - lp.pre);
 		if (lp.pre > 0 && at > fadeFrom) {
@@ -837,6 +843,7 @@ private:
 	int heard = -1;                  // the loop the audio thread plays (front, once it has crossfaded to it)
 	double prevPos = 0.0, jumpFrom = 0.0;
 	double beatStep = 0.0;            // how far the position moved in the last sample that did not jump
+	double readStep = 0.0;            // the clock's beats per sample at its tempo: the speed the loop's kernel is for
 	bool havePos = false;
 	int jumpFade = 0, stalled = 0;
 	float playGain = 0.f;            // the loop, faded out while the clock stops
