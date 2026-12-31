@@ -11,13 +11,15 @@
 //  - kernelRead / kernelRead2: a contiguous buffer, silent outside [0, length) (the same as a
 //    MipChain's level 0), one or two channels sharing the index and the phase work.
 //  - kernelReadRing: a power-of-two ring buffer (mask = size - 1) whose taps are all valid: no bounds
-//    checks, the 32 taps are read in place unless they wrap round the end.
+//    checks, the taps are read in place unless they wrap round the end.
 //  - kernelReadAt: any storage, through at(i) -> float for an integer index (a ring buffer with
-//    its own wrap and bounds); the 32 taps are gathered once, then the same dot products.
+//    its own wrap and bounds); the taps are gathered once, then the same dot products.
+// Any ResampleKernel, a stream kernel's 512 taps included: gathered taps go 64 at a time (F-1956).
 // The kernel comes from ResampleKernel::shared (q): call it once off the audio thread so its
 // table is built before the first read.
 
 #include "Resampler.h"
+#include <algorithm>
 #include <cstdint>
 
 namespace bidoo::dsp
@@ -46,6 +48,25 @@ BIDOO_DSP_INLINE Where locate (const ResampleKernel& k, double position) noexcep
         p = k.phases() - 1;
     return { i - (taps / 2 - 1), k.phase (p), k.phase (p + 1), (float) (fp - (double) p) };
 }
+// The two phases' dot products over the taps that get (j) gives, gathered 64 at a time (a stream
+// kernel is longer than the stack copy); one chunk for the plain kernels, the same sums as before.
+template <typename Get>
+BIDOO_DSP_INLINE void gatherDot2 (const Where& w, int taps, Get&& get, float& s0, float& s1) noexcept
+{
+    float tmp[64];
+    for (int c = 0; c < taps; c += 64)
+    {
+        const int m = std::min (64, taps - c);
+        for (int j = 0; j < m; ++j)
+            tmp[j] = get (c + j);
+        float a0, a1;
+        resampler_detail::dot2 (w.a + c, w.b + c, tmp, m, a0, a1);
+        if (c == 0)
+            s0 = a0, s1 = a1;
+        else
+            s0 += a0, s1 += a1;
+    }
+}
 } // namespace kernel_read_detail
 
 // x[0, length) read at a position (fractional, in samples); zero outside.
@@ -59,15 +80,11 @@ BIDOO_DSP_INLINE float kernelRead (const ResampleKernel& k, const float* x, int 
     if (w.first >= 0 && w.first + taps <= length)
         resampler_detail::dot2 (w.a, w.b, x + w.first, taps, s0, s1);
     else
-    {
-        float tmp[64];
-        for (int j = 0; j < taps; ++j)
+        kernel_read_detail::gatherDot2 (w, taps, [&] (int j)
         {
             const int64_t idx = w.first + j;
-            tmp[j] = idx >= 0 && idx < (int64_t) length ? x[idx] : 0.0f;
-        }
-        resampler_detail::dot2 (w.a, w.b, tmp, taps, s0, s1);
-    }
+            return idx >= 0 && idx < (int64_t) length ? x[idx] : 0.0f;
+        }, s0, s1);
     return s0 + (s1 - s0) * w.frac;
 }
 
@@ -94,16 +111,14 @@ BIDOO_DSP_INLINE void kernelRead2 (const ResampleKernel& k, const float* x0, con
         out1 = s0 + (s1 - s0) * w.frac;
         return;
     }
-    float tmp[64];
     for (int c = 0; c < 2; ++c)
     {
         const float* x = c == 0 ? x0 : (x1 != nullptr ? x1 : x0);
-        for (int j = 0; j < taps; ++j)
+        kernel_read_detail::gatherDot2 (w, taps, [&] (int j)
         {
             const int64_t idx = w.first + j;
-            tmp[j] = idx >= 0 && idx < (int64_t) length ? x[idx] : 0.0f;
-        }
-        resampler_detail::dot2 (w.a, w.b, tmp, taps, s0, s1);
+            return idx >= 0 && idx < (int64_t) length ? x[idx] : 0.0f;
+        }, s0, s1);
         (c == 0 ? out0 : out1) = s0 + (s1 - s0) * w.frac;
     }
 }
@@ -119,12 +134,7 @@ BIDOO_DSP_INLINE float kernelReadRing (const ResampleKernel& k, const float* rin
     if (start + taps <= mask + 1)
         resampler_detail::dot2 (w.a, w.b, ring + start, taps, s0, s1);
     else
-    {
-        float tmp[64];
-        for (int j = 0; j < taps; ++j)
-            tmp[j] = ring[(w.first + j) & mask];
-        resampler_detail::dot2 (w.a, w.b, tmp, taps, s0, s1);
-    }
+        kernel_read_detail::gatherDot2 (w, taps, [&] (int j) { return ring[(w.first + j) & mask]; }, s0, s1);
     return s0 + (s1 - s0) * w.frac;
 }
 
@@ -134,11 +144,8 @@ BIDOO_DSP_INLINE float kernelReadAt (const ResampleKernel& k, double position, A
 {
     const auto w = kernel_read_detail::locate (k, position);
     const int taps = k.taps();
-    float tmp[64];
-    for (int j = 0; j < taps; ++j)
-        tmp[j] = at (w.first + j);
     float s0, s1;
-    resampler_detail::dot2 (w.a, w.b, tmp, taps, s0, s1);
+    kernel_read_detail::gatherDot2 (w, taps, [&] (int j) -> float { return at (w.first + j); }, s0, s1);
     return s0 + (s1 - s0) * w.frac;
 }
 } // namespace bidoo::dsp

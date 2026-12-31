@@ -1,5 +1,6 @@
 // cOPIA's engine without Rack: the loops' memory made for the rate (F-1069), a loop read back from the patch
-// waiting for the audio to leave the loop it writes into (F-1067), and the band-limited loop read above 1x (F-1068).
+// waiting for the audio to leave the loop it writes into (F-1067), the band-limited loop read above 1x (F-1068), and
+// the effect knob's saved places (F-1946).
 //   g++ -std=c++20 -O2 -D_USE_MATH_DEFINES -DPFFFT_STATIC_DEFINE -I src/dep/bidoo-dsp -I src/dep/bidoo-dsp/third_party/pffft
 //       -c src/dep/bidoo-dsp/src/Fft.cpp -o Fft.o
 //   gcc -O2 -DPFFFT_STATIC_DEFINE -c src/dep/bidoo-dsp/third_party/pffft/pffft*.c
@@ -148,7 +149,26 @@ static void wrapRead() {
 	std::printf("wrap: worst error %.5f\n", worst);
 }
 
+// a slot's effect knob is saved as its place in kEffects: the places a saved patch used stay where they were, and the
+// Vocoder (F-1946) comes after them
+static void effectPlaces() {
+	using F = g::Fx;
+	const F saved[] = {F::Off, F::Repeat, F::Reverser, F::Slicer, F::Gate, F::Tape, F::Grain, F::Crush, F::Drive,
+	                   F::Filter, F::Delay, F::Ring, F::Flanger, F::Phaser, F::FilterPattern, F::Reactor, F::Stretch,
+	                   F::Varispeed, F::Pitch, F::Freeze, F::Smear, F::Scatter, F::Spread, F::Twist, F::Cascade,
+	                   F::Corrupt};
+	const int n = (int)(sizeof(saved) / sizeof(saved[0]));
+	CHECK(kNumEffects == n + 1, "%d effects, %d wanted", kNumEffects, n + 1);
+	for (int i = 0; i < n && i < kNumEffects; i++)
+		CHECK(kEffects[i].fx == saved[i], "place %d holds %s, a saved patch's %s", i, g::kEffectNames[(int)kEffects[i].fx],
+		      g::kEffectNames[(int)saved[i]]);
+	CHECK(n < kNumEffects && kEffects[n].fx == F::Vocoder && effectIndex(F::Vocoder) == n, "no Vocoder after the saved places");
+	for (int i = 0; i < kNumEffects; i++)
+		CHECK(std::string(kEffects[i].shortName).size() <= 6, "%s: short name longer than 6", kEffects[i].shortName);
+}
+
 int main() {
+	effectPlaces();
 	memory();
 	wrapRead();
 	installWait();

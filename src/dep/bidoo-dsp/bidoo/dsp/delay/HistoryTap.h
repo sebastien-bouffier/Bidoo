@@ -22,8 +22,12 @@
 //    rate at the latest). The output is flat to about 0.5 - 0.09 s of the rate up to 2x (0.41 at
 //    1x, 0.32 at 2x), then 0.16 s past each copy change (0.32 to 0.39), then 0.5 - 0.045 s again:
 //    always 0.32 to 0.41 of the rate (15 to 20 kHz at 48 kHz), every alias 90 dB down, up to 2^(c+1)
-//    times real time with c copies (8x with two). At |step| <= 1 it is readKernel with the Good
-//    kernel, bit for bit.
+//    times real time with c copies (8x with two). At |step| from 0.9 to 1 it is readKernel with the
+//    Good kernel, bit for bit; slower, StepKernels' pitchDown() (64 taps, stop band from 0.5 of the
+//    rate, flat to 0.41), whose images of the top of the band stay 90 dB down (F-1978: -12 dB with
+//    the Good kernel, whose transition is centred on 0.5). It reaches 32 samples either side like a
+//    faster read (the Good kernel 16: a head closer to `newest` reads the held edge), and a speed
+//    through 0.9 changes kernel there at once, as at every semitone above 1.
 //
 // Why shared decimated copies and not a write-side low pass tuned to the read speed (Chourmo's pitch
 // shifter, delay/BandLimitedWrite.h): that works for a line with one reader at one known speed. A
@@ -279,7 +283,8 @@ public:
             }
             top = lim[k];
         }
-        const auto kernel = kernels->forStep (std::min (s, StepKernels::kTop), k > 0, levelStop);
+        const auto kernel = k == 0 && s < StepKernels::kDownBelow ? kernels->pitchDown()
+                                                                  : kernels->forStep (std::min (s, StepKernels::kTop), k > 0, levelStop);
         if (kernel.taps == 32)
             readLevel<32> (levels[(size_t) k], kernel.table, pos * scale[k], top, l, r);
         else

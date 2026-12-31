@@ -19,6 +19,8 @@
 //  - Resampler::read(): the sample at a position (in source samples, fractional) when the read
 //    moves `step` source samples per output sample (step > 1 plays higher, < 1 lower, and may
 //    change at every call). Allocation-free, thread-safe on a shared chain.
+//  - ResampleKernel (q, step): a longer kernel for a stream resampled once from its rate to another,
+//    with no mip chain (synth/StreamReader.h): its stopband starts at half the lower of the two rates.
 //
 // Quality sets the interpolator length, the number of phases and the stopband attenuation; the
 // usable bandwidth follows (Fast 0.375, Good 0.41, Best 0.444 of the source rate, flat), and
@@ -35,7 +37,7 @@
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
  #include <emmintrin.h>
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
  #include <arm_neon.h>
 #endif
 
@@ -48,37 +50,43 @@ class ResampleKernel
 public:
     explicit ResampleKernel (ResampleQuality q)
     {
-        switch (q)
-        {
-            case ResampleQuality::Fast: taps_ = 16; phases_ = 256; attenuationDb_ = 66.0; break;
-            case ResampleQuality::Good: taps_ = 32; phases_ = 512; attenuationDb_ = 90.0; break;
-            case ResampleQuality::Best: taps_ = 64; phases_ = 1024; attenuationDb_ = 110.0; break;
-        }
+        setQuality (q);
         // Kaiser's estimate of the transition width this length and attenuation give, centred on
         // half the source rate: the flat band ends at 0.5 - width / 2.
         transition_ = std::max (0.02, (attenuationDb_ - 7.95) / (14.36 * taps_));
         passband_ = 0.5 - 0.5 * transition_;
-        const double beta = fir::kaiserBeta (attenuationDb_);
-        const double i0Beta = fir::besselI0 (beta);
+        build (1.0);
+    }
 
-        table.assign ((size_t) (phases_ + 1) * (size_t) taps_, 0.0f);
-        for (int p = 0; p <= phases_; ++p)
-        {
-            const double frac = (double) p / phases_;
-            std::vector<double> h ((size_t) taps_);
-            double sum = 0.0;
-            for (int k = 0; k < taps_; ++k)
-            {
-                const double t = (double) (k - (taps_ / 2 - 1)) - frac; // sample offset from the read position
-                const double s = std::abs (t) < 1.0e-12 ? 1.0 : std::sin (kPi * t) / (kPi * t);
-                const double r = t / (0.5 * taps_);
-                const double w = std::abs (r) >= 1.0 ? 0.0 : fir::besselI0 (beta * std::sqrt (1.0 - r * r)) / i0Beta;
-                h[(size_t) k] = s * w;
-                sum += h[(size_t) k];
-            }
-            for (int k = 0; k < taps_; ++k)
-                table[(size_t) p * (size_t) taps_ + (size_t) k] = (float) (h[(size_t) k] / sum); // unity gain at DC for every phase
-        }
+    // A kernel for a read at `step` source samples per output sample on audio with no mip chain,
+    // resampled once from its rate to another (synth/StreamReader.h, F-1956): its stopband starts at
+    // half the lower of the two rates (0.5 * min (1, 1 / step) of the source rate), so nothing images
+    // above the source's Nyquist and nothing folds below the output's, and it is twice as long per
+    // unit of that band as the plain kernel (tapsFor(): a multiple of 8 that grows with the step, at
+    // most kMaxStreamTaps), so the flat band still reaches 0.89 of that Nyquist (Best: 128 taps up to
+    // 1x, 144 at 48 -> 44.1 kHz). Same phases and attenuation as q; passband() is the flat band's
+    // edge, maxStep() means nothing here. A step past kMaxStreamStep is built as kMaxStreamStep (the
+    // band would shrink to nothing): it then aliases. Allocates: build it off the audio thread.
+    ResampleKernel (ResampleQuality q, double step)
+    {
+        setQuality (q);
+        const double s = streamStep (step);
+        taps_ = tapsFor (q, step);
+        transition_ = std::max (0.02, (attenuationDb_ - 7.95) / (14.36 * taps_));
+        const double stop = 0.5 / s;
+        passband_ = stop - transition_;
+        build (2.0 * (stop - 0.5 * transition_)); // the sinc's cutoff at the middle of the transition
+    }
+
+    static constexpr int kMaxStreamTaps = 512;
+    static constexpr double kMaxStreamStep = 16.0; // 96 kHz read at 6 kHz
+
+    // The length of ResampleKernel (q, step), without building it (to size a ring's tail).
+    static int tapsFor (ResampleQuality q, double step) noexcept
+    {
+        const int base = q == ResampleQuality::Fast ? 16 : (q == ResampleQuality::Good ? 32 : 64);
+        const int t = 8 * (int) std::ceil (2.0 * base * streamStep (step) / 8.0 - 0.02);
+        return std::min (kMaxStreamTaps, t);
     }
 
     static const ResampleKernel& shared (ResampleQuality q)
@@ -97,6 +105,46 @@ public:
     const float* phase (int p) const noexcept { return table.data() + (size_t) p * (size_t) taps_; }
 
 private:
+    static double streamStep (double step) noexcept { return step > 1.0 ? std::min (step, kMaxStreamStep) : 1.0; } // NaN: 1
+
+    void setQuality (ResampleQuality q) noexcept
+    {
+        switch (q)
+        {
+            case ResampleQuality::Fast: taps_ = 16; phases_ = 256; attenuationDb_ = 66.0; break;
+            case ResampleQuality::Good: taps_ = 32; phases_ = 512; attenuationDb_ = 90.0; break;
+            case ResampleQuality::Best: taps_ = 64; phases_ = 1024; attenuationDb_ = 110.0; break;
+        }
+    }
+
+    // h = sinc (g t) * Kaiser over the taps, unity gain at DC for every phase; g = 1 is the plain
+    // kernel (its cutoff at half the source rate), bit for bit as before.
+    void build (double g)
+    {
+        const double beta = fir::kaiserBeta (attenuationDb_);
+        const double i0Beta = fir::besselI0 (beta);
+
+        table.assign ((size_t) (phases_ + 1) * (size_t) taps_, 0.0f);
+        std::vector<double> h ((size_t) taps_);
+        for (int p = 0; p <= phases_; ++p)
+        {
+            const double frac = (double) p / phases_;
+            double sum = 0.0;
+            for (int k = 0; k < taps_; ++k)
+            {
+                const double t = (double) (k - (taps_ / 2 - 1)) - frac; // sample offset from the read position
+                const double x = kPi * g * t;
+                const double s = std::abs (t) < 1.0e-12 ? 1.0 : std::sin (x) / x;
+                const double r = t / (0.5 * taps_);
+                const double w = std::abs (r) >= 1.0 ? 0.0 : fir::besselI0 (beta * std::sqrt (1.0 - r * r)) / i0Beta;
+                h[(size_t) k] = s * w;
+                sum += h[(size_t) k];
+            }
+            for (int k = 0; k < taps_; ++k)
+                table[(size_t) p * (size_t) taps_ + (size_t) k] = (float) (h[(size_t) k] / sum); // unity gain at DC for every phase
+        }
+    }
+
     int taps_ = 32, phases_ = 512;
     double attenuationDb_ = 90.0, transition_ = 0.2, passband_ = 0.4;
     std::vector<float> table;
@@ -210,7 +258,7 @@ BIDOO_DSP_INLINE void dot2 (const float* a, const float* b, const float* x, int 
     sum = _mm_add_ps (sum, _mm_movehl_ps (sum, sum));
     s0 = _mm_cvtss_f32 (sum);
     s1 = _mm_cvtss_f32 (_mm_shuffle_ps (sum, sum, 1));
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
     float32x4_t a0 = vdupq_n_f32 (0.0f), a1 = vdupq_n_f32 (0.0f), c0 = vdupq_n_f32 (0.0f), c1 = vdupq_n_f32 (0.0f);
     for (int k = 0; k < taps; k += 8)
     {
