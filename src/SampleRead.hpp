@@ -4,14 +4,16 @@
 #include <cmath>
 #include <vector>
 
+#include "dep/bidoo-dsp/bidoo/dsp/core/IsFinite.h"
 #include "dep/bidoo-dsp/bidoo/dsp/synth/StepKernels.h"
 
 // Sample reading shared by the sample players (POUPRE, MAGMA, OAI, OUAIVE,
 // CANARD, SPORE, EDSAROS, and FREIN's tape): 4-point Hermite interpolation
-// from 0.9x to 1x, a 64-tap band-limited kernel below 0.9x (Hermite lets the
-// images of the top of the band through there, at -11 to -25 dB), band-limited
-// mip copies for reading faster than the original speed, and a declicker (a
-// fade-in of the play head plus a short fading copy of the old head).
+// from 0.9x to 1x, 64-tap band-limited kernels below 0.9x and over 1x (Hermite
+// lets the images of the top of the band through there, at -11 to -25 dB
+// under 0.9x, up to -1 dB over 1x), read over 2x from half-band copies of the
+// sample at 1/2, 1/4... of its rate, and a declicker (a fade-in of the play
+// head plus a short fading copy of the old head).
 //
 // Data is interleaved, C channels per frame (mono: C = 1; dsp::Frame<2>
 // vectors: C = 2, two packed floats per frame).
@@ -60,10 +62,15 @@ constexpr float SLOW_BELOW = 0.9f, SLOW_BLEND = 0.02f;
 constexpr int SLOW_TAPS = 64, SLOW_BEFORE = SLOW_TAPS / 2 - 1, SLOW_AFTER = SLOW_TAPS / 2;
 static_assert(bidoo::dsp::StepKernels::kWideTaps == SLOW_TAPS, "pitchDown() is 64 taps");
 
-// The kernels are built on their first use (about 1.8 MB): each module that
-// reads slowly calls this off the audio thread, in its constructor.
+struct HalfBand;
+inline const HalfBand &halfBand();
+
+// The kernels and the half-band are built on their first use (about 1.8 MB):
+// each module that reads slower or faster than 1x calls this off the audio
+// thread, in its constructor.
 inline void prepareSlowReads() {
 	bidoo::dsp::StepKernels::shared();
+	halfBand();
 }
 
 // How much of the kernel a read at |speed| takes: 1 under 0.88x, 0 from 0.9x.
@@ -165,19 +172,19 @@ inline void slowBlendDotI2(const float *a, const float *b, float frac, const flo
 #endif
 }
 
-// The slow read from SLOW_TAPS contiguous frames of C interleaved channels
-// (frame j is floor(pos) - SLOW_BEFORE + j); t: pos - floor(pos); w:
-// slowWeight().
+// A kernel read from SLOW_TAPS contiguous frames of C interleaved channels
+// (frame j is floor(pos) - SLOW_BEFORE + j) through `table` (one of
+// StepKernels' 64-tap tables, 512 phases and one more); t: pos - floor(pos);
+// w: how much of the kernel, against Hermite on the same frames.
 template <int C>
-inline void slowDot(const float *x, double t, float w, float *out) {
+inline void kernelDot(const float *table, const float *x, double t, float w, float *out) {
 	static_assert(C == 1 || C == 2, "mono or stereo");
-	const auto &ks = bidoo::dsp::StepKernels::shared();
-	const int phases = ks.phases();
+	const int phases = bidoo::dsp::StepKernels::shared().phases();
 	const double fp = t * (double)phases;
 	int p = (int)fp;
 	p = std::min(std::max(p, 0), phases - 1);
 	const float frac = (float)(fp - (double)p);
-	const float *a = ks.pitchDown().table + (size_t)p * SLOW_TAPS;
+	const float *a = table + (size_t)p * SLOW_TAPS;
 	float k[C];
 	if (C == 2)
 		slowBlendDotI2(a, a + SLOW_TAPS, frac, x, SLOW_TAPS, k[0], k[C - 1]);
@@ -195,10 +202,16 @@ inline void slowDot(const float *x, double t, float w, float *out) {
 	}
 }
 
-// A read slower than SLOW_BELOW at a fractional frame, indices clamped to the
+// The slow read (pitchDown()); w: slowWeight().
+template <int C>
+inline void slowDot(const float *x, double t, float w, float *out) {
+	kernelDot<C>(bidoo::dsp::StepKernels::shared().pitchDown().table, x, t, w, out);
+}
+
+// A kernel read at a fractional frame of d (n frames), indices clamped to the
 // buffer as hermiteAt's are.
 template <int C>
-inline void slowAt(const float *d, int n, double pos, float absSpeed, float *out) {
+inline void kernelAt(const float *table, const float *d, int n, double pos, float w, float *out) {
 	if (n <= 0) {
 		for (int c = 0; c < C; c++)
 			out[c] = 0.f;
@@ -218,109 +231,114 @@ inline void slowAt(const float *d, int n, double pos, float absSpeed, float *out
 				buf[j * C + c] = d[(size_t)i * C + c];
 		}
 	}
-	slowDot<C>(x, pos - fl, slowWeight(absSpeed), out);
+	kernelDot<C>(table, x, pos - fl, w, out);
 }
 
-// The low-pass used to build each mip level: Kaiser-windowed sinc, cut at
-// 0.23 of the rate of the level it filters (stopband from about 0.25, about
-// -85 dB), so halving the rate folds almost nothing back.
-constexpr int MIP_HALF = 63;
-constexpr int MIP_TAPS = 2 * MIP_HALF + 1;
-
-inline double besselI0(double x) {
-	double sum = 1.0, term = 1.0;
-	for (int k = 1; k < 50; k++) {
-		term *= (x / (2.0 * k)) * (x / (2.0 * k));
-		sum += term;
-		if (term < 1e-12 * sum)
-			break;
-	}
-	return sum;
-}
-
-inline std::array<float, MIP_TAPS> designLowpass(double fc, int half, double beta) {
-	std::array<float, MIP_TAPS> k{};
-	int taps = 2 * half + 1;
-	double sum = 0.0;
-	std::vector<double> h(taps);
-	for (int n = 0; n < taps; n++) {
-		double m = n - half;
-		double sinc = (m == 0.0) ? 2.0 * fc : std::sin(2.0 * M_PI * fc * m) / (M_PI * m);
-		double r = m / half;
-		double w = besselI0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) / besselI0(beta);
-		h[n] = sinc * w;
-		sum += h[n];
-	}
-	for (int n = 0; n < taps; n++)
-		k[n] = (float)(h[n] / sum);
-	return k;
-}
-
-inline const float *mipKernel() {
-	static const std::array<float, MIP_TAPS> k = designLowpass(0.23, MIP_HALF, 8.6);
-	return k.data();
-}
-
-// Off the audio thread: low-pass every `step`-th frame of `in` (n frames),
-// so out has ceil(n / step) frames.
+// A read slower than SLOW_BELOW at a fractional frame.
 template <int C>
-inline void lowpass(const float *in, int n, int step, std::vector<float> &out) {
-	const float *h = mipKernel();
-	int m = (n + step - 1) / step;
+inline void slowAt(const float *d, int n, double pos, float absSpeed, float *out) {
+	kernelAt<C>(bidoo::dsp::StepKernels::shared().pitchDown().table, d, n, pos, slowWeight(absSpeed), out);
+}
+
+// Reads faster than 1x go through bidoo-dsp's pitch-up kernels, as cOPIA's
+// SampleResampler's do (F-2154): the same 64 taps and 512 phases, a table per
+// semitone of step from 1 to 2 (stop band from 0.5 / step), read from the
+// level where the step is at most 2: the sample itself up to 2x, its half-rate
+// copy up to 4x, and so on. Over FAST_BLEND above 1x the kernel fades in from
+// Hermite on the same taps, so a speed moving across 1x does not jump. Over the
+// last semitone under 2x (4x, 8x...) the read fades into the next level, whose
+// kernel cuts the top of the band lower (from 0.32 to 0.41 of the output rate
+// it passes less): a speed moving across an octave does not jump either.
+constexpr float FAST_BLEND = 0.02f;
+constexpr double LEVEL_FADE = 0.9438743126816935;  // 2^(-1/12): the fade starts a semitone under the level's top
+
+// The half-band that builds each level from the one above: MipChain's for the
+// Good kernel (Resampler.h: transition 0.09 of the rate, 90 dB, 67 taps of
+// which 35 are not zero), so a level is clean up to StepKernels::levelStop()
+// (0.41) of its rate, where the kernels that read a level start their stop band.
+constexpr int HB_HALF = 33, HB_PAIRS = (HB_HALF + 1) / 2;
+struct HalfBand {
+	int half = 0;              // the design's half length: HB_HALF
+	float centre = 0.5f;
+	float odd[HB_PAIRS] = {};  // the taps at +-(2j + 1)
+};
+
+// Built on its first use, off the audio thread (prepareSlowReads, Mip::build, LiveMip::resize).
+inline const HalfBand &halfBand() {
+	static const HalfBand hb = [] {
+		namespace bd = bidoo::dsp;
+		const auto &g = bd::ResampleKernel::shared(bd::ResampleQuality::Good);
+		const auto h = bd::fir::halfBand(bd::StepKernels::halfBandWidth(g), g.stopbandDb());
+		HalfBand b;
+		b.half = ((int)h.size() - 1) / 2;
+		b.centre = (float)h[(size_t)b.half];
+		for (int j = 0; j < HB_PAIRS && b.half + 2 * j + 1 < (int)h.size(); j++)
+			b.odd[j] = (float)h[(size_t)(b.half + 2 * j + 1)];
+		return b;
+	}();
+	return hb;
+}
+
+// Off the audio thread: the half-band of `in` (n frames) at its even frames,
+// so out holds the (n + 1) / 2 frames of the next level. The frames past
+// either end repeat the end one (a constant stays constant up to the ends, as
+// the clamped reads of the level do), and a NaN or infinite one counts as 0
+// (it would spread to every level).
+template <int C>
+inline void decimate(const float *in, int n, std::vector<float> &out) {
+	const HalfBand &h = halfBand();
+	const int m = (n + 1) / 2, last = n - 1;
 	out.assign((size_t)m * C, 0.f);
-	for (int j = 0; j < m; j++) {
+	auto at = [&](int i, int c) {
+		const float v = in[(size_t)std::min(std::max(i, 0), last) * C + c];
+		return bidoo::dsp::isFiniteFast(v) ? v : 0.f;
+	};
+	for (int u = 0; u < m; u++) {
+		const int i = 2 * u;
 		for (int c = 0; c < C; c++) {
-			double acc = h[MIP_HALF] * in[(size_t)j * step * C + c];
-			if (j - MIP_HALF >= 0 && j + MIP_HALF < m) {
-				for (int t = 1; t <= MIP_HALF; t++)
-					acc += h[MIP_HALF + t] * (in[(size_t)(j - t) * step * C + c] + in[(size_t)(j + t) * step * C + c]);
-			}
-			else {
-				for (int t = 1; t <= MIP_HALF; t++) {
-					float a = (j - t >= 0) ? in[(size_t)(j - t) * step * C + c] : 0.f;
-					float b = (j + t < m) ? in[(size_t)(j + t) * step * C + c] : 0.f;
-					acc += h[MIP_HALF + t] * (a + b);
-				}
-			}
-			out[(size_t)j * C + c] = (float)acc;
+			float acc = h.centre * at(i, c);
+			for (int j = 0; j < HB_PAIRS; j++)
+				acc += h.odd[j] * (at(i - 2 * j - 1, c) + at(i + 2 * j + 1, c));
+			out[(size_t)u * C + c] = acc;
 		}
 	}
 }
 
-// Band-limited copies of a sample, for reading it up to 2^LEVELS times
-// faster without aliasing. Level k holds what is left of the sample at 1/2^k
-// of its rate, stored at twice that rate (1/2^(k-1)) so the Hermite reading
-// stays clean up to its top. About 1.9 times the sample's memory on top of it.
+// Band-limited copies of a sample, for reading it faster than 2x: level k
+// holds the sample at 1/2^k of its rate, clean up to 0.41 of that rate, so
+// the kernel read with a step of 1 to 2 on it is clean. About 0.94 times the
+// sample's memory on top of it.
 template <int C>
 struct Mip {
-	static constexpr int LEVELS = 4;  // 2x, 4x, 8x, 16x
+	static constexpr int LEVELS = 4;  // up to 4x, 8x, 16x, 32x
 	// Longer samples (about 5.8 min at 48 kHz) get no copies, to keep the
-	// memory sane: they play with Hermite only.
+	// memory sane: over 2x they alias.
 	static constexpr int MAX_FRAMES = 1 << 24;
 	std::vector<float> lv[LEVELS];    // lv[k - 1]: level k
 	int n[LEVELS] = {};
+	int count = 0;                    // the levels built
 
 	void clear() {
 		for (int k = 0; k < LEVELS; k++) {
 			std::vector<float>().swap(lv[k]);
 			n[k] = 0;
 		}
+		count = 0;
 	}
 
-	// Off the audio thread.
-	void build(const float *src, int frames, int levels = LEVELS) {
+	// Off the audio thread (it allocates: a std::bad_alloc is the caller's).
+	void build(const float *src, int frames, int levels = LEVELS, int maxFrames = MAX_FRAMES) {
 		clear();
-		if (frames < 2 || frames > MAX_FRAMES)
+		if (frames < 2 || frames > maxFrames)
 			return;
-		levels = std::min(levels, LEVELS);
-		for (int k = 0; k < levels; k++) {
-			if (k == 0)
-				lowpass<C>(src, frames, 1, lv[0]);
-			else
-				lowpass<C>(lv[k - 1].data(), n[k - 1], 2, lv[k]);
+		const float *in = src;
+		int m = frames;
+		for (int k = 0; k < std::min(levels, LEVELS) && m >= 2; k++) {
+			decimate<C>(in, m, lv[k]);
 			n[k] = (int)(lv[k].size() / C);
-			if (n[k] < 2)
-				break;
+			count = k + 1;
+			in = lv[k].data();
+			m = n[k];
 		}
 	}
 
@@ -332,50 +350,77 @@ struct Mip {
 	}
 };
 
-inline float mipBlend(float f);
+// What a read at |speed| over 1x takes, worked out again only when the speed
+// or the levels at hand change. Kept by the reader (a voice, a declick tail):
+// a View made afresh each sample would work it out on every read.
+struct OctaveCache {
+	float speed = -1.f;
+	int levels = -1;               // the levels at hand when it was worked out
+	int level = 0;                 // the level read (0: the sample itself)
+	double scale = 1.0;            // 1 / 2^level
+	const float *table = nullptr;  // the kernel
+	float w = 1.f;                 // the kernel against Hermite
+	const float *next = nullptr;   // in the fade into the next level (level + 1 at half the step): its kernel
+	float mix = 0.f;               // and how much of it
 
-// The same band-limited levels for a live signal kept in a ring buffer
-// (SPORE): written one sample at a time, with a shorter low-pass (63 taps,
-// about -70 dB) so they lag the input by only LATENCY frames. Level 1 is at
-// the full rate, level 2 at half rate; good for reading up to 4x.
-struct LiveMip {
-	static constexpr int HALF = 31;
-	static constexpr int LEVELS = 2;
-	static constexpr int LATENCY = 3 * HALF + 8;  // frames behind the input that the levels can be read at
-	std::vector<float> lv[LEVELS];
-	long long mask[LEVELS] = {};
-	mutable float lastSpeed = -1.f, lastO = 0.f;   // log2 of the last speed read (SPORE's grains share one)
-
-	static const float *kernel() {
-		static const std::array<float, MIP_TAPS> k = designLowpass(0.22, HALF, 7.0);
-		return k.data();
+	void update(float absSpeed, int avail) {
+		if (absSpeed == speed && avail == levels)
+			return;
+		using bidoo::dsp::StepKernels;
+		speed = absSpeed;
+		levels = avail;
+		double step = absSpeed;
+		level = 0;
+		while (step >= StepKernels::kTop && level < avail) {   // at the top itself the fade below is all the next level
+			step *= 0.5;
+			level++;
+		}
+		// past the last level the 2x table: the top aliases
+		scale = 1.0 / (double)(1 << level);
+		table = StepKernels::shared().forStep(step, level > 0, StepKernels::levelStop()).table;
+		w = level > 0 ? 1.f : std::min(1.f, (absSpeed - 1.f) / FAST_BLEND);
+		const double lo = StepKernels::kTop * LEVEL_FADE;
+		if (level < avail && step > lo) {
+			next = StepKernels::shared().forStep(step * 0.5, true, StepKernels::levelStop()).table;
+			mix = (float)((step - lo) / (StepKernels::kTop - lo));
+		} else {
+			next = nullptr;
+			mix = 0.f;
+		}
 	}
+};
+
+// The same reads for a live signal kept in a ring buffer (SPORE, up to 4x):
+// level 1 is written one input frame in two as the input comes, in a ring of
+// its own, half the input's.
+struct LiveMip {
+	// How old a read must be: from level 1 at pos it takes the level's frames
+	// up to pos / 2 + SLOW_AFTER, and frame u is written HB_HALF frames after
+	// input frame 2u.
+	static constexpr int LATENCY = 2 * SLOW_AFTER + HB_HALF + 4;
+	std::vector<float> lv;    // level 1: frame u (input frame 2u) at u & mask
+	long long mask = 0;
+	HalfBand hb;
+	mutable OctaveCache oc;   // SPORE's grains share one speed
 
 	// n: a power of two, the size of the input ring.
 	void resize(long long n) {
-		lv[0].assign((size_t)n, 0.f);
-		mask[0] = n - 1;
-		lv[1].assign((size_t)(n / 2), 0.f);
-		mask[1] = n / 2 - 1;
+		hb = halfBand();
+		lv.assign((size_t)(n / 2), 0.f);
+		mask = n / 2 - 1;
 	}
 
 	// The input ring `x` (mask xm) was just written at frame `now`.
 	void push(const float *x, long long xm, long long now) {
-		const float *h = kernel();
-		long long t = now - HALF;
-		float acc = h[HALF] * x[t & xm];
-		for (int k = 1; k <= HALF; k++)
-			acc += h[HALF + k] * (x[(t - k) & xm] + x[(t + k) & xm]);
-		lv[0][t & mask[0]] = acc;
-		if ((t & 1) == 0) {
-			// Level 2 at frame 2u, from level 1 at the even frames around it.
-			long long u = t / 2 - HALF;
-			const float *y = lv[0].data();
-			float a2 = h[HALF] * y[(2 * u) & mask[0]];
-			for (int k = 1; k <= HALF; k++)
-				a2 += h[HALF + k] * (y[(2 * (u - k)) & mask[0]] + y[(2 * (u + k)) & mask[0]]);
-			lv[1][u & mask[1]] = a2;
+		const long long t = now - HB_HALF;
+		if (t & 1)
+			return;
+		float acc = hb.centre * x[t & xm];
+		for (int j = 0; j < HB_PAIRS; j++) {
+			const long long d = 2 * j + 1;
+			acc += hb.odd[j] * (x[(t - d) & xm] + x[(t + d) & xm]);
 		}
+		lv[(size_t)((t >> 1) & mask)] = acc;
 	}
 
 	static float hermiteRing(const float *d, long long m, double pos) {
@@ -384,10 +429,9 @@ struct LiveMip {
 		return hermite(d[(xi - 1) & m], d[xi & m], d[(xi + 1) & m], d[(xi + 2) & m], t);
 	}
 
-	// A read slower than SLOW_BELOW from the ring: its SLOW_BEFORE older
-	// frames must not be overwritten yet (the SLOW_AFTER newer ones are: the
-	// read is at least LATENCY old).
-	static float slowRing(const float *d, long long m, double pos, float absSpeed) {
+	// A kernel read from a ring at `pos` of its frames: its SLOW_BEFORE older
+	// frames must not be overwritten yet, its SLOW_AFTER newer ones written.
+	static float kernelRing(const float *table, const float *d, long long m, double pos, float w) {
 		const double fl = std::floor(pos);
 		const long long s = ((long long)fl - SLOW_BEFORE) & m;
 		alignas(16) float buf[SLOW_TAPS];
@@ -399,95 +443,57 @@ struct LiveMip {
 			p = buf;
 		}
 		float out;
-		slowDot<1>(p, pos - fl, slowWeight(absSpeed), &out);
+		kernelDot<1>(table, p, pos - fl, w, &out);
 		return out;
 	}
 
+	static float slowRing(const float *d, long long m, double pos, float absSpeed) {
+		return kernelRing(bidoo::dsp::StepKernels::shared().pitchDown().table, d, m, pos, slowWeight(absSpeed));
+	}
+
 	// Frame `pos` of the input (ring x, mask xm) read at |speed|, at least
-	// LATENCY frames old.
+	// LATENCY frames old. Over 4x the top aliases.
 	float read(const float *x, long long xm, double pos, float absSpeed) const {
 		if (absSpeed < SLOW_BELOW)
 			return slowRing(x, xm, pos, absSpeed);
-		if (absSpeed <= 1.f)
+		if (!(absSpeed > 1.f))
 			return hermiteRing(x, xm, pos);
-		if (absSpeed != lastSpeed) {
-			lastSpeed = absSpeed;
-			lastO = std::log2(absSpeed);
-		}
-		float o = std::min(lastO, (float)LEVELS);
-		int L = (int)o;
-		float f = o - (float)L;
-		auto level = [&](int k) {
-			if (k == 0)
-				return hermiteRing(x, xm, pos);
-			return hermiteRing(lv[k - 1].data(), mask[k - 1], pos * (1.0 / (double)(1 << (k - 1))));
-		};
-		float a = level(L);
-		if (f > 0.f && L < LEVELS)
-			a += (level(L + 1) - a) * mipBlend(f);
-		return a;
+		oc.update(absSpeed, 1);
+		if (oc.level > 0)
+			return kernelRing(oc.table, lv.data(), mask, pos * 0.5, 1.f);
+		const float out = kernelRing(oc.table, x, xm, pos, oc.w);
+		if (!oc.next)
+			return out;
+		return out + (kernelRing(oc.next, lv.data(), mask, pos * 0.5, 1.f) - out) * oc.mix;
 	}
 };
 
-// How much of the next level is mixed in, from the octave fraction f above
-// the level (0: this level only, 1: the next). The next level is alias free;
-// this one only aliases its top end, so it fades out quickly.
-inline float mipBlend(float f) {
-	float g = 1.f - f;
-	return 1.f - g * g * g;
-}
-
 // Read at frame `pos` (of the full-rate sample) playing at |speed|: the slow
-// kernel under 0.9x, Hermite on the full-rate data from 0.9x to 1x, then on the
-// band-limited levels, two adjacent levels mixed so the tone does not step at
-// each octave.
-// o: log2(absSpeed), given by the caller (View caches it)
+// kernel under 0.9x, Hermite on the full-rate data from 0.9x to 1x, the
+// pitch-up kernels over 1x (on the levels of `mip`; without one, on the
+// sample alone, clean up to 2x).
 template <int C>
-inline void readAA(const float *d0, int n0, const Mip<C> *mip, double pos, float absSpeed, float o, float *out) {
+inline void readAA(const float *d0, int n0, const Mip<C> *mip, double pos, float absSpeed, OctaveCache &oc, float *out) {
 	if (absSpeed < SLOW_BELOW) {
 		slowAt<C>(d0, n0, pos, absSpeed, out);
 		return;
 	}
-	if (!mip || absSpeed <= 1.0f || mip->n[0] == 0) {
+	if (!(absSpeed > 1.f)) {
 		hermiteAt<C>(d0, n0, pos, out);
 		return;
 	}
-	int L = (int)o;
-	float f = o - (float)L;
-	if (L >= Mip<C>::LEVELS || mip->n[std::min(L, Mip<C>::LEVELS - 1)] == 0) {
-		L = Mip<C>::LEVELS;
-		while (L > 0 && mip->n[L - 1] == 0)
-			L--;
-		f = 0.f;
-	}
-	auto level = [&](int k, float *o2) {
-		if (k == 0)
-			hermiteAt<C>(d0, n0, pos, o2);
-		else
-			hermiteAt<C>(mip->lv[k - 1].data(), mip->n[k - 1], pos * (1.0 / (double)(1 << (k - 1))), o2);
-	};
-	level(L, out);
-	if (f > 0.f && L < Mip<C>::LEVELS && mip->n[L] > 0) {
-		float b[C];
-		level(L + 1, b);
-		float w = mipBlend(f);
+	oc.update(absSpeed, mip ? mip->count : 0);
+	if (oc.level == 0)
+		kernelAt<C>(oc.table, d0, n0, pos, oc.w, out);
+	else
+		kernelAt<C>(oc.table, mip->lv[oc.level - 1].data(), mip->n[oc.level - 1], pos * oc.scale, 1.f, out);
+	if (oc.next) {   // the fade into the next level (there is one: oc.level < mip->count)
+		float o2[C];
+		kernelAt<C>(oc.next, mip->lv[oc.level].data(), mip->n[oc.level], pos * oc.scale * 0.5, 1.f, o2);
 		for (int c = 0; c < C; c++)
-			out[c] += (b[c] - out[c]) * w;
+			out[c] += (o2[c] - out[c]) * oc.mix;
 	}
 }
-
-// log2 of the last speed above 1x, kept by whoever reads (a voice, a declick tail): the speed rarely changes, and a
-// View made afresh each sample would work it out again on every read.
-struct OctaveCache {
-	float speed = -1.f, o = 0.f;
-	float get(float absSpeed) {
-		if (absSpeed > 1.f && absSpeed != speed) {
-			speed = absSpeed;
-			o = std::log2(absSpeed);
-		}
-		return o;
-	}
-};
 
 // A view of a sample to read: full-rate data plus its mip copies (or none).
 template <int C>
@@ -495,19 +501,18 @@ struct View {
 	const float *d = nullptr;
 	int n = 0;
 	const Mip<C> *mip = nullptr;
-	mutable float lastSpeed = -1.f, lastO = 0.f;   // log2 of the last speed above 1x: it rarely changes
+	mutable OctaveCache oc;   // for a View its reader keeps
+
+	View() = default;
+	View(const float *d_, int n_, const Mip<C> *mip_) : d(d_), n(n_), mip(mip_) {}
 
 	void read(double pos, float absSpeed, float *out) const {
-		if (absSpeed > 1.f && absSpeed != lastSpeed) {
-			lastSpeed = absSpeed;
-			lastO = std::log2(absSpeed);
-		}
-		readAA<C>(d, n, mip, pos, absSpeed, lastO, out);
+		readAA<C>(d, n, mip, pos, absSpeed, oc, out);
 	}
 
-	// the same read, with the reader's own log2 cache
-	void read(double pos, float absSpeed, float *out, OctaveCache &oc) const {
-		readAA<C>(d, n, mip, pos, absSpeed, oc.get(absSpeed), out);
+	// the same read, with the reader's own cache (a View made afresh each sample)
+	void read(double pos, float absSpeed, float *out, OctaveCache &c) const {
+		readAA<C>(d, n, mip, pos, absSpeed, c, out);
 	}
 };
 

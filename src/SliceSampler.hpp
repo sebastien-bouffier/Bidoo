@@ -292,7 +292,7 @@ struct SliceVoice {
 	SliceFilter filter;
 	SliceControls ctl;
 	sampleread::Declick<1> dc;
-	sampleread::View<1> view;   // kept per voice for its log2 cache
+	sampleread::View<1> view;   // kept per voice for its speed cache (level and kernel)
 };
 
 // Plays voice v on sample s for one sample; returns the output voltage.

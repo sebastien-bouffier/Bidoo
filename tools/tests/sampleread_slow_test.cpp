@@ -88,7 +88,7 @@ static std::vector<float> noise(int n, unsigned seed) {
 	for (int k = -half; k <= half; k++) {
 		double sinc = k == 0 ? 2 * fc : std::sin(2 * PI * fc * k) / (PI * k);
 		double r = (double)k / half;
-		h[k + half] = sinc * sampleread::besselI0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / sampleread::besselI0(beta);
+		h[k + half] = sinc * bidoo::dsp::fir::besselI0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / bidoo::dsp::fir::besselI0(beta);
 		sum += h[k + half];
 	}
 	std::vector<float> y(n, 0.f);
