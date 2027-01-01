@@ -235,6 +235,7 @@ struct EDSAROS : BidooModule, SampleWorker<EDSAROS, false> {
 
 	EDSAROS() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+		sampleread::prepareSlowReads();
 		configParam(SAMPLESTART_PARAM, 0.0f, 10.0f, 0.0f, "Sample start", "%", 0.f, 10.f);
 		configParam(LOOPSTART_PARAM, 0.0f, 10.0f, 0.0f, "Loop start", "%", 0.f, 10.f);
 		configParam(LOOPEND_PARAM, 0.0f, 10.0f, 10.0f, "Loop end", "%", 0.f, 10.f);

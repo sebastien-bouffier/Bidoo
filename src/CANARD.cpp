@@ -258,6 +258,7 @@ struct CANARD : BidooModule {
 
 	CANARD() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+		sampleread::prepareSlowReads();
 		configButton(RECORD_PARAM, "Record (start / stop)");
 		configParam(SAMPLE_START_PARAM, 0.0f, 10.0f, 0.0f, "Start", "%", 0.f, 10.f);
 		configParam(LOOP_LENGTH_PARAM, 0.0f, 10.0f, 10.0f, "Length", "%", 0.f, 10.f);

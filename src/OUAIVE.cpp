@@ -128,6 +128,7 @@ struct OUAIVE : BidooModule, SampleWorker<OUAIVE, true> {
 
 	OUAIVE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+		sampleread::prepareSlowReads();
 		configButton(TRIG_MODE_PARAM, "Trigger mode (trig, gate, slice)");
 		configButton(READ_MODE_PARAM, "Read mode (forward, backward, repeat)");
 		configParam(NB_SLICES_PARAM, 1.0f, 128.0f, 1.0f, "Slices");
