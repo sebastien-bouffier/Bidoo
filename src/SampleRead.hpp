@@ -8,12 +8,13 @@
 #include "dep/bidoo-dsp/bidoo/dsp/synth/StepKernels.h"
 
 // Sample reading shared by the sample players (POUPRE, MAGMA, OAI, OUAIVE,
-// CANARD, SPORE, EDSAROS, and FREIN's tape): 4-point Hermite interpolation
-// from 0.9x to 1x, 64-tap band-limited kernels below 0.9x and over 1x (Hermite
-// lets the images of the top of the band through there, at -11 to -25 dB
-// under 0.9x, up to -1 dB over 1x), read over 2x from half-band copies of the
-// sample at 1/2, 1/4... of its rate, and a declicker (a fade-in of the play
-// head plus a short fading copy of the old head).
+// CANARD, SPORE, EDSAROS, and FREIN's tape): band-limited kernels at every
+// speed, as bidoo-dsp's readers: Resampler.h's Good kernel (32 taps) from 0.9x
+// to 1x, 64-tap kernels below 0.9x and over 1x, read over 2x from half-band
+// copies of the sample at 1/2, 1/4... of its rate (Hermite let the images of
+// the top of the band through, at -11 to -25 dB under 1x, up to -1 dB over),
+// and a declicker (a fade-in of the play head plus a short fading copy of the
+// old head).
 //
 // Data is interleaved, C channels per frame (mono: C = 1; dsp::Frame<2>
 // vectors: C = 2, two packed floats per frame).
@@ -28,39 +29,25 @@ inline float hermite(float p0, float p1, float p2, float p3, float t) {
 	return ((c3 * t + c2) * t + c1) * t + p1;
 }
 
-// Hermite read at a fractional frame, indices clamped to the buffer.
-template <int C>
-inline void hermiteAt(const float *d, int n, double pos, float *out) {
-	if (n <= 0) {
-		for (int c = 0; c < C; c++)
-			out[c] = 0.f;
-		return;
-	}
-	double fl = std::floor(pos);
-	int i = (int)fl;
-	float t = (float)(pos - fl);
-	if (i >= 1 && i + 2 < n) {
-		const float *p = d + (i - 1) * C;
-		for (int c = 0; c < C; c++)
-			out[c] = hermite(p[c], p[C + c], p[2 * C + c], p[3 * C + c], t);
-		return;
-	}
-	int last = n - 1;
-	int i0 = std::min(std::max(i - 1, 0), last), i1 = std::min(std::max(i, 0), last);
-	int i2 = std::min(std::max(i + 1, 0), last), i3 = std::min(std::max(i + 2, 0), last);
-	for (int c = 0; c < C; c++)
-		out[c] = hermite(d[i0 * C + c], d[i1 * C + c], d[i2 * C + c], d[i3 * C + c], t);
-}
-
-// Reads slower than SLOW_BELOW go through bidoo-dsp's pitchDown kernel (64
-// taps, 512 phases, Kaiser 90 dB, stop band from 0.5 of the sample's rate), as
-// cOPIA's do (F-2012): the images Hermite leaves of the top of the band are
-// 90 dB down. Over the SLOW_BLEND below SLOW_BELOW the kernel fades into
-// Hermite on the same taps (both are centred on the read), so a moving speed
-// does not jump at 0.9x. Tap j is frame floor(pos) - SLOW_BEFORE + j.
+// Reads from 0.9x to 1x go through Resampler.h's Good kernel (32 taps, 512
+// phases, Kaiser 90 dB, flat to 0.41 of the sample's rate, stop band from
+// 0.59), as bidoo-dsp's HistoryTap and SampleResampler do (F-2151): the images
+// of the flat band are 90 dB down, where Hermite's were 11 to 25 dB down. A
+// read on a whole frame is that frame. Reads slower than SLOW_BELOW go through
+// the pitchDown kernel (64 taps, 512 phases, Kaiser 90 dB, stop band from 0.5),
+// as cOPIA's do (F-2012). Over the SLOW_BLEND below SLOW_BELOW it fades into
+// the Good kernel on the same frames (both are centred on the read), so a
+// moving speed does not jump at 0.9x. Tap j of the slow read is frame
+// floor(pos) - SLOW_BEFORE + j, of the Good read floor(pos) - GOOD_BEFORE + j.
 constexpr float SLOW_BELOW = 0.9f, SLOW_BLEND = 0.02f;
 constexpr int SLOW_TAPS = 64, SLOW_BEFORE = SLOW_TAPS / 2 - 1, SLOW_AFTER = SLOW_TAPS / 2;
+constexpr int GOOD_TAPS = 32, GOOD_BEFORE = GOOD_TAPS / 2 - 1, GOOD_AFTER = GOOD_TAPS / 2;
+constexpr int GOOD_AT = SLOW_BEFORE - GOOD_BEFORE;  // where the Good read's frames start in the slow read's
 static_assert(bidoo::dsp::StepKernels::kWideTaps == SLOW_TAPS, "pitchDown() is 64 taps");
+
+inline const bidoo::dsp::ResampleKernel &goodKernel() {
+	return bidoo::dsp::ResampleKernel::shared(bidoo::dsp::ResampleQuality::Good);
+}
 
 struct HalfBand;
 inline const HalfBand &halfBand();
@@ -172,34 +159,57 @@ inline void slowBlendDotI2(const float *a, const float *b, float frac, const flo
 #endif
 }
 
-// A kernel read from SLOW_TAPS contiguous frames of C interleaved channels
-// (frame j is floor(pos) - SLOW_BEFORE + j) through `table` (one of
-// StepKernels' 64-tap tables, 512 phases and one more); t: pos - floor(pos);
-// w: how much of the kernel, against Hermite on the same frames.
+// A read of `taps` contiguous frames of C interleaved channels through `table`
+// (phases + 1 phases of `taps`, ResampleKernel's layout, phase p at p / phases
+// of a frame); t: pos - floor(pos).
 template <int C>
-inline void kernelDot(const float *table, const float *x, double t, float w, float *out) {
+inline void tableDot(const float *table, int taps, int phases, const float *x, double t, float *out) {
 	static_assert(C == 1 || C == 2, "mono or stereo");
-	const int phases = bidoo::dsp::StepKernels::shared().phases();
 	const double fp = t * (double)phases;
 	int p = (int)fp;
 	p = std::min(std::max(p, 0), phases - 1);
 	const float frac = (float)(fp - (double)p);
-	const float *a = table + (size_t)p * SLOW_TAPS;
-	float k[C];
+	const float *a = table + (size_t)p * taps;
 	if (C == 2)
-		slowBlendDotI2(a, a + SLOW_TAPS, frac, x, SLOW_TAPS, k[0], k[C - 1]);
+		slowBlendDotI2(a, a + taps, frac, x, taps, out[0], out[C - 1]);
 	else
-		k[0] = slowBlendDot1(a, a + SLOW_TAPS, frac, x, SLOW_TAPS);
-	if (w >= 1.f) {
+		out[0] = slowBlendDot1(a, a + taps, frac, x, taps);
+}
+
+// The Good read from GOOD_TAPS frames (frame j is floor(pos) - GOOD_BEFORE +
+// j); on a whole frame (t = 0), that frame, bit for bit.
+template <int C>
+inline void goodDot(const float *x, double t, float *out) {
+	if (t == 0.0) {
 		for (int c = 0; c < C; c++)
-			out[c] = k[c];
+			out[c] = x[GOOD_BEFORE * C + c];
 		return;
 	}
-	const float *q = x + (SLOW_BEFORE - 1) * C;
-	for (int c = 0; c < C; c++) {
-		const float h = hermite(q[c], q[C + c], q[2 * C + c], q[3 * C + c], (float)t);
-		out[c] = h + (k[c] - h) * w;
+	const bidoo::dsp::ResampleKernel &g = goodKernel();
+	tableDot<C>(g.phase(0), GOOD_TAPS, g.phases(), x, t, out);
+}
+
+// A kernel read from SLOW_TAPS contiguous frames (frame j is floor(pos) -
+// SLOW_BEFORE + j) through `table` (one of StepKernels' 64-tap tables, 512
+// phases and one more); w: how much of the kernel, against the Good read on
+// the same frames (none at 0: the Good read alone).
+template <int C>
+inline void kernelDot(const float *table, const float *x, double t, float w, float *out) {
+	const int phases = bidoo::dsp::StepKernels::shared().phases();
+	if (!(w < 1.f)) {
+		tableDot<C>(table, SLOW_TAPS, phases, x, t, out);
+		return;
 	}
+	float g[C];
+	goodDot<C>(x + GOOD_AT * C, t, g);
+	if (w <= 0.f) {
+		for (int c = 0; c < C; c++)
+			out[c] = g[c];
+		return;
+	}
+	tableDot<C>(table, SLOW_TAPS, phases, x, t, out);
+	for (int c = 0; c < C; c++)
+		out[c] = g[c] + (out[c] - g[c]) * w;
 }
 
 // The slow read (pitchDown()); w: slowWeight().
@@ -208,8 +218,31 @@ inline void slowDot(const float *x, double t, float w, float *out) {
 	kernelDot<C>(bidoo::dsp::StepKernels::shared().pitchDown().table, x, t, w, out);
 }
 
-// A kernel read at a fractional frame of d (n frames), indices clamped to the
-// buffer as hermiteAt's are.
+// TAPS frames of d (n frames, n > 0) from frame i - BEFORE on: in place, or
+// copied to buf with the indices clamped to the buffer.
+template <int C, int TAPS, int BEFORE>
+inline const float *framesAt(const float *d, int n, int i, float *buf) {
+	const int first = i - BEFORE;
+	if (first >= 0 && first + TAPS <= n)
+		return d + (size_t)first * C;
+	const int last = n - 1;
+	for (int j = 0; j < TAPS; j++) {
+		const int k = std::min(std::max(first + j, 0), last);
+		for (int c = 0; c < C; c++)
+			buf[j * C + c] = d[(size_t)k * C + c];
+	}
+	return buf;
+}
+
+// pos kept within SLOW_TAPS frames of d's ends (n frames): past them every tap
+// clamps to an end anyway, and a NaN, an infinity or a position out of int's
+// range reads an end, inside the buffer.
+inline double withinReach(double pos, int n) {
+	constexpr double reach = SLOW_TAPS;
+	return pos > -reach ? (pos < n + reach ? pos : n + reach) : -reach;
+}
+
+// A kernel read at a fractional frame of d (n frames), indices clamped.
 template <int C>
 inline void kernelAt(const float *table, const float *d, int n, double pos, float w, float *out) {
 	if (n <= 0) {
@@ -217,21 +250,24 @@ inline void kernelAt(const float *table, const float *d, int n, double pos, floa
 			out[c] = 0.f;
 		return;
 	}
+	pos = withinReach(pos, n);
 	const double fl = std::floor(pos);
-	const int first = (int)fl - SLOW_BEFORE;
 	alignas(16) float buf[SLOW_TAPS * C];
-	const float *x = buf;
-	if (first >= 0 && first + SLOW_TAPS <= n) {
-		x = d + (size_t)first * C;
-	} else {
-		const int last = n - 1;
-		for (int j = 0; j < SLOW_TAPS; j++) {
-			const int i = std::min(std::max(first + j, 0), last);
-			for (int c = 0; c < C; c++)
-				buf[j * C + c] = d[(size_t)i * C + c];
-		}
+	kernelDot<C>(table, framesAt<C, SLOW_TAPS, SLOW_BEFORE>(d, n, (int)fl, buf), pos - fl, w, out);
+}
+
+// The Good read at a fractional frame, indices clamped.
+template <int C>
+inline void goodAt(const float *d, int n, double pos, float *out) {
+	if (n <= 0) {
+		for (int c = 0; c < C; c++)
+			out[c] = 0.f;
+		return;
 	}
-	kernelDot<C>(table, x, pos - fl, w, out);
+	pos = withinReach(pos, n);
+	const double fl = std::floor(pos);
+	alignas(16) float buf[GOOD_TAPS * C];
+	goodDot<C>(framesAt<C, GOOD_TAPS, GOOD_BEFORE>(d, n, (int)fl, buf), pos - fl, out);
 }
 
 // A read slower than SLOW_BELOW at a fractional frame.
@@ -245,7 +281,7 @@ inline void slowAt(const float *d, int n, double pos, float absSpeed, float *out
 // semitone of step from 1 to 2 (stop band from 0.5 / step), read from the
 // level where the step is at most 2: the sample itself up to 2x, its half-rate
 // copy up to 4x, and so on. Over FAST_BLEND above 1x the kernel fades in from
-// Hermite on the same taps, so a speed moving across 1x does not jump. Over the
+// the Good read on the same frames, so a speed moving across 1x does not jump. Over the
 // last semitone under 2x (4x, 8x...) the read fades into the next level, whose
 // kernel cuts the top of the band lower (from 0.32 to 0.41 of the output rate
 // it passes less): a speed moving across an octave does not jump either.
@@ -359,7 +395,7 @@ struct OctaveCache {
 	int level = 0;                 // the level read (0: the sample itself)
 	double scale = 1.0;            // 1 / 2^level
 	const float *table = nullptr;  // the kernel
-	float w = 1.f;                 // the kernel against Hermite
+	float w = 1.f;                 // the kernel against the Good read
 	const float *next = nullptr;   // in the fade into the next level (level + 1 at half the step): its kernel
 	float mix = 0.f;               // and how much of it
 
@@ -423,27 +459,34 @@ struct LiveMip {
 		lv[(size_t)((t >> 1) & mask)] = acc;
 	}
 
-	static float hermiteRing(const float *d, long long m, double pos) {
-		long long xi = (long long)std::floor(pos);
-		float t = (float)(pos - (double)xi);
-		return hermite(d[(xi - 1) & m], d[xi & m], d[(xi + 1) & m], d[(xi + 2) & m], t);
+	// TAPS frames of a ring from frame i - BEFORE on: in place, or copied to
+	// buf across the wrap.
+	template <int TAPS, int BEFORE>
+	static const float *ringFrames(const float *d, long long m, long long i, float *buf) {
+		const long long s = (i - BEFORE) & m;
+		if (s + TAPS <= m + 1)
+			return d + s;
+		const int k1 = (int)(m + 1 - s);
+		std::copy(d + s, d + m + 1, buf);
+		std::copy(d, d + (TAPS - k1), buf + k1);
+		return buf;
 	}
 
 	// A kernel read from a ring at `pos` of its frames: its SLOW_BEFORE older
 	// frames must not be overwritten yet, its SLOW_AFTER newer ones written.
 	static float kernelRing(const float *table, const float *d, long long m, double pos, float w) {
 		const double fl = std::floor(pos);
-		const long long s = ((long long)fl - SLOW_BEFORE) & m;
 		alignas(16) float buf[SLOW_TAPS];
-		const float *p = d + s;
-		if (s + SLOW_TAPS > m + 1) {
-			const int k1 = (int)(m + 1 - s);
-			std::copy(d + s, d + m + 1, buf);
-			std::copy(d, d + (SLOW_TAPS - k1), buf + k1);
-			p = buf;
-		}
 		float out;
-		kernelDot<1>(table, p, pos - fl, w, &out);
+		kernelDot<1>(table, ringFrames<SLOW_TAPS, SLOW_BEFORE>(d, m, (long long)fl, buf), pos - fl, w, &out);
+		return out;
+	}
+
+	static float goodRing(const float *d, long long m, double pos) {
+		const double fl = std::floor(pos);
+		alignas(16) float buf[GOOD_TAPS];
+		float out;
+		goodDot<1>(ringFrames<GOOD_TAPS, GOOD_BEFORE>(d, m, (long long)fl, buf), pos - fl, &out);
 		return out;
 	}
 
@@ -457,7 +500,7 @@ struct LiveMip {
 		if (absSpeed < SLOW_BELOW)
 			return slowRing(x, xm, pos, absSpeed);
 		if (!(absSpeed > 1.f))
-			return hermiteRing(x, xm, pos);
+			return goodRing(x, xm, pos);
 		oc.update(absSpeed, 1);
 		if (oc.level > 0)
 			return kernelRing(oc.table, lv.data(), mask, pos * 0.5, 1.f);
@@ -469,8 +512,8 @@ struct LiveMip {
 };
 
 // Read at frame `pos` (of the full-rate sample) playing at |speed|: the slow
-// kernel under 0.9x, Hermite on the full-rate data from 0.9x to 1x, the
-// pitch-up kernels over 1x (on the levels of `mip`; without one, on the
+// kernel under 0.9x, the Good kernel on the full-rate data from 0.9x to 1x,
+// the pitch-up kernels over 1x (on the levels of `mip`; without one, on the
 // sample alone, clean up to 2x).
 template <int C>
 inline void readAA(const float *d0, int n0, const Mip<C> *mip, double pos, float absSpeed, OctaveCache &oc, float *out) {
@@ -479,7 +522,7 @@ inline void readAA(const float *d0, int n0, const Mip<C> *mip, double pos, float
 		return;
 	}
 	if (!(absSpeed > 1.f)) {
-		hermiteAt<C>(d0, n0, pos, out);
+		goodAt<C>(d0, n0, pos, out);
 		return;
 	}
 	oc.update(absSpeed, mip ? mip->count : 0);

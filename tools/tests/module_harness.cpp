@@ -448,6 +448,63 @@ static void freinTapeNan(plugin::Model *model) {
 	drop(m);
 }
 
+// fREIN's break between 0.965x and 0.9x (F-2151): the tape read keeps the images of the top of the band out.
+// A 5 V sine at 0.40 of the sample rate and a 3 s break: the tone plays at 0.36 to 0.39 of the rate, its image
+// (Hermite let it through about 10 dB down) at 0.42 to 0.46. A high-pass between the two (255-tap Kaiser,
+// 100 dB) keeps the images: they must be 60 dB under the tone.
+static void freinImages(plugin::Model *model) {
+	step("FREIN", "break from 0.97x to 0.9x: no images");
+	enum { TRIG_INPUT = 1, INPUT = 0, SPEED_PARAM = 2 };
+	const float sr = APP->engine->getSampleRate();
+	const double T = 3.0;
+	engine::Module *m = fresh(model);
+	m->params[SPEED_PARAM].setValue((float)T);
+	engine::Input &in = m->inputs[INPUT], &trig = m->inputs[TRIG_INPUT];
+	in.channels = trig.channels = 1;
+	engine::Module::ProcessArgs args;
+	args.sampleRate = sr;
+	args.sampleTime = 1.f / sr;
+	const int pre = (int)(0.01f * sr), a = (int)(0.035 * T * sr), b = (int)(0.1 * T * sr);
+	std::vector<double> y;
+	for (int i = 0; i < pre + b; i++) {
+		trig.setVoltage(i >= pre && i < pre + 10 ? 10.f : 0.f);   // low first
+		in.setVoltage((float)(5.0 * std::sin(2.0 * M_PI * std::fmod(0.40 * i, 1.0))));
+		args.frame = frame++;
+		m->process(args);
+		if (i >= pre + a)
+			y.push_back(m->outputs[0].getVoltage(0));
+	}
+	const int L = 255, M = L / 2;
+	const double fc = 0.405, beta = 0.1102 * (100.0 - 8.7);
+	auto i0 = [](double x) {
+		double s = 1.0, t = 1.0;
+		for (int k = 1; k < 50; k++) {
+			t *= (x / (2 * k)) * (x / (2 * k));
+			s += t;
+		}
+		return s;
+	};
+	std::vector<double> h(L);
+	for (int k = 0; k < L; k++) {
+		const int d = k - M;
+		const double lp = d == 0 ? 2.0 * fc : std::sin(2.0 * M_PI * fc * d) / (M_PI * d), r = (double)d / M;
+		h[k] = ((d == 0 ? 1.0 : 0.0) - lp) * i0(beta * std::sqrt(1.0 - r * r)) / i0(beta);
+	}
+	double high = 0.0, all = 0.0;
+	for (size_t n = L - 1; n < y.size(); n++) {
+		double v = 0.0;
+		for (int k = 0; k < L; k++)
+			v += h[k] * y[n - k];
+		high += v * v;
+		all += y[n] * y[n];
+	}
+	const double db = 10.0 * std::log10(std::max(high, 1e-30) / std::max(all, 1e-30));
+	std::printf("FREIN          images %.1f dB under the tone\n", -db);
+	if (!(all > 1.0) || db > -60.0)
+		FAIL("FREIN: a break from 0.97x to 0.9x lets the images through %.1f dB under the tone, want 60", -db);
+	drop(m);
+}
+
 // A cOPIA patch saved before Drive got eight curves and Filter ten types keeps its choices: each is stored as
 // its place in the list (0..1), so the value is rewritten when the list grows.
 static void copiaOldPatch(plugin::Model *model) {
@@ -793,6 +850,7 @@ int main(int argc, char **argv) {
 		if (model->slug == "FREIN") {
 			freinTape(model);
 			freinTapeNan(model);
+			freinImages(model);
 		}
 		damaged(model);
 	}

@@ -85,32 +85,43 @@ struct FREIN : BidooModule {
 
 	// The tape (varispeed) read at the current speed, on what channel c recorded since the break or start only
 	// (F-1560): before it, silence; past the write head (written, recorded this frame), its newest sample. What the
-	// tape held there is an older run's. 4-point Hermite from 0.9x, sampleread's 64-tap slow kernel under it
-	// (F-2021), which needs SLOW_AFTER recorded frames ahead of the head: nearer the write head (the first samples
-	// of a start, at almost no gain) it fades back into Hermite.
+	// tape held there is an older run's. sampleread's reads: its Good kernel from 0.9x (F-2151), its 64-tap slow
+	// kernel under it (F-2021). They need frames recorded ahead of the head, GOOD_AFTER and SLOW_AFTER: nearer the
+	// write head (the first samples of a start, at almost no gain) the slow read fades into the Good one, the Good
+	// one into 4-point Hermite.
 	float read(int c, double pos) const {
-		long long i = (long long)pos;
-		double t = pos - (double)i;
+		const long long i = (long long)pos;
+		const double t = pos - (double)i;
 		const float lag = (float)((double)written - pos);
-		const float w = std::min(sampleread::slowWeight(speed),
-		                         std::min(1.f, std::max(0.f, (lag - (float)sampleread::SLOW_AFTER - 1.f) / (float)(sampleread::SLOW_AFTER + 1))));
-		if (w <= 0.f) {
+		// 0 up to `after` + 1 frames ahead, 1 from 2 `after` + 1
+		auto ahead = [lag](int after) { return std::min(1.f, std::max(0.f, (lag - (float)after - 1.f) / (float)after)); };
+		const float good = ahead(sampleread::GOOD_AFTER);
+		const float slow = std::min(sampleread::slowWeight(speed), ahead(sampleread::SLOW_AFTER));   // > 0: good is 1
+		if (good <= 0.f) {
 			const std::vector<float> &tp = tape[c];
 			auto at = [&](long long j) { return j < from[c] ? 0.f : tp[std::min(j, written) % tapeSize]; };
 			return sampleread::hermite(at(i - 1), at(i), at(i + 1), at(i + 2), (float)t);
 		}
 		alignas(16) float buf[sampleread::SLOW_TAPS];
-		gather(c, i - sampleread::SLOW_BEFORE, buf);
-		const float *p = buf;
 		float out;
-		sampleread::slowDot<1>(p, t, w, &out);
+		if (slow > 0.f) {
+			gather(c, i - sampleread::SLOW_BEFORE, buf, sampleread::SLOW_TAPS);
+			sampleread::slowDot<1>(buf, t, slow, &out);
+			return out;
+		}
+		gather(c, i - sampleread::GOOD_BEFORE, buf, sampleread::GOOD_TAPS);
+		sampleread::goodDot<1>(buf, t, &out);
+		if (good < 1.f) {
+			const float *q = buf + sampleread::GOOD_BEFORE - 1;
+			const float h = sampleread::hermite(q[0], q[1], q[2], q[3], (float)t);
+			out = h + (out - h) * good;
+		}
 		return out;
 	}
 
-	// Frames first .. first + SLOW_TAPS - 1 of channel c as read() sees them, with one modulo.
-	void gather(int c, long long first, float *buf) const {
+	// Frames first .. first + n - 1 of channel c as read() sees them, with one modulo.
+	void gather(int c, long long first, float *buf, int n) const {
 		const std::vector<float> &tp = tape[c];
-		const int n = sampleread::SLOW_TAPS;
 		const long long lo = std::max(first, from[c]), hi = std::min(first + n - 1, written);
 		int j = 0;
 		while (j < n && first + j < lo)
