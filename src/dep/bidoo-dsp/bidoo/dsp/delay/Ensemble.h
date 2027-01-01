@@ -6,10 +6,13 @@
 // Each channel reads its own line at three taps. The taps' delays turn round a centre with one slow and one fast
 // sine, the three taps a third of a turn apart, the right channel's taps half a turn from the left's: a mono input
 // comes out wide, and the three detuned copies give the ensemble's thickness. Scaled by 1 / sqrt 3, three taps keep
-// the level where they are uncorrelated, but in the lows they add in phase (their delays differ by a few ms only):
-// +4.8 dB at DC. A low shelf on the sum takes it back (F-1999): s - (1 - 1 / sqrt 3) LP (s), a second-order low-pass
-// (Q 0.75) at 0.55 / A, A the rms spread of the taps' delays (211 Hz in I, 158 Hz in II), so the lows keep the dry
-// level within 0.1 dB up to 70 Hz. The sum then goes through a bucket-brigade line's bandwidth: two one-poles tuned
+// the level where they are uncorrelated, but where their delays' differences are short against the period they add
+// in phase or in part: averaged over the LFOs the sum has 1 + 2 J0 (sqrt 3 w a) J0 (sqrt 3 w a') times one tap's power
+// (a, a' the slow and fast depths, a' = 0.08 a in both shapes), +4.8 dB at DC, -6.7 dB where the first J0 is lowest
+// (233 Hz in I, 174 Hz in II), then +2.6 dB and ripples to about 1 kHz. Three state variable sections on the sum, each
+// x + alpha BP (x) + beta LP (x), take that back (F-1999 the lows, F-2030 the low mids): fitted on that curve, their
+// corners scaled from the slow depth alone, so they fit I, II and every shape between; the dry level within 0.3 dB to
+// 100 Hz, 1.2 dB to 2 kHz, 0.15 above. The sum then goes through a bucket-brigade line's bandwidth: two one-poles tuned
 // from the centre delay, as AnalogDelay's Bbd style tunes them, for a 512-stage line (about 14 to 16 kHz). No clock
 // noise and no saturation, so the output is zero once the input has been zero for tailSamples().
 //
@@ -34,7 +37,7 @@
 // waits 12 ms for them to fill (empty lines would bring the wet part in with a step). reset() and
 // clear() make the next process() start like a fresh instance's (its glides taken at once).
 //
-// On, it rests too (F-1999): once the input has stayed under -120 dBFS for kTailMs (the longest read and the shelf's
+// On, it rests too (F-1999): once the input has stayed under -120 dBFS for kTailMs (the longest read and the sections'
 // decay to -140 dB) and every glide has settled, the lines and filters are cleared and process() leaves the audio as
 // it was (as quiet as that), with two compares per sample to spot the input coming back. It plays on from that very
 // sample, its LFOs moved on by the time it rested: as if it had played the silence (no click, no phase jump).
@@ -69,7 +72,7 @@ public:
     // the dry and wet gains' one-pole per sample after their ramps: the ramps meet at corners every control step, and
     // switching on or off (30 ms) put the corners' highs at -86 dB under the output (F-2001)
     static constexpr double kGainSmoothSeconds = 0.0005;
-    static constexpr double kTailMs = 40.0;      // quiet input before resting: the 9.7 ms read and the shelf's decay
+    static constexpr double kTailMs = 60.0;      // quiet input before resting: the 9.7 ms read and the sections' decay
     static constexpr float kQuietLevel = 1e-6f;  // -120 dBFS
 
     void prepare (double sampleRate)
@@ -184,7 +187,19 @@ private:
     static constexpr Shape kII { 7.5, 0.78, 2.0, 6.8, 0.16 };
     static constexpr float kTapGain = 0.57735027f; // 1 / sqrt (3): three uncorrelated taps keep the level
     static constexpr float kHalfSqrt3 = 0.8660254f;
-    static constexpr float kShelfCut = 0.42264973f; // 1 - 1 / sqrt (3): the shelf takes the in-phase lows to 1 / sqrt 3
+    // The sum's sections (u, k, alpha, beta): x + alpha BP (x) + beta LP (x), a state variable filter with damping k at
+    // u / (sqrt 3 a) rad/s, a the slow depth; fitted to the inverse of 1 + 2 J0 (x) J0 (0.08 x) for x = sqrt 3 w a from
+    // 0.3 to 65 (the largest error 1.1 dB, 0.3 dB under x = 1.7), the last beta making the lows' gain 1 / sqrt 3.
+    struct Section
+    {
+        double u, k, alpha, beta;
+    };
+    static constexpr int kSections = 3;
+    static constexpr Section kSum[kSections] = {
+        { 10.086699, 0.897476, -0.315039, 0.150768 },
+        { 9.296581, 0.398551, -0.699652, -0.376136 },
+        { 4.030470, 0.542588, 1.150962, 0.57735026918962576 / ((1.0 + 0.150768) * (1.0 - 0.376136)) - 1.0 },
+    };
 
     double target() const noexcept { return mode_ == EnsembleMode::Off ? 0.0 : amount_; }
     bool on() const noexcept { return ! started ? target() > 0.0 : ! idle; }
@@ -192,7 +207,8 @@ private:
     void clearFilters() noexcept
     {
         toneL1 = toneL2 = toneR1 = toneR2 = 0.0f;
-        shelfL1 = shelfL2 = shelfR1 = shelfR2 = 0.0f;
+        for (int i = 0; i < kSections; ++i)
+            sumL[i][0] = sumL[i][1] = sumR[i][0] = sumR[i][1] = 0.0f;
     }
 
     // The first sample at or over kQuietLevel (a NaN or an infinity counts), n if none.
@@ -271,17 +287,21 @@ private:
         // the bandwidth of a 512-stage line at the centre delay (AnalogDelay's Bbd tuning)
         const double hz = std::clamp (512.0 / (2.0 * centreMs * 1e-3) / 2.5, 1500.0, std::min (16000.0, 0.45 * rate));
         toneA = (float) (1.0 - std::exp (-kTwoPi * hz / rate));
-        if (depthSEnd != shelfDepthS || depthFEnd != shelfDepthF)
+        if (depthSEnd != sumDepth)
         {
-            // the low shelf's low-pass (TPT state variable, Q 0.75) at 0.55 / A, A the taps' rms delay spread
-            shelfDepthS = depthSEnd;
-            shelfDepthF = depthFEnd;
-            const double spread = std::sqrt (3.0 * ((double) depthSEnd * depthSEnd + (double) depthFEnd * depthFEnd));
-            const double g = std::tan (kPi * std::min (0.45, 0.55 / std::max (spread, 1.0)));
-            const double a1 = 1.0 / (1.0 + g * (g + 1.0 / 0.75));
-            shelfA1 = (float) a1;
-            shelfA2 = (float) (g * a1);
-            shelfA3 = (float) (g * g * a1);
+            // the sum's sections (TPT state variables) at u / (sqrt 3 a) rad/s, a the slow depth in samples
+            sumDepth = depthSEnd;
+            const double a = 1.7320508075688772 * std::max ((double) depthSEnd, 1.0);
+            for (int i = 0; i < kSections; ++i)
+            {
+                const double g = std::tan (std::min (0.45 * kPi, 0.5 * kSum[i].u / a));
+                const double a1 = 1.0 / (1.0 + g * (g + kSum[i].k));
+                sumA1[i] = (float) a1;
+                sumA2[i] = (float) (g * a1);
+                sumA3[i] = (float) (g * g * a1);
+                sumAlpha[i] = (float) kSum[i].alpha;
+                sumBeta[i] = (float) kSum[i].beta;
+            }
         }
     }
 
@@ -355,15 +375,19 @@ private:
                && presenceY == presence && amountY == amountS && morphY == morph;
     }
 
-    // One low shelf step: s - (1 - 1 / sqrt 3) LP (s), the state variable low-pass of the TPT form.
-    BIDOO_DSP_INLINE float shelf (float s, float& ic1, float& ic2) const noexcept
+    // One step of the sum's sections: x + alpha BP (x) + beta LP (x) each, state variables of the TPT form.
+    BIDOO_DSP_INLINE float level (float s, float (*ic)[2]) const noexcept
     {
-        const float v3 = s - ic2;
-        const float v1 = shelfA1 * ic1 + shelfA2 * v3;
-        const float v2 = ic2 + shelfA2 * ic1 + shelfA3 * v3;
-        ic1 = 2.0f * v1 - ic1;
-        ic2 = 2.0f * v2 - ic2;
-        return s - kShelfCut * v2;
+        for (int i = 0; i < kSections; ++i)
+        {
+            const float v3 = s - ic[i][1];
+            const float v1 = sumA1[i] * ic[i][0] + sumA2[i] * v3;
+            const float v2 = ic[i][1] + sumA2[i] * ic[i][0] + sumA3[i] * v3;
+            ic[i][0] = 2.0f * v1 - ic[i][0];
+            ic[i][1] = 2.0f * v2 - ic[i][1];
+            s += sumAlpha[i] * v1 + sumBeta[i] * v2;
+        }
+        return s;
     }
 
     // Returns the block's input peak.
@@ -400,7 +424,7 @@ private:
             SincDelayLine::interpolate4 (four, t);
             SincDelayLine::interpolate2 (spot[4], spot[5], t + 4);
             const float wl = t[0] + t[1] + t[2], wr = t[3] + t[4] + t[5];
-            const float sl = shelf (wl, shelfL1, shelfL2), sr = shelf (wr, shelfR1, shelfR2);
+            const float sl = level (wl, sumL), sr = level (wr, sumR);
             toneL1 += toneA * (sl - toneL1);
             toneL2 += toneA * (toneL1 - toneL2);
             toneR1 += toneA * (sr - toneR1);
@@ -449,8 +473,9 @@ private:
     float dryInc = 0.0f, wetInc = 0.0f, centreInc = 0.0f, depthSInc = 0.0f, depthFInc = 0.0f;
     float dryEnd = 1.0f, wetEnd = 0.0f, centreEnd = 0.0f, depthSEnd = 0.0f, depthFEnd = 0.0f;
     float toneA = 1.0f, toneL1 = 0.0f, toneL2 = 0.0f, toneR1 = 0.0f, toneR2 = 0.0f;
-    // the low shelf: its low-pass's coefficients (for the depths they were made for) and states
-    float shelfA1 = 1.0f, shelfA2 = 0.0f, shelfA3 = 0.0f, shelfDepthS = -1.0f, shelfDepthF = -1.0f;
-    float shelfL1 = 0.0f, shelfL2 = 0.0f, shelfR1 = 0.0f, shelfR2 = 0.0f;
+    // the sum's sections: their coefficients (for the slow depth they were made for) and states
+    float sumA1[kSections] {}, sumA2[kSections] {}, sumA3[kSections] {}, sumAlpha[kSections] {}, sumBeta[kSections] {};
+    float sumDepth = -1.0f;
+    float sumL[kSections][2] {}, sumR[kSections][2] {};
 };
 } // namespace bidoo::dsp

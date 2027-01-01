@@ -26,8 +26,9 @@
 //    Good kernel, bit for bit; slower, StepKernels' pitchDown() (64 taps, stop band from 0.5 of the
 //    rate, flat to 0.41), whose images of the top of the band stay 90 dB down (F-1978: -12 dB with
 //    the Good kernel, whose transition is centred on 0.5). It reaches 32 samples either side like a
-//    faster read (the Good kernel 16: a head closer to `newest` reads the held edge), and a speed
-//    through 0.9 changes kernel there at once, as at every semitone above 1.
+//    faster read (the Good kernel 16: a head closer to `newest` reads the held edge). Over the 2 %
+//    under 0.9 it blends the two (F-2020, as cOPIA's F-2012), so a speed that wobbles around 0.9
+//    moves the top of the band by as little as it moves, where a switch jumped it by several dB.
 //
 // Why shared decimated copies and not a write-side low pass tuned to the read speed (Chourmo's pitch
 // shifter, delay/BandLimitedWrite.h): that works for a line with one reader at one known speed. A
@@ -285,6 +286,17 @@ public:
         }
         const auto kernel = k == 0 && s < StepKernels::kDownBelow ? kernels->pitchDown()
                                                                   : kernels->forStep (std::min (s, StepKernels::kTop), k > 0, levelStop);
+        if (k == 0 && s < StepKernels::kDownBelow && s > StepKernels::kDownBelow - kDownBlend)
+        {
+            // pitchDown() blended into the Good kernel, which the read takes from 0.9 on (F-2020)
+            const float good = (float) ((s - (StepKernels::kDownBelow - kDownBlend)) / kDownBlend);
+            float gl, gr;
+            readLevel<StepKernels::kWideTaps> (levels[0], kernel.table, pos, top, l, r);
+            readLevel<32> (levels[0], kernels->forStep (1.0, false, levelStop).table, pos, top, gl, gr);
+            l += (gl - l) * good;
+            r += (gr - r) * good;
+            return;
+        }
         if (kernel.taps == 32)
             readLevel<32> (levels[(size_t) k], kernel.table, pos * scale[k], top, l, r);
         else
@@ -292,6 +304,7 @@ public:
     }
 
 private:
+    static constexpr double kDownBlend = 0.02; // the steps under kDownBelow where pitchDown() blends into the Good kernel
     static constexpr int kOddTaps = 40; // the half-band's taps at odd distances (34), padded to a multiple of 8
     static constexpr int kRing = 64;    // the last odd samples of a level, doubled so the newest kOddTaps are contiguous
 

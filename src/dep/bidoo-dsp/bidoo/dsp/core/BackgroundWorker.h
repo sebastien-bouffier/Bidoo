@@ -45,6 +45,14 @@ namespace bidoo::dsp
 // Thread::Priority::low; macOS: the utility QoS class; Linux: nice +5). Nothing elsewhere.
 void lowerCurrentThreadPriority() noexcept;
 
+// Each variant has its own inline namespace: a file built with BIDOO_DSP_NO_SEMAPHORE (the suite's test of
+// the fallback, F-2096) and one built without hold two different classes, never one class with two layouts.
+#if BIDOO_DSP_WORKER_SEMAPHORE
+inline namespace worker_semaphore
+#else
+inline namespace worker_condition
+#endif
+{
 class BackgroundWorker
 {
 public:
@@ -171,6 +179,7 @@ private:
     Signal signal;
     std::atomic<bool> quit { false }, woken { false };
 };
+} // inline namespace
 
 template <typename T>
 class LatestSlot

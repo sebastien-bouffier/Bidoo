@@ -29,7 +29,8 @@
 //
 // The unvoiced path (VocoderUnvoiced): a carrier has little energy where an "s" or a "t" lives, so a plain vocoder
 // mumbles them. Three cues vote, per chunk, whether the voice is unvoiced: no pitch (PitchFollower), zero crossings
-// as a frequency over 1.5 .. 4 kHz, the bands above 3 kHz against those under 1 kHz (-12 .. 0 dB); two of three at
+// as a frequency over 1.5 .. 4 kHz, the bands above 3 kHz against those under 1 kHz (-24 .. -8 dB, counted as far as
+// the crossings pass 1.5 .. 1.75 kHz: a bright vowel's highs are as strong, its crossings are not); two of three at
 // Sens 50 %. The crossfade glides to the vote per sample (Speed) and the carrier gives way to white noise at the
 // carrier's own level (Noise; it goes through the same voice-driven bands, so it takes the sibilant's spectrum), and
 // the voice's own highs above Direct HP are passed (Direct). A plosive's burst (HitDetector above 5 kHz) opens the
@@ -282,9 +283,70 @@ public:
     static constexpr int kMinBands = 8, kMaxBands = 80, kMaxSections = 4, kChunk = 64;
     static constexpr int kWeightPasses = 40;
     static constexpr float kRef = 0.1f; // a white voice of this RMS leaves the carrier at its own level
+    // Under -80 dB of the reference an envelope lets go with a release of 10 ms at most (F-2031): what it still plays
+    // there is 80 dB under the carrier, and the bank rests once every envelope is under -140 dB. A long release no
+    // longer keeps the bank awake for the 140 dB of its decay (500 ms: about 21 s after the voice, now about 12 s;
+    // 40 ms: 1.7 s, now 1.1 s). A change of slope, not of level: no step.
+    static constexpr float kTailEnv = kRef * 1e-4f;
+    static constexpr double kTailMs = 10.0;
+    // the unvoiced detector: the lowest pitch followed, the highs-to-lows ramp of its third cue (F-2090), the level
+    // (mean square) under which the pitch follower hears silence (-50 dBFS)
+    static constexpr double kPitchMinHz = 70.0, kRatioFromDb = -24.0, kRatioToDb = -8.0, kQuietLevel = 1.0e-5;
     static constexpr double kDensityRate = 48000.0; // the rate whose white noise defines the density units
 
-    VocoderBank() : job (std::make_unique<DesignJob>()), weights ((size_t) (2 * kMaxBands * kMaxBands))
+    // The band responses a design made on a bank's own thread works from (prepare (), reset (), offline: 205 KB, the
+    // bands at every centre and halfway point) are shared by every bank of the module (F-2085): one buffer per thread
+    // designing at that moment, up to kSlots, where each bank kept its own (1.6 MB in a Mangle). take () claims a free
+    // one with an atomic exchange (no lock, no wait, no allocation) and gives nullptr when all are taken: that design
+    // then works out the responses again at each pass (the same bits, about 10 times the time); give () hands it
+    // back. The banks' constructors make them, one per bank up to kSlots, never the audio thread; the module keeps them.
+    class DesignScratch
+    {
+    public:
+        static constexpr int kSlots = 4;
+        static constexpr size_t kSize = (size_t) (2 * kMaxBands * kMaxBands);
+
+        std::complex<double>* take() noexcept
+        {
+            for (int k = 0; k < kSlots; ++k)
+                if (std::complex<double>* p = ptr[k].load (std::memory_order_acquire))
+                    if (! busy[k].exchange (true, std::memory_order_acquire))
+                        return p;
+            return nullptr;
+        }
+
+        void give (std::complex<double>* p) noexcept
+        {
+            for (int k = 0; k < kSlots; ++k)
+                if (p != nullptr && ptr[k].load (std::memory_order_relaxed) == p)
+                    busy[k].store (false, std::memory_order_release);
+        }
+
+        // the buffers made so far (never fewer than the banks alive, up to kSlots)
+        int made() const noexcept { return count.load (std::memory_order_acquire); }
+
+        // one more buffer while there are fewer than `banks` (the caller's lock held; not on the audio thread)
+        void grow (int banks)
+        {
+            const int k = count.load (std::memory_order_relaxed);
+            if (k >= kSlots || k >= banks)
+                return;
+            own[k] = std::make_unique<std::complex<double>[]> (kSize);
+            ptr[k].store (own[k].get(), std::memory_order_release);
+            count.store (k + 1, std::memory_order_release);
+        }
+
+    private:
+        std::unique_ptr<std::complex<double>[]> own[kSlots];
+        std::atomic<std::complex<double>*> ptr[kSlots] {};
+        std::atomic<bool> busy[kSlots] {};
+        std::atomic<int> count { 0 };
+    };
+
+    // the module's shared design scratch (F-2085)
+    static DesignScratch& designScratch() { return DesignService::get().scratch; }
+
+    VocoderBank() : job (std::make_unique<DesignJob>())
     {
         std::fill (levelTarget, levelTarget + kMaxBands, 1.0f);
         prepare (48000.0);
@@ -310,7 +372,7 @@ public:
         layoutWaiting = false;
         design (layout);
         setTimes (attackMs, releaseMs);
-        pitch.prepare (rate, 70.0, 1000.0); // a speaking or singing voice
+        pitch.prepare (rate, kPitchMinHz, 1000.0); // a speaking or singing voice
         hits.prepare (rate);
         hits.set (-40.0f, HitDetector::High, 40.0f); // a plosive's burst, above 5 kHz (a vowel's onset has little there)
         setUnvoiced (unvoicedSet);
@@ -346,6 +408,9 @@ public:
         zcrPole = (float) std::exp (-kTwoPi * 100.0 / rate);
         zcrFollow = 1.0 - std::exp (-kChunk / (0.005 * rate));
         levelFollow = 1.0 - std::exp (-kChunk / (0.050 * rate));
+        voiceFast = 1.0 - std::exp (-kChunk / (0.010 * rate));
+        voiceSlowRise = 1.0 - std::exp (-kChunk / (0.060 * rate));
+        pitchSettle = (int) std::lround ((1.0 / kPitchMinHz + 0.025) * rate);
         burstFall = (float) std::exp (-1.0 / (0.010 * rate));
         burstHold = (int) (0.004 * rate);
         if (! started)
@@ -402,6 +467,7 @@ public:
             const double scale = timeScale[b] > 0.0 ? timeScale[b] : 2.5; // 0 before the first design
             atk[b] = (float) (1.0 - std::exp (-1000.0 / (attackMs * scale * rate)));
             rel[b] = (float) (1.0 - std::exp (-1000.0 / (releaseMs * scale * rate)));
+            relTail[b] = (float) (1.0 - std::exp (-1000.0 / (std::min (releaseMs, kTailMs) * scale * rate)));
             carrierRate[b] = 1000.0 / (kCarrierMs * scale * rate);
         }
     }
@@ -904,6 +970,7 @@ private:
             {
                 const std::lock_guard<std::mutex> g (jobsLock);
                 jobs.push_back (j);
+                scratch.grow ((int) jobs.size());
             }
             if (! worker.isRunning())
                 worker.start ([this] { run(); }, 250);
@@ -941,6 +1008,11 @@ private:
         std::mutex lifeLock, jobsLock;
         std::vector<DesignJob*> jobs;
         std::vector<std::complex<double>> response; // computeDesign's scratch, the worker's alone
+
+    public:
+        DesignScratch scratch; // the banks' own designs' (F-2085)
+
+    private:
         BackgroundWorker worker; // last: joined before the rest goes
     };
 
@@ -1014,12 +1086,16 @@ private:
             sign[b] = (b & 1) != 0 ? polarity : 1.0;
             w[b] = 1.0;
         }
+        // the bands' responses at each point, kept in `response` (2 kMaxBands x kMaxBands) or, without one (every
+        // shared scratch taken: F-2085), worked out again at each pass, the same bits
         const int points = 2 * nBands - 1; // centre b at 2b, halfway b..b+1 at 2b+1
+        double pointW[2 * kMaxBands];
         for (int p = 0; p < points; ++p)
         {
-            const double W = (p & 1) == 0 ? w0[p / 2] : std::sqrt (w0[p / 2] * w0[p / 2 + 1]);
-            for (int c = 0; c < nBands; ++c)
-                response[(size_t) (p * nBands + c)] = sign[c] * bandResponse (out, c, W);
+            const double W = pointW[p] = (p & 1) == 0 ? w0[p / 2] : std::sqrt (w0[p / 2] * w0[p / 2 + 1]);
+            if (response != nullptr)
+                for (int c = 0; c < nBands; ++c)
+                    response[(size_t) (p * nBands + c)] = sign[c] * bandResponse (out, c, W);
         }
         const double atCentre = lay.width >= 1.0 ? 0.5 : 0.5 + 0.5 * (1.0 - lay.width) / 0.75,
                      atHalf = 0.5 * (1.0 - atCentre);
@@ -1029,8 +1105,12 @@ private:
             for (int p = 0; p < points; ++p)
             {
                 std::complex<double> s (0.0, 0.0);
-                for (int c = 0; c < nBands; ++c)
-                    s += w[c] * response[(size_t) (p * nBands + c)];
+                if (response != nullptr)
+                    for (int c = 0; c < nBands; ++c)
+                        s += w[c] * response[(size_t) (p * nBands + c)];
+                else
+                    for (int c = 0; c < nBands; ++c)
+                        s += w[c] * (sign[c] * bandResponse (out, c, pointW[p]));
                 level[p] = std::log (std::max (1e-6, std::abs (s)));
             }
             for (int b = 0; b < nBands; ++b)
@@ -1084,10 +1164,13 @@ private:
         snapRoute();
     }
 
-    // a layout designed here, on the bank's thread (up to 2 ms at 80 bands)
+    // a layout designed here, on the bank's thread (up to 2 ms at 80 bands), in a shared scratch (F-2085)
     void design (const VocoderLayout& l)
     {
-        computeDesign (clamped (l), rate, job->now, weights.data());
+        DesignScratch& s = job->service->scratch;
+        std::complex<double>* response = s.take();
+        computeDesign (clamped (l), rate, job->now, response);
+        s.give (response);
         installDesign (job->now);
     }
 
@@ -1310,7 +1393,7 @@ private:
                 d[s] = coefD[s][b];
                 r2[s] = coefR2[s][b];
             }
-            const float ga = anaGain[b], at = atk[b], rl = rel[b];
+            const float ga = anaGain[b], at = atk[b], rl = rel[b], rt = relTail[b];
             float e = env[b];
             float* out = envBuf[b];
             for (int i = 0; i < n; ++i)
@@ -1322,7 +1405,7 @@ private:
                     yq = svf (yq, t1[s], t2[s], g[s], a[s], d[s], r2[s]);
                 }
                 const float m = ga * std::sqrt (yi * yi + yq * yq);
-                e += (m > e ? at : rl) * (m - e);
+                e += (m > e ? at : (e < kTailEnv ? rt : rl)) * (m - e); // per sample: the same whatever the blocks
                 out[i] = e;
             }
             env[b] = e;
@@ -1353,8 +1436,9 @@ private:
             d[s] = load4 (&coefD[s][b]);
             r2[s] = load4 (&coefR2[s][b]);
         }
-        const float4 ga = load4 (&anaGain[b]), at = load4 (&atk[b]), rl = load4 (&rel[b]);
         float4 e = load4 (&env[b]);
+        const float4 ga = load4 (&anaGain[b]), at = load4 (&atk[b]), rl = load4 (&rel[b]), rt = load4 (&relTail[b]),
+                     tail (kTailEnv);
         float* o0 = envBuf[b];
         float* o1 = envBuf[b + 1];
         float* o2 = envBuf[b + 2];
@@ -1368,7 +1452,7 @@ private:
                 yq = svf (yq, t1[s], t2[s], g[s], a[s], d[s], r2[s]);
             }
             const float4 m = ga * simd::sqrt (yi * yi + yq * yq);
-            e = e + simd::select (m > e, at, rl) * (m - e);
+            e = e + simd::select (m > e, at, simd::select (e < tail, rt, rl)) * (m - e);
             float lane[4];
             simd::unchecked_store (e, lane);
             o0[i] = lane[0];
@@ -2058,6 +2142,8 @@ private:
         uMean = uVote = 0.0f;
         burstFrom = -1;
         cueCrossings = cueSamples = 0;
+        cueEnergy = voiceLevel = voiceFloor = 0.0;
+        attackLeft = 0;
         carrierLevel = -1.0;
         carrierSum = 0.0;
         carrierValues = carrierSamples = 0;
@@ -2070,8 +2156,15 @@ private:
     // Three cues, each 0 (voiced) .. 1 (unvoiced), gathered over each chunk of the grid and voted on once it is whole,
     // whatever the blocks (F-2033: a vote per piece of a block followed the host's blocks): the pitch follower found no
     // pitch; the zero crossings (a vowel crosses under 1.5 kHz, a sibilant over 4 kHz); the bank's bands above 3 kHz
-    // against those under 1 kHz (-12 dB .. 0 dB). Two of three make a sound unvoiced at Sens 50 % (the pitch follower
-    // lags by 30 ms, the other two by a few ms, so a vowel after an "s" comes back as fast as they do). The crossfade
+    // against those under 1 kHz (-24 dB .. -8 dB: on ten real voices, F-2090, fricatives read -10.7 dB (median), a
+    // third of them under -12 dB, vowels -32 dB). Two of three make a sound unvoiced at Sens 50 % (the pitch follower
+    // lags by 30 ms, the other two by a few ms, so a vowel after an "s" comes back as fast as they do). The pitch
+    // follower finds no pitch in the first 30 ms of a sound, nor in silence (under -50 dBFS), and the bank's narrow low
+    // bands ring up slower than its wide high ones, so the first 5 ms of any sound read its highs only 8 .. 13 dB under
+    // its lows: for the pitch follower's window after the voice rises by 6 dB (10 ms against 60 ms), and in silence,
+    // the stronger of the other two votes alone (the pitch cue made every attack noisy where one cue is enough,
+    // F-2090): the highs' balance counts only as far as the crossings back it, so a vowel's attack stays voiced at any
+    // Sens, and an "s" or a breathy fricative from silence, loud or quiet, opens at once. The crossfade
     // glides to the last vote per sample (Speed), one chunk of the grid behind the cues; a plosive's burst (HitDetector
     // above 5 kHz) opens it at once for 4 ms (one chunk late too, at the burst's place in it), then lets it go in 10 ms.
     void detectUnvoiced (const float* voice, int n)
@@ -2106,6 +2199,7 @@ private:
             const float x = finiteOrZero (voice[i]);
             zcrHp = zcrPole * (zcrHp + x - zcrLast);
             zcrLast = x;
+            cueEnergy += (double) x * x;
             const int sign = zcrHp > 1e-4f ? 1 : zcrHp < -1e-4f ? -1 : 0;
             if (sign != 0 && sign != zcrSign)
             {
@@ -2145,14 +2239,18 @@ private:
                 lo += e, ++nl;
         }
         float cueRatio = 0.0f;
+        double ratioDb = -300.0;
         if (nh > 0 && nl > 0 && hi + lo > 1e-14) // under -140 dB: silence, no vote
-            cueRatio = ramp (1.0 + 10.0 * std::log10 ((hi / nh + 1e-30) / (lo / nl + 1e-30)) / 12.0);
-        // a hit above 5 kHz is a plosive's burst only where the highs outweigh the lows (a vowel's pitch pulses have
-        // highs too, after an "s" they read as hits)
+        {
+            ratioDb = 10.0 * std::log10 ((hi / nh + 1e-30) / (lo / nl + 1e-30));
+            cueRatio = ramp ((ratioDb - kRatioFromDb) / (kRatioToDb - kRatioFromDb));
+        }
+        // a hit above 5 kHz is a plosive's burst only where the highs come within 6 dB of the lows (a vowel's pitch
+        // pulses have highs too, after an "s" they read as hits)
         burstFrom = -1;
         if (pendingLeft > 0)
         {
-            if (cueRatio >= 0.5f)
+            if (ratioDb >= -6.0)
             {
                 burstFrom = pendingAt;
                 pendingLeft = 0;
@@ -2161,11 +2259,24 @@ private:
                 pendingLeft -= len;
             pendingAt = 0;
         }
-        const float cuePitch = pitch.voiced() ? 0.0f : 1.0f;
         const float cueZcr = ramp ((zcrHz - 1500.0) / 2500.0); // crossings as a frequency, 1.5 .. 4 kHz
-        const float score = (cuePitch + cueZcr + cueRatio) / 3.0f;
+        // the voice's level, 10 ms, against its floor (rising in 60 ms, falling as fast): a rise of 6 dB is an attack
+        const double scale = (double) len / kChunk, ms = cueEnergy / len;
+        voiceLevel += voiceFast * scale * (ms - voiceLevel);
+        voiceFloor += (voiceLevel > voiceFloor ? voiceSlowRise : voiceFast) * scale * (voiceLevel - voiceFloor);
+        attackLeft = voiceLevel > 4.0 * voiceFloor + 1e-12 ? pitchSettle : std::max (0, attackLeft - len);
+        const float cuePitch = pitch.voiced() ? 0.0f : 1.0f;
+        // a bright vowel's highs come within 8 dB of its lows as a fricative's do, but its crossings follow its pitch
+        // (under 1.5 kHz) where a fricative's pass 1.75 kHz: the highs' balance counts as far as the crossings back it
+        // (alone it turned bright vowels and vowel attacks to noise)
+        const float ratioVote = ramp (cueZcr * 10.0f) * cueRatio;
+        // in a voice's first 30 ms and under -50 dBFS the pitch follower reads "unvoiced" whatever the sound: the
+        // stronger of the other two cues votes alone there (the crossings alone missed breathy fricatives)
+        const bool starting = attackLeft > 0 || voiceLevel < kQuietLevel;
+        const float score = starting ? std::max (cueZcr, ratioVote) : (cuePitch + cueZcr + ratioVote) / 3.0f;
         uVote = ramp ((score - (0.75f - 0.5f * sens)) * 4.0f + 0.5f);
         cueCrossings = cueSamples = 0;
+        cueEnergy = 0.0;
     }
 
     // the carrier's level (mean square, 50 ms) per chunk of the grid, whatever the blocks: the first whole chunk sets it,
@@ -2411,6 +2522,7 @@ private:
         std::swap (anaGain, fadeAnaGain);
         std::swap (atk, fadeAtk);
         std::swap (rel, fadeRel);
+        std::swap (relTail, fadeRelTail);
         std::swap (env, fadeEnv);
         std::swap (voiceState, fadeVoice);
         std::swap (voiceStateQ, fadeVoiceQ);
@@ -2467,6 +2579,7 @@ private:
         std::copy (anaGain, anaGain + kMaxBands, fadeAnaGain);
         std::copy (atk, atk + kMaxBands, fadeAtk);
         std::copy (rel, rel + kMaxBands, fadeRel);
+        std::copy (relTail, relTail + kMaxBands, fadeRelTail);
         std::copy (env, env + kMaxBands, fadeEnv);
         fadeVoice = voiceState;
         fadeVoiceQ = voiceStateQ;
@@ -2630,6 +2743,7 @@ private:
     float coefG[kMaxSections][kMaxBands] {}, coefA[kMaxSections][kMaxBands] {}, coefD[kMaxSections][kMaxBands] {},
         coefR2[kMaxSections][kMaxBands] {};
     float anaGain[kMaxBands] {}, outGain[kMaxBands] {}, atk[kMaxBands] {}, rel[kMaxBands] {}, env[kMaxBands] {};
+    float relTail[kMaxBands] {}; // the release under kTailEnv (F-2031)
     vocoder_detail::HilbertPair hilbert;
     States voiceState, voiceStateQ, leftState, rightState;
     float voiceI[kChunk] {}, voiceQ[kChunk] {};
@@ -2647,8 +2761,7 @@ private:
     // the smoothed gains' distance behind the ramps; the one-pole's decay over 1 .. kChunk samples, and its lag per
     // unit of slope
     float whitenLag[kMaxBands] {}, whitenDecay[kChunk] {}, whitenLagRatio = 0.0f;
-    std::unique_ptr<DesignJob> job; // the bank's link to the design worker (before weights: built first)
-    std::vector<std::complex<double>> weights; // design ()'s band responses at the centres (allocated once)
+    std::unique_ptr<DesignJob> job; // the bank's link to the design worker and its shared scratch
     // the synthesis bands (moved by the formant shift): current, targets (a glide's chunk end), shape
     double weightW[kMaxBands] {}, anaBw[kMaxBands] {}, edgeLo = 1.0, edgeHi = 1.0;
     float synG[kMaxSections][kMaxBands] {}, synA[kMaxSections][kMaxBands] {}, synD[kMaxSections][kMaxBands] {},
@@ -2692,6 +2805,9 @@ private:
     int carrierValues = 0, carrierSamples = 0;
     float uVote = 0.0f; // the last whole chunk's vote
     int burstFrom = -1, cueCrossings = 0, cueSamples = 0; // the burst's place on the grid in this chunk (-1: none)
+    double cueEnergy = 0.0, voiceLevel = 0.0, voiceFloor = 0.0; // the voice's sum of squares, its level and floor
+    double voiceFast = 1.0, voiceSlowRise = 1.0; // per full chunk
+    int attackLeft = 0, pitchSettle = 0; // samples left of the pitch follower's window after an attack, its length
     float zcrHp = 0.0f, zcrLast = 0.0f;
     TptSvf<float> directHp[2];
     WhiteNoise noiseL, noiseR;
@@ -2737,6 +2853,7 @@ private:
     float fadeCoefG[kMaxSections][kMaxBands] {}, fadeCoefA[kMaxSections][kMaxBands] {},
         fadeCoefD[kMaxSections][kMaxBands] {}, fadeCoefR2[kMaxSections][kMaxBands] {};
     float fadeAnaGain[kMaxBands] {}, fadeAtk[kMaxBands] {}, fadeRel[kMaxBands] {}, fadeEnv[kMaxBands] {};
+    float fadeRelTail[kMaxBands] {};
     float fadeScale[kMaxBands] {}, fadeRefInv = 0.0f, fadeRouteW = 1.0f;
     // what moved the levels besides the voice (the whitening's and the levels' glides), going on along its last
     // slope and coming to rest, as a factor on each old band's level

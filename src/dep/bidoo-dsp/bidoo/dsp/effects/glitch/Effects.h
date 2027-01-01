@@ -153,24 +153,30 @@ private:
 // `fresh`: how many samples were pushed since the line was last forgotten (F-1009: a slot starting
 // from silence forgets its Delay line instead of zeroing megabytes in one block); older ones read 0.
 // Once `fresh` covers the whole line every sample is new and the plain reads are taken.
+// Each read has a plain form and a form with `fresh`, not a default fresh = INT_MAX: inlined with that
+// constant, GCC analysed the fresh branch for ages near INT_MAX and warned of an overflow there
+// (-Waggressive-loop-optimizations, F-2022); the plain form has no such branch.
 inline float freshAt (const bidoo::dsp::ModDelayLine& b, int age, int fresh) { return age < fresh ? b.at (age) : 0.0f; }
 
-inline float hermiteAt (const bidoo::dsp::ModDelayLine& b, int whole, float frac, int fresh = INT_MAX)
+inline float hermiteAt (const bidoo::dsp::ModDelayLine& b, int whole, float frac)
 {
-    if (whole + 2 >= fresh)
-    {
-        if (whole == 0)
-            return freshAt (b, 0, fresh) + frac * (freshAt (b, 1, fresh) - freshAt (b, 0, fresh));
-        const float xm1 = freshAt (b, whole - 1, fresh), x0 = freshAt (b, whole, fresh),
-                    x1 = freshAt (b, whole + 1, fresh), x2 = freshAt (b, whole + 2, fresh);
-        const float c1 = 0.5f * (x1 - xm1);
-        const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
-        const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-        return ((c3 * frac + c2) * frac + c1) * frac + x0;
-    }
     if (whole == 0) // under one sample: no newer sample to interpolate with
         return b.at (0) + frac * (b.at (1) - b.at (0));
     const float xm1 = b.at (whole - 1), x0 = b.at (whole), x1 = b.at (whole + 1), x2 = b.at (whole + 2);
+    const float c1 = 0.5f * (x1 - xm1);
+    const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+    const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+    return ((c3 * frac + c2) * frac + c1) * frac + x0;
+}
+
+inline float hermiteAt (const bidoo::dsp::ModDelayLine& b, int whole, float frac, int fresh)
+{
+    if (whole + 2 < fresh)
+        return hermiteAt (b, whole, frac);
+    if (whole == 0)
+        return freshAt (b, 0, fresh) + frac * (freshAt (b, 1, fresh) - freshAt (b, 0, fresh));
+    const float xm1 = freshAt (b, whole - 1, fresh), x0 = freshAt (b, whole, fresh),
+                x1 = freshAt (b, whole + 1, fresh), x2 = freshAt (b, whole + 2, fresh);
     const float c1 = 0.5f * (x1 - xm1);
     const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
     const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
@@ -189,19 +195,25 @@ struct FixedRead
             bidoo::dsp::lagrange6Weights (frac, h);
     }
 
-    float read (const bidoo::dsp::ModDelayLine& b, int fresh = INT_MAX) const
+    float read (const bidoo::dsp::ModDelayLine& b) const
+    {
+        if (whole < 2)
+            return hermiteAt (b, whole, frac);
+        float acc = 0.0f;
+        for (int k = 0; k < 6; ++k)
+            acc += h[k] * b.at (whole + k - 2);
+        return acc;
+    }
+
+    float read (const bidoo::dsp::ModDelayLine& b, int fresh) const
     {
         if (whole < 2)
             return hermiteAt (b, whole, frac, fresh);
+        if (whole + 3 < fresh) // the six reads, the newest at whole + 3, are all fresh
+            return read (b);
         float acc = 0.0f;
-        if (whole + 3 >= fresh)
-        {
-            for (int k = 0; k < 6; ++k)
-                acc += h[k] * freshAt (b, whole + k - 2, fresh);
-            return acc;
-        }
         for (int k = 0; k < 6; ++k)
-            acc += h[k] * b.at (whole + k - 2);
+            acc += h[k] * freshAt (b, whole + k - 2, fresh);
         return acc;
     }
 
