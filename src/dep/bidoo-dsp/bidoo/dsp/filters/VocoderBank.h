@@ -42,8 +42,8 @@
 //
 // The output stage, in order: Spread (bands panned alternately), the gate, the ensemble, Mix (the dry voice, after the
 // Input gain) and Level. Input, Mix, Level and Spread glide (two 10 ms one-poles); a layout change (band count, slope,
-// Low, High, Width) on a playing bank dips the output for 5 ms, takes the new bands at the bottom and comes back in 5 ms
-// (no click, but a dip on every change: a host sends a dragged knob once it settles). The new layout is designed off
+// Low, High, Width) on a playing bank crossfades from the old bands, their levels gliding to rest from where they
+// stood, to the new ones over 20 ms (no click and no dip, F-2119; about one more bank of CPU while it lasts). The new layout is designed off
 // the audio thread (F-2034): one design worker per module (BackgroundWorker), started with the first bank and joined
 // with the last; process () asks it with an atomic store and a wake, no lock and no allocation, and copies the design
 // in when it is made (setNonRealtime (true): designed in place, for offline renders). Both inputs are guarded: NaN and inf
@@ -295,8 +295,9 @@ public:
         rate = sampleRate > 0.0 && std::isfinite (sampleRate) ? sampleRate : 48000.0;
         shapeFollow = (float) (1.0 - std::exp (-1.0 / (0.010 * rate)));
         chunkFollow = (float) (1.0 - std::exp (-kChunk / (0.010 * rate)));
-        dipStep = (float) (1.0 / (0.005 * rate));
-        dipHoldLength = (int) std::lround (0.001 * rate);
+        fadeStep = (float) (1.0 / (0.010 * rate)); // a layout change's fade, 10 ms
+        fadeHoldLength = (int) std::lround (0.010 * rate); // after 10 ms of the old bands alone
+        fadeGlide = (float) std::exp (-1.0 / (0.0005 * rate)); // the levels' last slope comes to rest over 0.5 ms
         {
             const double pole = std::exp (-1.0 / (0.0005 * rate)); // the whitening gains' rounding, 0.5 ms
             double d = 1.0;
@@ -352,16 +353,16 @@ public:
     }
     const VocoderUnvoiced& getUnvoiced() const { return unvoicedSet; }
 
-    // A new layout (band count, range, width, slope) while the bank plays dips the output out and back in (a
-    // smoothstep of 5 ms each way) and changes the bands at the bottom: the voice's levels follow by frequency,
-    // the bands' filters start from rest. A knob that moves the range dips at every change: the host sends the
-    // value once it settles. While the bank rests it comes in without a dip. Called after prepare () and before
-    // the first process, it applies at once, designed on the caller's thread (prepare's).
+    // A new layout (band count, range, width, slope) while the bank plays comes in at the grid's next edge: the new
+    // bands start (their filters from rest, the voice's levels following by frequency) while the old ones, their
+    // own analysis still following the voice, play on alone for 10 ms and then fade into them over 10 ms (F-2119).
+    // A layout asked
+    // during a fade comes in at the first edge after it. While the bank rests it comes in at once. Called after
+    // prepare () and before the first process, it applies at once, designed on the caller's thread (prepare's).
     // Otherwise the design (up to 2 ms at 80 bands) is made on the design worker, never on the audio thread
-    // (F-2034): the call costs a few stores and a wake, no lock and no allocation, and the bands change at the dip's
-    // bottom (or at rest, or at the first sample after a reset) once it is made; the voice waits there, silent, in
-    // the rare case it is not made yet. The samples where the bands change then depend on the machine:
-    // setNonRealtime (true) for offline renders.
+    // (F-2034): the call costs a few stores and a wake, no lock and no allocation, and the bands change once it is
+    // made (or at rest, or at the first sample after a reset); the old bands play on until then. The samples where
+    // the bands change then depend on the machine: setNonRealtime (true) for offline renders.
     void setLayout (const VocoderLayout& l)
     {
         layoutAsked = l;
@@ -370,7 +371,7 @@ public:
             return;
         if (c.sameAs (layout))
         {
-            layoutWaiting = false; // back to the bands that play: the dip turns round
+            layoutWaiting = false; // back to the bands that play: nothing changes
             return;
         }
         pendingLayout = c;
@@ -382,12 +383,12 @@ public:
     }
     const VocoderLayout& getLayout() const { return layoutWaiting ? pendingLayout : layout; }
 
-    // Offline renders and tests: a layout change is designed at once on the calling thread, at the dip's bottom or
+    // Offline renders and tests: a layout change is designed at once on the calling thread, at the grid's edge or
     // while the bank rests, so the output is the same, bit for bit, on any machine (a design costs up to 2 ms there).
     // Off by default: the design worker makes it (setLayout).
     void setNonRealtime (bool on) { nonRealtime = on; }
     bool isNonRealtime() const { return nonRealtime; }
-    // no layout waits, or the waiting one is designed (it comes in at the dip's bottom or at rest); audio thread only
+    // no layout waits, or the waiting one is designed (it comes in at the grid's edge or at rest); audio thread only
     bool layoutDesigned() const { return ! layoutWaiting || nonRealtime || readyDesign() != nullptr; }
 
     // Attack and release of the voice's envelopes at 1 kHz; low bands are slower, high bands faster
@@ -618,9 +619,8 @@ public:
             if (d != nullptr)
                 job->state.store (0, std::memory_order_release);
         }
-        dipState = 0;
-        dipPos = 1.0f;
-        dipHold = 0;
+        played = false;
+        layoutFade = false;
         snapUnvoicedGains();
         whitenA = whitenNow = whitenAmount;
         inA = inNow = inTarget;
@@ -697,7 +697,7 @@ public:
     float carrierBandLevel (int b) const { return whitenLive ? (float) std::sqrt (carrierPow[b]) : 0.0f; }
     // a capture asked (captureFreeze) that the voice's next piece takes
     bool captureWaiting (int slot) const { return (slot == 0 || slot == 1) && (capturePending & (1 << slot)) != 0; }
-    // a layout asked (setLayout) that waits for the dip to come in at the bottom
+    // a layout asked (setLayout) that waits for its design, the grid's edge or the end of a fade to come in
     bool layoutPending() const { return layoutWaiting; }
     // a sound the bank holds without the voice (a freeze, a capture waiting): it never rests then
     bool held() const { return freezeOn || freeze1 != 0.0f || freeze2 != 0.0f || capturePending != 0; }
@@ -722,14 +722,9 @@ private:
     // one piece of a chunk of the grid played: [done, done + m) of the block
     void playPiece (const float* voice, const float* carrierL, const float* carrierR, float* outL, float* outR, int done, int m)
     {
-        // nothing played since prepare or reset: a waiting layout comes in at once if it is made (no dip), else the
-        // voice waits for it at the dip's bottom, silent, as after a rest
-        if (! started && layoutWaiting && ! trySwitchLayout())
-        {
-            dipState = 1;
-            dipPos = 0.0f;
-            dipHold = 0;
-        }
+        // a waiting layout: at once while nothing sounds, else at the grid's edge once the fade before it is done
+        if (layoutWaiting && ! layoutFade && (gridPos == 0 || ! played))
+            startLayout();
         started = true;
         // the inputs guarded (NaN, inf and absurd levels read as silence), the voice through Input, the dry voice
         // kept for Mix (the outputs may alias the inputs)
@@ -738,14 +733,17 @@ private:
         const float* v = voiceIn;
         if (layoutWaiting && ! nonRealtime)
             requestDesign(); // asked again as soon as the worker has made a design that came too late
-        if (layoutWaiting || dipState != 0)
-            dipState = layoutWaiting ? 1 : 2; // out to the new bands, or back in once they play (or are dropped)
+        if (m == 1 && played)
+            std::copy (env, env + nb, envPrev);
         switch (ns)
         {
             case 1: analyse<1> (v, m); break;
             case 2: analyse<2> (v, m); break;
             default: analyse<4> (v, m); break;
         }
+        if (m > 1 || ! played) // the envelope a sample before the piece's end (keepOldBands)
+            for (int b = 0; b < nb; ++b)
+                envPrev[b] = envBuf[b][m > 1 ? m - 2 : 0];
         const bool frozen = applyFreeze (m);
         if (depthNow != 1.0f || depthMid != 1.0f || depthTarget != 1.0f)
             applyDepth (m);
@@ -802,6 +800,13 @@ private:
         synthesise (cl, accL, leftState, m, pw, ramp, spreading ? sideL : nullptr);
         if (cr != nullptr)
             synthesise (cr, accR, rightState, m, pw, ramp, spreading ? sideR : nullptr);
+        for (int b = 0; b < nb; ++b) // where the bands stand and stood a sample before, should the next layout fade them out
+        {
+            lastGain2[b] = m > 1 ? envBuf[b][m - 2] : played ? lastGain[b] : envBuf[b][0];
+            lastGain[b] = envBuf[b][m - 1];
+        }
+        if (layoutFade)
+            fadeOldBands (cl, cr, m, spreading);
         if (ramp && gridPos + m == kChunk)
         {
             commitSynthesis();
@@ -816,8 +821,6 @@ private:
             addDirect (v, m, stereo);
         if (gateDb > -120.0 || gateGain != 1.0f)
             applyGate (v, m, stereo, frozen);
-        if (dipState != 0)
-            applyDip (m, stereo);
         std::copy (accL, accL + m, outL + done);
         std::copy (stereo ? accR : accL, (stereo ? accR : accL) + m, outR + done);
         ensemble.process (outL + done, outR + done, m); // returns at once when off
@@ -826,24 +829,19 @@ private:
         if (outA != 1.0f || outNow != 1.0f || levelOut != 1.0f)
             applyLevel (outL + done, outR + done, m);
         gridPos = (gridPos + m) % kChunk;
+        played = true;
     }
 
     // one piece of a chunk of the grid at rest: silence out, at no cost but the carrier's level (the unvoiced noise
     // starts from it when the voice comes back) and the grid's place
     void restPiece (const float* carrierL, const float* carrierR, float* outL, float* outR, int done, int m)
     {
-        if (layoutWaiting && ! trySwitchLayout())
-        {
-            dipState = 1; // not designed yet: a voice that comes waits for it at the dip's bottom, silent
-            dipPos = 0.0f;
-            dipHold = 0;
-        }
-        else
-        {
-            dipState = 0; // nothing sounds: no dip
-            dipPos = 1.0f;
-            dipHold = 0;
-        }
+        // nothing sounds: a waiting layout comes in as soon as it is designed (a voice that comes first plays the old
+        // bands until then, and they fade into the new ones)
+        if (layoutWaiting)
+            trySwitchLayout();
+        played = false;
+        layoutFade = false;
         if (noiseGain > 0.0f)
         {
             if (! unvoicedLive)
@@ -1239,6 +1237,8 @@ private:
     // envelopes' decay is what it waits for, whatever their release, the bands' ringing and the depth make of it)
     std::int64_t restTail() const
     {
+        if (layoutFade) // the old bands still play: a rest would cut them dead
+            return IdleGate::kNever;
         const float floor = kRef * 1e-7f;
         for (int b = 0; b < nb; ++b)
             if (! (env[b] < floor))
@@ -1251,6 +1251,8 @@ private:
     // long gone); the whitening measures the carrier again from its first chunk
     void clearForRest()
     {
+        played = false;
+        layoutFade = false;
         hilbert.clear();
         voiceState.clear();
         voiceStateQ.clear();
@@ -1284,6 +1286,13 @@ private:
     {
         for (int i = 0; i < n; ++i)
             hilbert.process (x[i], voiceI[i], voiceQ[i]);
+        analyseBands<NS> (n);
+    }
+
+    // the bands' envelopes of the chunk's analytic voice (voiceI, voiceQ) into envBuf
+    template <int NS>
+    void analyseBands (int n)
+    {
         const int quads = quadBands();
         for (int b = 0; b < quads; b += 4)
             analyseQuad<NS> (b, n);
@@ -2280,35 +2289,227 @@ private:
         directA = directNow = directGain;
     }
 
-    // A layout change: out over 5 ms (a smoothstep), the new bands, 1 ms of silence, back in over 5 ms (dipState 1
-    // out, 2 in); the new bands' filters start from rest, and their onset under the fade in was a click at -86 dB
-    // (F-2001): the silence lets it pass unheard
-    void applyDip (int n, bool stereo)
+    // A new layout on a playing bank (startLayout): the old bands play on beside the new ones, alone for 10 ms (the
+    // new bands start from rest: their filters and the voice's envelopes need 15 to 20 ms to reach their level, and
+    // under a shorter hold the sum dipped 7 to 13 dB), then fade into them over 10 ms (a smoothstep), per sample.
+    // Their own analysis goes on, so they follow the voice as they would have: an onset or a stop within the fade is
+    // heard at once (held levels missed an onset by 52 to 56 dB for 10 ms). Each band's level is the one it had times
+    // its voice band's envelope over the envelope then (the rest of the chain, levels, matrix and whitening, taken as
+    // it was); under a depth, the voice's overall level over the one then (a quiet band the depth lifted would
+    // overshoot); under a freeze, the level it had. The fade costs about one more bank while it lasts, nothing after.
+    void fadeOldBands (const float* cl, const float* cr, int n, bool spreading)
     {
-        const float step = dipState == 1 ? -dipStep : dipStep;
+        swapBands();
+        if (fadeMode == FadeMode::hold)
+            for (int b = 0; b < nb; ++b)
+                std::fill (envBuf[b], envBuf[b] + n, fadeGain[b]);
+        else
+        {
+            swapAnalysis();
+            switch (ns)
+            {
+                case 1: analyseBands<1> (n); break;
+                case 2: analyseBands<2> (n); break;
+                default: analyseBands<4> (n); break;
+            }
+            swapAnalysis();
+            if (fadeMode == FadeMode::overall)
+            {
+                float r[kChunk] {};
+                for (int b = 0; b < nb; ++b)
+                    for (int i = 0; i < n; ++i)
+                        r[i] += envBuf[b][i] * envBuf[b][i];
+                for (int i = 0; i < n; ++i)
+                    r[i] = std::sqrt (r[i] * fadeRefInv);
+                for (int b = 0; b < nb; ++b)
+                    for (int i = 0; i < n; ++i)
+                        envBuf[b][i] = fadeGain[b] * r[i];
+            }
+            else if (fadeIdentity)
+            {
+                for (int b = 0; b < nb; ++b)
+                    for (int i = 0; i < n; ++i)
+                        envBuf[b][i] *= fadeScale[b];
+            }
+            else
+            {
+                for (int b = 0; b < nb; ++b)
+                    std::copy (envBuf[b], envBuf[b] + n, routeBuf[b]);
+                const float w = fadeRouteW;
+                for (int j = 0; j < nb; ++j)
+                {
+                    const float* a = fadeFrom[j] >= 0 ? routeBuf[fadeFrom[j]] : nullptr;
+                    const float* c = fadeTo[j] >= 0 ? routeBuf[fadeTo[j]] : nullptr;
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const float ea = a != nullptr ? a[i] : 0.0f, ec = c != nullptr ? c[i] : 0.0f;
+                        envBuf[j][i] = fadeScale[j] * (ea + (ec - ea) * w);
+                    }
+                }
+            }
+        }
+        for (int b = 0; fadeMode != FadeMode::band && b < nb; ++b) // see followSlope
+        {
+            float c = fadeC[b], dc = fadeDc[b];
+            float* e = envBuf[b];
+            for (int i = 0; i < n; ++i)
+            {
+                c += dc;
+                dc *= fadeGlide;
+                e[i] *= c;
+            }
+            fadeC[b] = c;
+            fadeDc[b] = dc;
+        }
+        synthesise (cl, fadeL, fadeLeft, n, nullptr, false, spreading ? fadeSideL : nullptr);
+        if (cr != nullptr)
+            synthesise (cr, fadeR, fadeRight, n, nullptr, false, spreading ? fadeSideR : nullptr);
+        swapBands();
         for (int i = 0; i < n; ++i)
         {
-            if (dipHold > 0)
+            float g = 0.0f;
+            if (fadeHold > 0)
+                --fadeHold;
+            else
             {
-                --dipHold;
-                accL[i] = 0.0f;
-                if (stereo)
-                    accR[i] = 0.0f;
-                continue;
+                fadePos = std::min (fadePos + fadeStep, 1.0f);
+                g = fadePos * fadePos * (3.0f - 2.0f * fadePos);
             }
-            dipPos = std::clamp (dipPos + step, 0.0f, 1.0f);
-            const float g = dipPos * dipPos * (3.0f - 2.0f * dipPos);
-            accL[i] *= g;
-            if (stereo)
-                accR[i] *= g;
+            accL[i] = fadeL[i] + g * (accL[i] - fadeL[i]);
+            if (cr != nullptr)
+                accR[i] = fadeR[i] + g * (accR[i] - fadeR[i]);
+            if (spreading)
+            {
+                sideL[i] = fadeSideL[i] + g * (sideL[i] - fadeSideL[i]);
+                if (cr != nullptr)
+                    sideR[i] = fadeSideR[i] + g * (sideR[i] - fadeSideR[i]);
+            }
         }
-        if (dipState == 1 && dipPos == 0.0f && trySwitchLayout()) // or it waits here, silent, for the design
+        if (fadeHold == 0 && fadePos == 1.0f)
+            layoutFade = false;
+    }
+
+    // the synthesis bands that play and the old ones of a fade trade places (synthesise () reads the first)
+    void swapBands()
+    {
+        std::swap (synG, fadeG);
+        std::swap (synA, fadeA);
+        std::swap (synD, fadeD);
+        std::swap (synR2, fadeR2);
+        std::swap (synOut, fadeOut);
+        std::swap (nb, fadeNb);
+        std::swap (ns, fadeNs);
+    }
+
+    // the analysis that plays and the old one of a fade trade places (analyseBands () reads the first)
+    void swapAnalysis()
+    {
+        std::swap (coefG, fadeCoefG);
+        std::swap (coefA, fadeCoefA);
+        std::swap (coefD, fadeCoefD);
+        std::swap (coefR2, fadeCoefR2);
+        std::swap (anaGain, fadeAnaGain);
+        std::swap (atk, fadeAtk);
+        std::swap (rel, fadeRel);
+        std::swap (env, fadeEnv);
+        std::swap (voiceState, fadeVoice);
+        std::swap (voiceStateQ, fadeVoiceQ);
+    }
+
+    // a waiting layout comes in (the start of a piece: at the grid's edge, or while nothing sounds): on a bank that
+    // plays, the old bands and their analysis are kept to fade into the new ones (fadeOldBands); not designed yet,
+    // the old bands play on
+    void startLayout()
+    {
+        if (! nonRealtime && readyDesign() == nullptr)
         {
-            dipState = 2;
-            dipHold = dipHoldLength;
+            requestDesign();
+            return;
         }
-        else if (dipState == 2 && dipPos == 1.0f)
-            dipState = 0;
+        if (played)
+            keepOldBands();
+        trySwitchLayout();
+        if (played)
+        {
+            layoutFade = true;
+            fadeHold = fadeHoldLength;
+            fadePos = 0.0f;
+        }
+    }
+
+    // the old bands of a layout change as they play: their synthesis, their analysis, their levels over the voice's
+    // envelopes (fadeOldBands)
+    void keepOldBands()
+    {
+        fadeNb = nb;
+        fadeNs = ns;
+        std::copy (&synG[0][0], &synG[0][0] + kMaxSections * kMaxBands, &fadeG[0][0]);
+        std::copy (&synA[0][0], &synA[0][0] + kMaxSections * kMaxBands, &fadeA[0][0]);
+        std::copy (&synD[0][0], &synD[0][0] + kMaxSections * kMaxBands, &fadeD[0][0]);
+        std::copy (&synR2[0][0], &synR2[0][0] + kMaxSections * kMaxBands, &fadeR2[0][0]);
+        std::copy (synOut, synOut + kMaxBands, fadeOut);
+        std::copy (lastGain, lastGain + kMaxBands, fadeGain);
+        fadeLeft = leftState;
+        fadeRight = rightState;
+        fadeMode = freezeOn || freeze1 != 0.0f || freeze2 != 0.0f ? FadeMode::hold
+                 : depthNow != 1.0f || depthMid != 1.0f || depthTarget != 1.0f ? FadeMode::overall
+                                                                             : FadeMode::band;
+        if (fadeMode == FadeMode::hold)
+        {
+            for (int b = 0; b < nb; ++b)
+                followSlope (b, 1.0f);
+            return;
+        }
+        std::copy (&coefG[0][0], &coefG[0][0] + kMaxSections * kMaxBands, &fadeCoefG[0][0]);
+        std::copy (&coefA[0][0], &coefA[0][0] + kMaxSections * kMaxBands, &fadeCoefA[0][0]);
+        std::copy (&coefD[0][0], &coefD[0][0] + kMaxSections * kMaxBands, &fadeCoefD[0][0]);
+        std::copy (&coefR2[0][0], &coefR2[0][0] + kMaxSections * kMaxBands, &fadeCoefR2[0][0]);
+        std::copy (anaGain, anaGain + kMaxBands, fadeAnaGain);
+        std::copy (atk, atk + kMaxBands, fadeAtk);
+        std::copy (rel, rel + kMaxBands, fadeRel);
+        std::copy (env, env + kMaxBands, fadeEnv);
+        fadeVoice = voiceState;
+        fadeVoiceQ = voiceStateQ;
+        float sum = 0.0f;
+        for (int b = 0; b < nb; ++b)
+            sum += env[b] * env[b];
+        const float tiny = kRef * 1e-9f;
+        fadeRefInv = 1.0f / std::max (sum, tiny * tiny);
+        const bool moving = routeX < 1.0;
+        fadeIdentity = routeIdentity && ! moving;
+        fadeRouteW = moving ? (float) (routeX * routeX * (3.0 - 2.0 * routeX)) : 1.0f;
+        for (int j = 0; j < nb; ++j)
+        {
+            fadeFrom[j] = fadeIdentity ? j : moving ? routeFrom[j] : routeTo[j];
+            fadeTo[j] = fadeIdentity ? j : routeTo[j];
+            const float ea = fadeFrom[j] >= 0 ? env[fadeFrom[j]] : 0.0f, ec = fadeTo[j] >= 0 ? env[fadeTo[j]] : 0.0f;
+            const float mix = std::max (ea + (ec - ea) * fadeRouteW, tiny);
+            // the band's level over its envelope: whitening and level make it at most 32 (+24 and +6 dB); a band
+            // over a trace of an envelope would blow up whatever came into it, so it stops there (a floor under the
+            // loudest band instead shrank every band 60 dB under it at the switch: -77 dB on a Slope change)
+            fadeScale[j] = std::min (fadeGain[j] / mix, kFadeScaleMax);
+        }
+        if (fadeMode == FadeMode::overall)
+        {
+            float prev = 0.0f;
+            for (int b = 0; b < nb; ++b)
+                prev += envPrev[b] * envPrev[b];
+            const float q = std::sqrt (std::max (sum, tiny * tiny) / std::max (prev, tiny * tiny));
+            for (int b = 0; b < nb; ++b)
+                followSlope (b, q);
+        }
+    }
+
+    // where the old bands' levels no longer follow their own envelopes (held under a freeze, the overall level under a
+    // depth), band b's level besides what the overall envelope moves it by (q: its rise over the last sample) goes on
+    // along its last slope and comes to rest: stopped dead, the voice's motion is a corner in the band's gain; within
+    // 1/2 .. 2 of where it stands (where the band's own envelope runs on, the slope is already there)
+    void followSlope (int b, float q)
+    {
+        const float g1 = lastGain[b], lim = 1.0f - fadeGlide;
+        const float c0 = g1 > 0.0f ? lastGain2[b] / g1 * q : 1.0f;
+        fadeC[b] = 1.0f;
+        fadeDc[b] = std::clamp (1.0f - c0, -0.5f * lim, lim);
     }
 
     // the layout as design () takes it: bands 8 .. 80, width 0.25 .. 4, low 20 Hz .. 0.225 fs, high an octave
@@ -2465,6 +2666,7 @@ private:
     Ensemble ensemble;
     // depth
     static constexpr int kDepthStep = 16, kDepthGlideStep = 4;
+    static constexpr float kFadeScaleMax = 32.0f; // a band's level over its envelope, whitened and raised (+30 dB)
     float depthTarget = 1.0f, depthMid = 1.0f, depthNow = 1.0f, depthFollow = 1.0f;
     float depthEnv[kMaxBands] {}, depthFrom[kMaxBands] {}; // the depth's step: its target, where it started
     int depthAt = 0, depthLen = 0; // samples of the step done, its length
@@ -2513,15 +2715,37 @@ private:
     int routeFrom[kMaxBands] {}, routeTo[kMaxBands] {};
     double routeX = 1.0, routeStep = 1.0 / 960.0;
     float routeBuf[kMaxBands][kChunk] {};
-    // a layout change (applied at the dip's bottom), the glides of the per-chunk amounts
+    // a layout change (applied at the grid's edge, the old bands fading into the new), the glides of the per-chunk
+    // amounts
     VocoderLayout pendingLayout;
     VocoderLayout layoutAsked; // as the host set it (prepare clamps it to the rate again)
     bool layoutWaiting = false;
     bool nonRealtime = false; // layouts designed on the bank's thread (setNonRealtime)
     bool fresh = true; // prepare () and no process or reset since: a layout set now is designed at once
-    int dipState = 0; // 0 none, 1 out, 2 back in
-    int dipHold = 0, dipHoldLength = 48; // samples of silence left after a layout change, and their number
-    float dipPos = 1.0f, dipStep = 1.0f / 240.0f, chunkFollow = 1.0f;
+    bool played = false; // the bands played the piece before (their filters and levels are live)
+    bool layoutFade = false; // the old bands fade into the new ones (fadeOldBands)
+    int fadeHold = 0, fadeHoldLength = 480; // samples of the old bands alone left after a layout change, their number
+    float fadePos = 1.0f, fadeStep = 1.0f / 480.0f, fadeGlide = 0.96f, chunkFollow = 1.0f;
+    // the old bands of a fade: their synthesis sections, filters and held levels, and their output
+    int fadeNb = 0, fadeNs = 1;
+    float fadeG[kMaxSections][kMaxBands] {}, fadeA[kMaxSections][kMaxBands] {}, fadeD[kMaxSections][kMaxBands] {},
+        fadeR2[kMaxSections][kMaxBands] {}, fadeOut[kMaxBands] {};
+    float fadeGain[kMaxBands] {}, lastGain[kMaxBands] {}, lastGain2[kMaxBands] {}, envPrev[kMaxBands] {};
+    // their analysis, and how their levels follow it: each band's level over its voice band's envelope then (band),
+    // the voice's overall level over the one then (overall, under a depth) or held (hold, under a freeze)
+    enum class FadeMode { band, overall, hold } fadeMode = FadeMode::band;
+    float fadeCoefG[kMaxSections][kMaxBands] {}, fadeCoefA[kMaxSections][kMaxBands] {},
+        fadeCoefD[kMaxSections][kMaxBands] {}, fadeCoefR2[kMaxSections][kMaxBands] {};
+    float fadeAnaGain[kMaxBands] {}, fadeAtk[kMaxBands] {}, fadeRel[kMaxBands] {}, fadeEnv[kMaxBands] {};
+    float fadeScale[kMaxBands] {}, fadeRefInv = 0.0f, fadeRouteW = 1.0f;
+    // what moved the levels besides the voice (the whitening's and the levels' glides), going on along its last
+    // slope and coming to rest, as a factor on each old band's level
+    float fadeC[kMaxBands] {}, fadeDc[kMaxBands] {};
+    int fadeFrom[kMaxBands] {}, fadeTo[kMaxBands] {};
+    bool fadeIdentity = true;
+    States fadeVoice, fadeVoiceQ;
+    States fadeLeft, fadeRight;
+    float fadeL[kChunk] {}, fadeR[kChunk] {}, fadeSideL[kChunk] {}, fadeSideR[kChunk] {};
     // the glides of the unvoiced levels, the whitening amount
     float noiseA = 0.0f, noiseNow = 0.0f, noiseFadeA = 0.0f, noiseFade = 0.0f, directA = 0.0f, directNow = 0.0f;
     float uNoise[kChunk] {}, noiseLevel[kChunk] {}, uNoiseMean = 0.0f;
