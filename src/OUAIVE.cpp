@@ -54,7 +54,7 @@ struct OuaiveVoice {
 	dsp::PulseGenerator eocPulse;
 	float scrubPos = 0.f;     // gate mode with a position CV: the CV, smoothed
 	sampleread::Declick<2> dc;
-	sampleread::OctaveCache oct;   // log2 of its speed, for the band-limited read
+	sampleread::OctaveCache oct;   // the level and kernel of its speed, for the band-limited read
 	float lastStep = 0.f, lastGain = 0.f;  // of the last sample played
 	sampleread::Declick<2> fadeOld[2];     // its heads on a sample being replaced, fading out
 	double lastPos = 0.0;

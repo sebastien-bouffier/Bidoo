@@ -211,7 +211,8 @@ struct SPORE : BidooModule {
 			tableCount = 0;
 		}
 
-		// how old a grain's start may get: the slow read (under 0.9x) also reads SLOW_BEFORE frames before it
+		// how old a grain's start may get: the kernel reads (under 0.9x, and over 1x on the input or on its
+		// half-rate copy) also read SLOW_BEFORE frames before it
 		long long keep = (long long)history.size() - 4 - sampleread::SLOW_BEFORE;
 
 		// a new grain every analysis hop, if a slot is free

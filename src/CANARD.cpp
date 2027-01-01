@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <sstream>
 #include <algorithm>
+#include <limits>
 #include <cstring>
 #include <atomic>
 #include <condition_variable>
@@ -40,23 +41,13 @@ inline CanardRegion canardRegion(float startCv, float lengthCv, float fadeCv, in
 	return r;
 }
 
-// The band-limited copies, for a sample of any length (sampleread::Mip::build stops at 2^24 frames, so a long sample
-// pitched up aliased). On the worker. They cost about 1.9 times the sample's memory: without that memory the sample
-// plays without them rather than failing to load.
+// The band-limited copies, for a sample of any length (Mip::build's own limit is 2^24 frames, so a long sample
+// pitched up would alias). On the worker. They cost about 0.94 times the sample's memory: without that memory the
+// sample plays without them rather than failing to load.
 inline std::shared_ptr<const sampleread::Mip<2>> canardMip(const float *src, int frames) {
 	auto m = std::make_shared<sampleread::Mip<2>>();
-	if (frames < 2)
-		return m;
 	try {
-		for (int k = 0; k < sampleread::Mip<2>::LEVELS; k++) {
-			if (k == 0)
-				sampleread::lowpass<2>(src, frames, 1, m->lv[0]);
-			else
-				sampleread::lowpass<2>(m->lv[k - 1].data(), m->n[k - 1], 2, m->lv[k]);
-			m->n[k] = (int)(m->lv[k].size() / 2);
-			if (m->n[k] < 2)
-				break;
-		}
+		m->build(src, frames, sampleread::Mip<2>::LEVELS, std::numeric_limits<int>::max());
 	}
 	catch (const std::bad_alloc &) {
 		m->clear();
@@ -121,7 +112,7 @@ struct CanardVoice {
 	float speed = 1.0f;
 	float speedOct = 0.f;    // speed = 2^speedOct, exp2 only when it moves
 	sampleread::Declick<2> dc;
-	sampleread::OctaveCache oct;   // log2 of its speed, for the band-limited read
+	sampleread::OctaveCache oct;   // the level and kernel of its speed, for the band-limited read
 	sampleread::Declick<2> dc2;  // a tail still fading out when another jump comes (two jumps within 2 ms)
 	float lastStep = 0.f, lastGain = 0.f;  // of the last sample played
 	double lastPos = 0.0;
