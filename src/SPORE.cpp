@@ -108,6 +108,7 @@ struct SPORE : BidooModule {
 
 	SPORE() {
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+		sampleread::prepareSlowReads();
 		configParam(PITCH_PARAM, -12.f, 12.f, 0.f, "Pitch", " semitones");
 		configParam(GRAINSIZE_PARAM, 1.f, 100.f, 10.f, "Grain size", " ms");
 		configParam(HOPSIZEANALYSIS_PARAM, 1.f, 200.f, 4.f, "Analysis hop (a new grain every)", " ms");
@@ -210,7 +211,8 @@ struct SPORE : BidooModule {
 			tableCount = 0;
 		}
 
-		long long keep = (long long)history.size() - 4;
+		// how old a grain's start may get: the slow read (under 0.9x) also reads SLOW_BEFORE frames before it
+		long long keep = (long long)history.size() - 4 - sampleread::SLOW_BEFORE;
 
 		// a new grain every analysis hop, if a slot is free
 		if (--pasRecolte <= 0 && graines[indexRecolte].status == GRAINE::FREE) {

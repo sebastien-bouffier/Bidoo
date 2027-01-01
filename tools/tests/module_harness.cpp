@@ -417,6 +417,37 @@ static void freinTape(plugin::Model *model) {
 	}
 }
 
+// fREIN's tape and one NaN at the input during a break: the tape records it, and the slow read (64 taps under
+// 0.9x) would play it back for hundreds of samples. The NaN at 0.2 s of tape, which the head reads at about 0.45x
+// (the speed falls in a straight line: the head ends at 0.25 s). Nothing non-finite comes out of the break or the stop.
+static void freinTapeNan(plugin::Model *model) {
+	step("FREIN", "tape: a NaN in a break plays as 0");
+	enum { TRIG_INPUT = 1, INPUT = 0, SPEED_PARAM = 2 };
+	const float sr = APP->engine->getSampleRate();
+	engine::Module *m = fresh(model);
+	m->params[SPEED_PARAM].setValue(0.5f);   // a 0.5 s break
+	engine::Input &in = m->inputs[INPUT], &trig = m->inputs[TRIG_INPUT];
+	in.channels = trig.channels = 1;
+	engine::Module::ProcessArgs args;
+	args.sampleRate = sr;
+	args.sampleTime = 1.f / sr;
+	int bad = 0;
+	const int n = (int)(0.8f * sr), nanAt = (int)(0.01f * sr) + (int)(0.2f * sr);
+	for (int i = 0; i < n; i++) {
+		trig.setVoltage(i >= (int)(0.01f * sr) && i < (int)(0.01f * sr) + 10 ? 10.f : 0.f);   // low first
+		in.setVoltage(i == nanAt ? NAN : std::sin(0.05f * i));
+		args.frame = frame++;
+		m->process(args);
+		if (i > nanAt && !std::isfinite(m->outputs[0].getVoltage(0)))
+			bad++;
+	}
+	if (m->lights[0].getBrightness() != 1.f)   // red: stopped
+		FAIL("FREIN: the break did not run");
+	if (bad)
+		FAIL("FREIN: one NaN in a break comes out as %d non-finite samples", bad);
+	drop(m);
+}
+
 // A cOPIA patch saved before Drive got eight curves and Filter ten types keeps its choices: each is stored as
 // its place in the list (0..1), so the value is rewritten when the list grows.
 static void copiaOldPatch(plugin::Model *model) {
@@ -759,8 +790,10 @@ int main(int argc, char **argv) {
 			copiaGateSettings(model);
 		if (model->slug == "COPIA")
 			copiaReset(model);
-		if (model->slug == "FREIN")
+		if (model->slug == "FREIN") {
 			freinTape(model);
+			freinTapeNan(model);
+		}
 		damaged(model);
 	}
 	std::printf("%d modules, %d failures\n", models, failures);

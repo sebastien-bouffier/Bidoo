@@ -492,6 +492,7 @@ struct SliceRun {
 	bool first = true;
 	SliceRun() {
 		control.setDivision(16);
+		sampleread::prepareSlowReads();  // built off the audio thread: the slow reads take them
 	}
 };
 

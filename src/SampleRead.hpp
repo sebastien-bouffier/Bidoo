@@ -4,9 +4,13 @@
 #include <cmath>
 #include <vector>
 
+#include "dep/bidoo-dsp/bidoo/dsp/synth/StepKernels.h"
+
 // Sample reading shared by the sample players (POUPRE, MAGMA, OAI, OUAIVE,
-// CANARD, SPORE, EDSAROS): 4-point Hermite interpolation, band-limited mip
-// copies for reading faster than the original speed, and a declicker (a
+// CANARD, SPORE, EDSAROS, and FREIN's tape): 4-point Hermite interpolation
+// from 0.9x to 1x, a 64-tap band-limited kernel below 0.9x (Hermite lets the
+// images of the top of the band through there, at -11 to -25 dB), band-limited
+// mip copies for reading faster than the original speed, and a declicker (a
 // fade-in of the play head plus a short fading copy of the old head).
 //
 // Data is interleaved, C channels per frame (mono: C = 1; dsp::Frame<2>
@@ -44,6 +48,177 @@ inline void hermiteAt(const float *d, int n, double pos, float *out) {
 	int i2 = std::min(std::max(i + 1, 0), last), i3 = std::min(std::max(i + 2, 0), last);
 	for (int c = 0; c < C; c++)
 		out[c] = hermite(d[i0 * C + c], d[i1 * C + c], d[i2 * C + c], d[i3 * C + c], t);
+}
+
+// Reads slower than SLOW_BELOW go through bidoo-dsp's pitchDown kernel (64
+// taps, 512 phases, Kaiser 90 dB, stop band from 0.5 of the sample's rate), as
+// cOPIA's do (F-2012): the images Hermite leaves of the top of the band are
+// 90 dB down. Over the SLOW_BLEND below SLOW_BELOW the kernel fades into
+// Hermite on the same taps (both are centred on the read), so a moving speed
+// does not jump at 0.9x. Tap j is frame floor(pos) - SLOW_BEFORE + j.
+constexpr float SLOW_BELOW = 0.9f, SLOW_BLEND = 0.02f;
+constexpr int SLOW_TAPS = 64, SLOW_BEFORE = SLOW_TAPS / 2 - 1, SLOW_AFTER = SLOW_TAPS / 2;
+static_assert(bidoo::dsp::StepKernels::kWideTaps == SLOW_TAPS, "pitchDown() is 64 taps");
+
+// The kernels are built on their first use (about 1.8 MB): each module that
+// reads slowly calls this off the audio thread, in its constructor.
+inline void prepareSlowReads() {
+	bidoo::dsp::StepKernels::shared();
+}
+
+// How much of the kernel a read at |speed| takes: 1 under 0.88x, 0 from 0.9x.
+inline float slowWeight(float absSpeed) {
+	return std::min(1.f, std::max(0.f, (SLOW_BELOW - absSpeed) / SLOW_BLEND));
+}
+
+// a . x over n floats (n a multiple of 8), a blended towards b by frac: the
+// mono blendDot2.
+inline float slowBlendDot1(const float *a, const float *b, float frac, const float *x, int n) {
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+	const __m128 f = _mm_set1_ps(frac);
+	__m128 x0 = _mm_setzero_ps(), x1 = _mm_setzero_ps();
+	for (int k = 0; k < n; k += 8) {
+		const __m128 a0 = _mm_loadu_ps(a + k), a1 = _mm_loadu_ps(a + k + 4);
+		const __m128 c0 = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(b + k), a0), f));
+		const __m128 c1 = _mm_add_ps(a1, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(b + k + 4), a1), f));
+		x0 = _mm_add_ps(x0, _mm_mul_ps(c0, _mm_loadu_ps(x + k)));
+		x1 = _mm_add_ps(x1, _mm_mul_ps(c1, _mm_loadu_ps(x + k + 4)));
+	}
+	__m128 t = _mm_add_ps(x0, x1);
+	t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+	t = _mm_add_ss(t, _mm_shuffle_ps(t, t, 1));
+	return _mm_cvtss_f32(t);
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+	const float32x4_t f = vdupq_n_f32(frac);
+	float32x4_t x0 = vdupq_n_f32(0.f), x1 = x0;
+	for (int k = 0; k < n; k += 8) {
+		const float32x4_t a0 = vld1q_f32(a + k), a1 = vld1q_f32(a + k + 4);
+		const float32x4_t c0 = vaddq_f32(a0, vmulq_f32(vsubq_f32(vld1q_f32(b + k), a0), f));
+		const float32x4_t c1 = vaddq_f32(a1, vmulq_f32(vsubq_f32(vld1q_f32(b + k + 4), a1), f));
+		x0 = vaddq_f32(x0, vmulq_f32(c0, vld1q_f32(x + k)));
+		x1 = vaddq_f32(x1, vmulq_f32(c1, vld1q_f32(x + k + 4)));
+	}
+	const float32x4_t t = vaddq_f32(x0, x1);
+	const float32x2_t h = vadd_f32(vget_low_f32(t), vget_high_f32(t));
+	return vget_lane_f32(vpadd_f32(h, h), 0);
+#else
+	float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+	for (int k = 0; k < n; k += 4) {
+		s0 += (a[k] + (b[k] - a[k]) * frac) * x[k];
+		s1 += (a[k + 1] + (b[k + 1] - a[k + 1]) * frac) * x[k + 1];
+		s2 += (a[k + 2] + (b[k + 2] - a[k + 2]) * frac) * x[k + 2];
+		s3 += (a[k + 3] + (b[k + 3] - a[k + 3]) * frac) * x[k + 3];
+	}
+	return (s0 + s2) + (s1 + s3);
+#endif
+}
+
+// The stereo one on interleaved frames (x: L0 R0 L1 R1 ...): the same blended
+// kernel, each coefficient paired for both channels, so no copy is needed.
+inline void slowBlendDotI2(const float *a, const float *b, float frac, const float *x, int n, float &sl, float &sr) {
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+	const __m128 f = _mm_set1_ps(frac);
+	__m128 s0 = _mm_setzero_ps(), s1 = _mm_setzero_ps(), s2 = _mm_setzero_ps(), s3 = _mm_setzero_ps();
+	for (int k = 0; k < n; k += 8) {
+		const __m128 a0 = _mm_loadu_ps(a + k), a1 = _mm_loadu_ps(a + k + 4);
+		const __m128 c0 = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(b + k), a0), f));
+		const __m128 c1 = _mm_add_ps(a1, _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(b + k + 4), a1), f));
+		const float *p = x + 2 * k;
+		s0 = _mm_add_ps(s0, _mm_mul_ps(_mm_unpacklo_ps(c0, c0), _mm_loadu_ps(p)));
+		s1 = _mm_add_ps(s1, _mm_mul_ps(_mm_unpackhi_ps(c0, c0), _mm_loadu_ps(p + 4)));
+		s2 = _mm_add_ps(s2, _mm_mul_ps(_mm_unpacklo_ps(c1, c1), _mm_loadu_ps(p + 8)));
+		s3 = _mm_add_ps(s3, _mm_mul_ps(_mm_unpackhi_ps(c1, c1), _mm_loadu_ps(p + 12)));
+	}
+	__m128 t = _mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3));  // L R L R
+	t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+	sl = _mm_cvtss_f32(t);
+	sr = _mm_cvtss_f32(_mm_shuffle_ps(t, t, 1));
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+	const float32x4_t f = vdupq_n_f32(frac);
+	float32x4_t s0 = vdupq_n_f32(0.f), s1 = s0, s2 = s0, s3 = s0;
+	for (int k = 0; k < n; k += 8) {
+		const float32x4_t a0 = vld1q_f32(a + k), a1 = vld1q_f32(a + k + 4);
+		const float32x4_t c0 = vaddq_f32(a0, vmulq_f32(vsubq_f32(vld1q_f32(b + k), a0), f));
+		const float32x4_t c1 = vaddq_f32(a1, vmulq_f32(vsubq_f32(vld1q_f32(b + k + 4), a1), f));
+		const float32x4x2_t z0 = vzipq_f32(c0, c0), z1 = vzipq_f32(c1, c1);
+		const float *p = x + 2 * k;
+		s0 = vaddq_f32(s0, vmulq_f32(z0.val[0], vld1q_f32(p)));
+		s1 = vaddq_f32(s1, vmulq_f32(z0.val[1], vld1q_f32(p + 4)));
+		s2 = vaddq_f32(s2, vmulq_f32(z1.val[0], vld1q_f32(p + 8)));
+		s3 = vaddq_f32(s3, vmulq_f32(z1.val[1], vld1q_f32(p + 12)));
+	}
+	const float32x4_t t = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+	const float32x2_t h = vadd_f32(vget_low_f32(t), vget_high_f32(t));
+	sl = vget_lane_f32(h, 0);
+	sr = vget_lane_f32(h, 1);
+#else
+	float l0 = 0.f, l1 = 0.f, r0 = 0.f, r1 = 0.f;
+	for (int k = 0; k < n; k += 2) {
+		const float c0 = a[k] + (b[k] - a[k]) * frac, c1 = a[k + 1] + (b[k + 1] - a[k + 1]) * frac;
+		l0 += c0 * x[2 * k];
+		r0 += c0 * x[2 * k + 1];
+		l1 += c1 * x[2 * k + 2];
+		r1 += c1 * x[2 * k + 3];
+	}
+	sl = l0 + l1;
+	sr = r0 + r1;
+#endif
+}
+
+// The slow read from SLOW_TAPS contiguous frames of C interleaved channels
+// (frame j is floor(pos) - SLOW_BEFORE + j); t: pos - floor(pos); w:
+// slowWeight().
+template <int C>
+inline void slowDot(const float *x, double t, float w, float *out) {
+	static_assert(C == 1 || C == 2, "mono or stereo");
+	const auto &ks = bidoo::dsp::StepKernels::shared();
+	const int phases = ks.phases();
+	const double fp = t * (double)phases;
+	int p = (int)fp;
+	p = std::min(std::max(p, 0), phases - 1);
+	const float frac = (float)(fp - (double)p);
+	const float *a = ks.pitchDown().table + (size_t)p * SLOW_TAPS;
+	float k[C];
+	if (C == 2)
+		slowBlendDotI2(a, a + SLOW_TAPS, frac, x, SLOW_TAPS, k[0], k[C - 1]);
+	else
+		k[0] = slowBlendDot1(a, a + SLOW_TAPS, frac, x, SLOW_TAPS);
+	if (w >= 1.f) {
+		for (int c = 0; c < C; c++)
+			out[c] = k[c];
+		return;
+	}
+	const float *q = x + (SLOW_BEFORE - 1) * C;
+	for (int c = 0; c < C; c++) {
+		const float h = hermite(q[c], q[C + c], q[2 * C + c], q[3 * C + c], (float)t);
+		out[c] = h + (k[c] - h) * w;
+	}
+}
+
+// A read slower than SLOW_BELOW at a fractional frame, indices clamped to the
+// buffer as hermiteAt's are.
+template <int C>
+inline void slowAt(const float *d, int n, double pos, float absSpeed, float *out) {
+	if (n <= 0) {
+		for (int c = 0; c < C; c++)
+			out[c] = 0.f;
+		return;
+	}
+	const double fl = std::floor(pos);
+	const int first = (int)fl - SLOW_BEFORE;
+	alignas(16) float buf[SLOW_TAPS * C];
+	const float *x = buf;
+	if (first >= 0 && first + SLOW_TAPS <= n) {
+		x = d + (size_t)first * C;
+	} else {
+		const int last = n - 1;
+		for (int j = 0; j < SLOW_TAPS; j++) {
+			const int i = std::min(std::max(first + j, 0), last);
+			for (int c = 0; c < C; c++)
+				buf[j * C + c] = d[(size_t)i * C + c];
+		}
+	}
+	slowDot<C>(x, pos - fl, slowWeight(absSpeed), out);
 }
 
 // The low-pass used to build each mip level: Kaiser-windowed sinc, cut at
@@ -209,9 +384,30 @@ struct LiveMip {
 		return hermite(d[(xi - 1) & m], d[xi & m], d[(xi + 1) & m], d[(xi + 2) & m], t);
 	}
 
+	// A read slower than SLOW_BELOW from the ring: its SLOW_BEFORE older
+	// frames must not be overwritten yet (the SLOW_AFTER newer ones are: the
+	// read is at least LATENCY old).
+	static float slowRing(const float *d, long long m, double pos, float absSpeed) {
+		const double fl = std::floor(pos);
+		const long long s = ((long long)fl - SLOW_BEFORE) & m;
+		alignas(16) float buf[SLOW_TAPS];
+		const float *p = d + s;
+		if (s + SLOW_TAPS > m + 1) {
+			const int k1 = (int)(m + 1 - s);
+			std::copy(d + s, d + m + 1, buf);
+			std::copy(d, d + (SLOW_TAPS - k1), buf + k1);
+			p = buf;
+		}
+		float out;
+		slowDot<1>(p, pos - fl, slowWeight(absSpeed), &out);
+		return out;
+	}
+
 	// Frame `pos` of the input (ring x, mask xm) read at |speed|, at least
 	// LATENCY frames old.
 	float read(const float *x, long long xm, double pos, float absSpeed) const {
+		if (absSpeed < SLOW_BELOW)
+			return slowRing(x, xm, pos, absSpeed);
 		if (absSpeed <= 1.f)
 			return hermiteRing(x, xm, pos);
 		if (absSpeed != lastSpeed) {
@@ -241,12 +437,17 @@ inline float mipBlend(float f) {
 	return 1.f - g * g * g;
 }
 
-// Read at frame `pos` (of the full-rate sample) playing at |speed|: Hermite on
-// the full-rate data up to 1x, then on the band-limited levels, two adjacent
-// levels mixed so the tone does not step at each octave.
+// Read at frame `pos` (of the full-rate sample) playing at |speed|: the slow
+// kernel under 0.9x, Hermite on the full-rate data from 0.9x to 1x, then on the
+// band-limited levels, two adjacent levels mixed so the tone does not step at
+// each octave.
 // o: log2(absSpeed), given by the caller (View caches it)
 template <int C>
 inline void readAA(const float *d0, int n0, const Mip<C> *mip, double pos, float absSpeed, float o, float *out) {
+	if (absSpeed < SLOW_BELOW) {
+		slowAt<C>(d0, n0, pos, absSpeed, out);
+		return;
+	}
 	if (!mip || absSpeed <= 1.0f || mip->n[0] == 0) {
 		hermiteAt<C>(d0, n0, pos, out);
 		return;

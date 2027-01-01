@@ -2,6 +2,7 @@
 #include "BidooComponents.hpp"
 #include "dsp/digital.hpp"
 #include "SampleRead.hpp"
+#include "Svf.hpp"
 #include <vector>
 
 using namespace std;
@@ -40,7 +41,8 @@ struct FREIN : BidooModule {
 	long long written = 0;  // samples written since the break or start
 	float catchup = 0.0f;   // crossfade from the delayed tape to the live input
 	// one tape per channel; the read lags the input by at most half the
-	// longest time (3 s), so 1.5 s of tape is enough
+	// longest time (3 s), so 1.5 s of tape is enough, plus the slow read's
+	// SLOW_BEFORE frames before the head
 	std::vector<float> tape[PORT_MAX_CHANNELS];
 	int tapeSize = 1;
 	// the first tape position channel c recorded since the break or start: 0, or where it arrived (F-1560)
@@ -64,11 +66,12 @@ struct FREIN : BidooModule {
 		configInput(SPEED_INPUT, "Time CV (0-10 V: +0-2.5 s)");
 		configOutput(OUTPUT, "Audio");
 		configBypass(INPUT, OUTPUT);
+		sampleread::prepareSlowReads();
 		resize(48000.f);
 	}
 
 	void resize(float sampleRate) {
-		tapeSize = (int)(1.5f * sampleRate) + 8;
+		tapeSize = (int)(1.5f * sampleRate) + 8 + sampleread::SLOW_TAPS;
 		for (auto &t : tape)
 			t.assign(tapeSize, 0.0f);
 		state = lastState = PLAY;
@@ -80,15 +83,50 @@ struct FREIN : BidooModule {
 		resize(e.sampleRate);
 	}
 
-	// 4-point Hermite on the tape (varispeed), on what channel c recorded since the break or start only (F-1560):
-	// before it, silence; past the write head (written, recorded this frame), its newest sample. What the tape held
-	// there is an older run's.
+	// The tape (varispeed) read at the current speed, on what channel c recorded since the break or start only
+	// (F-1560): before it, silence; past the write head (written, recorded this frame), its newest sample. What the
+	// tape held there is an older run's. 4-point Hermite from 0.9x, sampleread's 64-tap slow kernel under it
+	// (F-2021), which needs SLOW_AFTER recorded frames ahead of the head: nearer the write head (the first samples
+	// of a start, at almost no gain) it fades back into Hermite.
 	float read(int c, double pos) const {
 		long long i = (long long)pos;
-		float f = (float)(pos - (double)i);
-		const std::vector<float> &t = tape[c];
-		auto at = [&](long long j) { return j < from[c] ? 0.f : t[std::min(j, written) % tapeSize]; };
-		return sampleread::hermite(at(i - 1), at(i), at(i + 1), at(i + 2), f);
+		double t = pos - (double)i;
+		const float lag = (float)((double)written - pos);
+		const float w = std::min(sampleread::slowWeight(speed),
+		                         std::min(1.f, std::max(0.f, (lag - (float)sampleread::SLOW_AFTER - 1.f) / (float)(sampleread::SLOW_AFTER + 1))));
+		if (w <= 0.f) {
+			const std::vector<float> &tp = tape[c];
+			auto at = [&](long long j) { return j < from[c] ? 0.f : tp[std::min(j, written) % tapeSize]; };
+			return sampleread::hermite(at(i - 1), at(i), at(i + 1), at(i + 2), (float)t);
+		}
+		alignas(16) float buf[sampleread::SLOW_TAPS];
+		gather(c, i - sampleread::SLOW_BEFORE, buf);
+		const float *p = buf;
+		float out;
+		sampleread::slowDot<1>(p, t, w, &out);
+		return out;
+	}
+
+	// Frames first .. first + SLOW_TAPS - 1 of channel c as read() sees them, with one modulo.
+	void gather(int c, long long first, float *buf) const {
+		const std::vector<float> &tp = tape[c];
+		const int n = sampleread::SLOW_TAPS;
+		const long long lo = std::max(first, from[c]), hi = std::min(first + n - 1, written);
+		int j = 0;
+		while (j < n && first + j < lo)
+			buf[j++] = 0.f;
+		if (lo <= hi) {
+			const int s = (int)(lo % tapeSize), cnt = (int)(hi - lo + 1);
+			const int k1 = std::min(cnt, tapeSize - s);
+			std::copy(tp.begin() + s, tp.begin() + s + k1, buf + j);
+			std::copy(tp.begin(), tp.begin() + (cnt - k1), buf + j + k1);
+			j += cnt;
+		}
+		if (j < n) {
+			const float newest = written >= from[c] ? tp[written % tapeSize] : 0.f;
+			while (j < n)
+				buf[j++] = newest;
+		}
 	}
 
 	void process(const ProcessArgs &args) override {
@@ -131,7 +169,7 @@ struct FREIN : BidooModule {
 		if (tapeRuns) {
 			int w = (int)(written % tapeSize);
 			for (int c = 0; c < channels; c++)
-				tape[c][w] = inputs[INPUT].getVoltage(c);
+				tape[c][w] = finiteOr0(inputs[INPUT].getVoltage(c));   // a NaN kept off the tape: the slow read spreads it
 		}
 
 		// fades in and out over the slowest tenth of the speed
