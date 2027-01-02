@@ -170,9 +170,51 @@ public:
         int j = 0;
         while (j + 1 < kBands && step > bandTop[j])
             ++j;
-        if (decimated && 0.5 / bandTop[j] > levelStop)
-            return { tables[(size_t) kBands].data(), wide };
-        return { tables[(size_t) j].data(), wide };
+        return bandKernel (j, decimated, levelStop);
+    }
+
+    // No step where forStep changes table (F-2158): over the half semitone above each band's top (to
+    // bandTop * kFadeTo) the band's table fades out into the next band's, so an exact semitone reads its own
+    // table alone, as forStep does (a table used a little over its top folds only the end of its transition
+    // band under the output's Nyquist, far down); before kTop (from kTop * kFadeFrom) the last table blends
+    // into the next decimated copy's first kernel, read at half the step (`nextLevel`), when the caller has
+    // that copy for the position (`canDescend`; else the last table alone, as above kTop). A mix within kSnap
+    // of either end reads that end alone (one read where a step falls a rounding error off a band top). From
+    // 1 to 1 + kUpBlend the caller blends its own kernel at 1 into `a` (forStep's at 1 is not a table). For
+    // steps above 1, or on a decimated copy.
+    static constexpr double kUpBlend = 0.02;
+    static constexpr double kFadeTo = 1.0293022366434921;   // 2^(1/24): half a semitone over
+    static constexpr double kFadeFrom = 0.9715319411536059; // 2^(-1/24): half a semitone under
+    static constexpr float kSnap = 1.0e-4f;
+    struct Fade
+    {
+        Kernel a, b;    // b weighs `mix`, a the rest
+        float mix;      // 0: a alone, 1: b alone
+        bool nextLevel; // b reads the next decimated copy, at half the step
+    };
+    Fade fadeFor (double step, bool decimated, double levelStop, bool canDescend) const noexcept
+    {
+        int j = 0;
+        while (j + 1 < kBands && step > bandTop[j])
+            ++j;
+        const Kernel own = bandKernel (j, decimated, levelStop);
+        if (j > 0 && step < bandTop[j - 1] * kFadeTo)
+        {
+            const Kernel below = bandKernel (j - 1, decimated, levelStop);
+            const float mix = (float) ((step - bandTop[j - 1]) / (bandTop[j - 1] * (kFadeTo - 1.0)));
+            if (below.table == own.table || mix >= 1.0f - kSnap)
+                return { own, own, 0.0f, false };
+            if (mix <= kSnap)
+                return { below, below, 0.0f, false };
+            return { below, own, mix, false };
+        }
+        const double lo = bandTop[j] * kFadeFrom;
+        if (j + 1 < kBands || ! canDescend || step <= lo)
+            return { own, own, 0.0f, false };
+        const float mix = (float) std::min (1.0, (step - lo) / (bandTop[j] - lo));
+        if (mix <= kSnap)
+            return { own, own, 0.0f, false };
+        return { own, bandKernel (0, true, levelStop), mix >= 1.0f - kSnap ? 1.0f : mix, true };
     }
 
     // Another set of the same design, `taps` long (a multiple of 8) with `attenuationDb` of stop band (a
@@ -207,6 +249,14 @@ public:
 
 private:
     StepKernels() { build (kWideTaps, ResampleKernel::shared (ResampleQuality::Good).stopbandDb(), kPhases); }
+
+    // band j's table, or on a decimated copy the copy's own where band j reaches past its clean content
+    Kernel bandKernel (int j, bool decimated, double levelStop) const noexcept
+    {
+        if (decimated && 0.5 / bandTop[j] > levelStop)
+            return { tables[(size_t) kBands].data(), wide };
+        return { tables[(size_t) j].data(), wide };
+    }
 
     void build (int taps, double att, int phaseCount)
     {

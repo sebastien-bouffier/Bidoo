@@ -419,7 +419,7 @@ public:
     const VocoderUnvoiced& getUnvoiced() const { return unvoicedSet; }
 
     // A new layout (band count, range, width, slope) while the bank plays comes in at the grid's next edge: the new
-    // bands start (their filters from rest, the voice's levels following by frequency) while the old ones, their
+    // bands start (their filters' states and the voice's levels following by frequency, F-2162) while the old ones, their
     // own analysis still following the voice, play on alone for 10 ms and then fade into them over 10 ms (F-2119).
     // A layout asked
     // during a fade comes in at the first edge after it. While the bank rests it comes in at once. Called after
@@ -1131,7 +1131,7 @@ private:
     void installDesign (const Design& d)
     {
         double oldLog[kMaxBands];
-        const int oldN = nb;
+        const int oldN = nb, oldNs = ns;
         const bool had = centres[0] > 0.0;
         std::copy (logCentres, logCentres + kMaxBands, oldLog);
         layout = d.layout;
@@ -1158,8 +1158,8 @@ private:
         }
         designSynthesis (formantNow);
         commitSynthesis();
-        if (had) // the slots, the freeze's and the voice's levels follow the spectrum to the new bands
-            remapBands (oldLog, oldN);
+        if (had) // the slots, the freeze's and the voice's levels, the filters' states follow the spectrum to the new bands
+            remapBands (oldLog, oldN, oldNs);
         restartDepth(); // its line was drawn between the old bands
         snapRoute();
     }
@@ -2092,7 +2092,7 @@ private:
     // a per-band state carried to another layout, interpolated in log frequency from the old centres
     // the slots, the freeze's and the voice's levels read at the new bands, between the two old bands around each
     // (on a log scale; one walk for all of them, no libm call: this runs on the audio thread at a layout's switch)
-    void remapBands (const double* oldLog, int oldN)
+    void remapBands (const double* oldLog, int oldN, int oldNs)
     {
         int lo[kMaxBands], hi[kMaxBands];
         double frac[kMaxBands];
@@ -2126,6 +2126,21 @@ private:
                 out[b] = (float) (v[lo[b]] + frac[b] * (v[hi[b]] - v[lo[b]]));
             std::copy (out, out + nb, v);
         }
+        // The filters' states too (F-2162): from rest, the new analysis filters met the voice as if it began there,
+        // a step that every band caught, the high ones too, and their envelopes let the carrier's top in on their
+        // release: a burst under a sine 10 to 100 ms after the change (the fade's hold hid the first 10 ms), up to
+        // -39 dB at 192 kHz (Width 0.5 -> 2), more as the rate rose. Carried from the old bands around each new one,
+        // the filters keep the voice's past and only settle within their own band. A section the old layout did not
+        // run starts from rest: its input is its band already
+        for (States* st : { &voiceState, &voiceStateQ, &leftState, &rightState })
+            for (int s = 0; s < kMaxSections; ++s)
+                for (float* v : { st->s1[s], st->s2[s] })
+                {
+                    for (int b = 0; b < nb; ++b)
+                        out[b] = s < oldNs ? (float) (v[lo[b]] + frac[b] * (v[hi[b]] - v[lo[b]])) : 0.0f;
+                    std::copy (out, out + nb, v);
+                    std::fill (v + nb, v + kMaxBands, 0.0f);
+                }
     }
 
     void resetUnvoiced()
@@ -2400,14 +2415,15 @@ private:
         directA = directNow = directGain;
     }
 
-    // A new layout on a playing bank (startLayout): the old bands play on beside the new ones, alone for 10 ms (the
-    // new bands start from rest: their filters and the voice's envelopes need 15 to 20 ms to reach their level, and
-    // under a shorter hold the sum dipped 7 to 13 dB), then fade into them over 10 ms (a smoothstep), per sample.
-    // Their own analysis goes on, so they follow the voice as they would have: an onset or a stop within the fade is
-    // heard at once (held levels missed an onset by 52 to 56 dB for 10 ms). Each band's level is the one it had times
-    // its voice band's envelope over the envelope then (the rest of the chain, levels, matrix and whitening, taken as
-    // it was); under a depth, the voice's overall level over the one then (a quiet band the depth lifted would
-    // overshoot); under a freeze, the level it had. The fade costs about one more bank while it lasts, nothing after.
+    // A new layout on a playing bank (startLayout): the old bands play on beside the new ones, alone for 10 ms (the new
+    // bands' filters and envelopes take the old bands' states by frequency, F-2162, but a band far from its old
+    // neighbours needs 15 to 20 ms to reach its level: from rest, under a shorter hold, the sum dipped 7 to 13 dB),
+    // then fade into them over 10 ms (a smoothstep), per sample. Their own analysis goes on, so they follow the voice
+    // as they would have: an onset or a stop within the fade is heard at once (held levels missed an onset by 52 to 56
+    // dB for 10 ms). Each band's level is the one it had times its voice band's envelope over the envelope then (the
+    // rest of the chain, levels, matrix and whitening, taken as it was); under a depth, the voice's overall level over
+    // the one then (a quiet band the depth lifted would overshoot); under a freeze, the level it had. The fade costs
+    // about one more bank while it lasts, nothing after.
     void fadeOldBands (const float* cl, const float* cr, int n, bool spreading)
     {
         swapBands();
@@ -2641,8 +2657,8 @@ private:
         return c;
     }
 
-    // the waiting layout becomes the bank's (designed by the worker, or here): its filters start from rest, the
-    // voice's levels follow by frequency, the whitening measures the carrier again
+    // the waiting layout becomes the bank's (designed by the worker, or here): its filters take the old ones' states
+    // and the voice's levels by frequency (remapBands), the whitening measures the carrier again
     void switchLayout (const Design* designed = nullptr)
     {
         layoutWaiting = false;
@@ -2652,10 +2668,6 @@ private:
         else
             design (pendingLayout);
         setTimes (attackMs, releaseMs);
-        voiceState.clear();
-        voiceStateQ.clear();
-        leftState.clear();
-        rightState.clear();
     }
 
     // an input sample as the bank takes it: NaN and inf read as silence, the level kept within +36 dBFS

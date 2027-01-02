@@ -29,6 +29,9 @@
 //    faster read (the Good kernel 16: a head closer to `newest` reads the held edge). Over the 2 %
 //    under 0.9 it blends the two (F-2020, as cOPIA's F-2012), so a speed that wobbles around 0.9
 //    moves the top of the band by as little as it moves, where a switch jumped it by several dB.
+//    Above 1 each change of table (every semitone) or of copy (2x, 4x, 8x) fades in over the half
+//    semitone under it, and the Good kernel into the first table from 1 to 1.02 (F-2158: each jumped
+//    the top of the band, -3 dB re a tone at 0.39 of the rate at each octave, a tick in a glide).
 //
 // Why shared decimated copies and not a write-side low pass tuned to the read speed (Chourmo's pitch
 // shifter, delay/BandLimitedWrite.h): that works for a line with one reader at one known speed. A
@@ -39,7 +42,9 @@
 //
 // Near the newest sample a copy's FIR has not caught up (copy 1 lags 33 samples, copy 2 99): a read
 // whose kernel would reach past what that copy holds falls back to a finer one (the top band then
-// folds for those few ms). A copy only uses input up to the reader's `newest`, so the output does not
+// folds for those few ms). A head faster than 1x closing in fades into it over the kNearFade (256)
+// output samples before it must leave (F-2158: it jumped, -6 dB re a tone at 0.45 of the rate).
+// A copy only uses input up to the reader's `newest`, so the output does not
 // depend on the block size. With no copies (the default) prepare, write and every other read are
 // what they always were, bit for bit.
 
@@ -47,6 +52,7 @@
 #include "../synth/KernelRead.h"
 #include "../synth/StepKernels.h"
 #include "../core/IsFinite.h"
+#include "../core/Inline.h"
 #include <limits>
 #include <algorithm>
 #include <array>
@@ -260,7 +266,6 @@ public:
             readKernel (good != nullptr ? *good : ResampleKernel::shared (ResampleQuality::Good), pos, newest, l, r); // shared: never prepared
             return;
         }
-        static constexpr double scale[kMaxCopies + 1] = { 1.0, 0.5, 0.25, 0.125 };
         if (! (std::abs (pos) < 1.0e15)) // a NaN, infinite or huge position is not cast below: the newest (F-1096)
             pos = (double) newest;
         double s = std::abs (step);
@@ -270,41 +275,142 @@ public:
             s *= 0.5;
             ++k;
         }
-        int64_t top = newest;
-        if (k > 0)
+        if (k == 0 && s <= 1.0)
         {
-            // what each level holds from input up to `newest`; too close to it, a finer level
-            int64_t lim[kMaxCopies + 1] = { newest, 0, 0, 0 };
-            for (int j = 1; j <= k; ++j)
-                lim[j] = (lim[j - 1] - half) >> 1; // floor
-            while (k > 0 && (int64_t) std::floor (pos * scale[k]) + StepKernels::kWideTaps / 2 > lim[k])
+            if (s >= StepKernels::kDownBelow)
             {
-                --k;
-                s *= 2.0;
+                readLevel<32> (levels[0], kernels->forStep (1.0, false, levelStop).table, pos, newest, l, r);
+                return;
             }
-            top = lim[k];
-        }
-        const auto kernel = k == 0 && s < StepKernels::kDownBelow ? kernels->pitchDown()
-                                                                  : kernels->forStep (std::min (s, StepKernels::kTop), k > 0, levelStop);
-        if (k == 0 && s < StepKernels::kDownBelow && s > StepKernels::kDownBelow - kDownBlend)
-        {
-            // pitchDown() blended into the Good kernel, which the read takes from 0.9 on (F-2020)
-            const float good = (float) ((s - (StepKernels::kDownBelow - kDownBlend)) / kDownBlend);
-            float gl, gr;
-            readLevel<StepKernels::kWideTaps> (levels[0], kernel.table, pos, top, l, r);
-            readLevel<32> (levels[0], kernels->forStep (1.0, false, levelStop).table, pos, top, gl, gr);
-            l += (gl - l) * good;
-            r += (gr - r) * good;
+            readLevel<StepKernels::kWideTaps> (levels[0], kernels->pitchDown().table, pos, newest, l, r);
+            if (s > StepKernels::kDownBelow - kDownBlend)
+            {
+                // pitchDown() blended into the Good kernel, which the read takes from 0.9 on (F-2020)
+                const float good = (float) ((s - (StepKernels::kDownBelow - kDownBlend)) / kDownBlend);
+                float gl, gr;
+                readLevel<32> (levels[0], kernels->forStep (1.0, false, levelStop).table, pos, newest, gl, gr);
+                l += (gl - l) * good;
+                r += (gr - r) * good;
+            }
             return;
         }
-        if (kernel.taps == 32)
-            readLevel<32> (levels[(size_t) k], kernel.table, pos * scale[k], top, l, r);
-        else
-            readLevel<StepKernels::kWideTaps> (levels[(size_t) k], kernel.table, pos * scale[k], top, l, r);
+        // each change of table or copy fades over half a semitone (StepKernels::fadeFor; F-2158)
+        const auto f = kernels->fadeFor (std::min (s, StepKernels::kTop), k > 0, levelStop, k + 1 < levelCount);
+        const double far = kNearFade * std::max (s * (double) (1 << k) - 1.0, 1.0); // input samples
+        // Most reads: one table of the speed's own copy, no blend into the Good kernel, and the head at least `far`
+        // (plus a sample) from the end of the copy: readFading with every room 1, without its divisions (`lead`:
+        // what its `ahead` takes off at copy k, in closed form)
+        if (f.mix <= 0.0f && ! (k == 0 && s < 1.0 + StepKernels::kUpBlend))
+        {
+            if (k == 0)
+            {
+                readLevel<StepKernels::kWideTaps> (levels[0], f.a.table, pos, newest, l, r);
+                return;
+            }
+            const int lead = (half + 1) * ((1 << k) - 1) + StepKernels::kWideTaps / 2 * (1 << k);
+            if ((double) newest - pos - (double) lead >= far + 1.0)
+            {
+                int64_t lim = newest; // what copy k holds from input up to `newest`
+                for (int j = 1; j <= k; ++j)
+                    lim = (lim - half) >> 1; // floor
+                readLevel<StepKernels::kWideTaps> (levels[(size_t) k], f.a.table, pos * kScale[k], lim, l, r);
+                return;
+            }
+        }
+        readFading (pos, s, k, far, newest, l, r);
     }
 
 private:
+    static constexpr double kScale[kMaxCopies + 1] = { 1.0, 0.5, 0.25, 0.125 }; // each copy's rate
+
+    // readFast while a table, a copy or the Good kernel fades in, or the head closes in on the end of its copy:
+    // out of readFast's code (its reads take the stack of a few kernels' samples), two reads or more anyway
+    BIDOO_DSP_NOINLINE void readFading (double pos, double s, int k, double far, int64_t newest, float& l, float& r) const
+    {
+        const auto f = kernels->fadeFor (std::min (s, StepKernels::kTop), k > 0, levelStop, k + 1 < levelCount);
+        // What each copy holds from input up to `newest` (lim)
+        int64_t lim[kMaxCopies + 1] = { newest, 0, 0, 0 };
+        for (int j = 1; j < levelCount; ++j)
+            lim[j] = (lim[j - 1] - half) >> 1; // floor
+        // A bound under `lim` that follows `newest` by fractions of a sample. A head faster than 1x that closes in
+        // on the end of its copy fades into the finer copies (read at the kTop table, the top of the band aliased as
+        // before) over the kNearFade samples it takes to gain the last (|step| - 1) * kNearFade samples of the copy,
+        // each copy's share its room (1: far enough, 0: too close), instead of jumping to the finer one (F-2158).
+        float room[kMaxCopies + 1] = { 1.0f, 0.0f, 0.0f, 0.0f };
+        double bound = (double) newest;
+        const double near = 1.0 / far; // per sample of the input
+        for (int j = 1; j < levelCount; ++j)
+        {
+            bound = (bound - (double) half - 1.0) * 0.5; // never above lim[j]
+            const double ahead = (bound - pos * kScale[j] - StepKernels::kWideTaps / 2) / kScale[j]; // input samples
+            room[j] = (float) std::clamp (ahead * near, 0.0, 1.0);
+        }
+        const auto read = [&] (int j, const float* table, float& a, float& b)
+        {
+            readLevel<StepKernels::kWideTaps> (levels[(size_t) j], table, pos * kScale[j], lim[j], a, b);
+        };
+        const float next = f.nextLevel ? f.mix * room[k + 1] : 0.0f; // the next copy's share
+        if (next >= 1.0f)
+        {
+            read (k + 1, f.b.table, l, r);
+            return;
+        }
+        // the read at the speed's own copy and table(s)
+        const auto own = [&] (float& a, float& b)
+        {
+            if (f.nextLevel || f.mix <= 0.0f)
+                read (k, f.a.table, a, b);
+            else if (f.mix >= 1.0f)
+                read (k, f.b.table, a, b);
+            else
+            {
+                float bl, br;
+                read (k, f.a.table, a, b);
+                read (k, f.b.table, bl, br);
+                a += (bl - a) * f.mix;
+                b += (br - b) * f.mix;
+            }
+            if (k == 0 && s < 1.0 + StepKernels::kUpBlend)
+            {
+                // the Good kernel, which the read takes up to 1, blended into the first table (F-2158)
+                const float up = (float) ((s - 1.0) / StepKernels::kUpBlend);
+                float gl, gr;
+                readLevel<32> (levels[0], kernels->forStep (1.0, false, levelStop).table, pos, newest, gl, gr);
+                a = gl + (a - gl) * up;
+                b = gr + (b - gr) * up;
+            }
+        };
+        int j = k;
+        while (room[j] < 1.0f) // room[0] is 1
+            --j;
+        if (j == k)
+            own (l, r);
+        else
+        {
+            read (j, kernels->forStep (StepKernels::kTop, j > 0, levelStop).table, l, r);
+            while (++j <= k)
+                if (room[j] > 0.0f)
+                {
+                    float a, b;
+                    if (j == k)
+                        own (a, b);
+                    else
+                        read (j, kernels->forStep (StepKernels::kTop, true, levelStop).table, a, b);
+                    l += (a - l) * room[j];
+                    r += (b - r) * room[j];
+                }
+        }
+        if (next > 0.0f)
+        {
+            float bl, br;
+            read (k + 1, f.b.table, bl, br);
+            l += (bl - l) * next;
+            r += (br - r) * next;
+        }
+    }
+
     static constexpr double kDownBlend = 0.02; // the steps under kDownBelow where pitchDown() blends into the Good kernel
+    static constexpr double kNearFade = 256.0; // the samples over which a fast head closing in on the input leaves a copy
     static constexpr int kOddTaps = 40; // the half-band's taps at odd distances (34), padded to a multiple of 8
     static constexpr int kRing = 64;    // the last odd samples of a level, doubled so the newest kOddTaps are contiguous
 
