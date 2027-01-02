@@ -662,6 +662,7 @@ public:
         voiceStateQ.clear();
         leftState.clear();
         rightState.clear();
+        rightLive = false;
         std::fill (env, env + kMaxBands, 0.0f);
         resetUnvoiced();
         noiseL.seed (0x2545F491u);
@@ -863,6 +864,17 @@ private:
         if (unvoicedOn) // after the noise: a chunk's noise plays at the level of the chunks before it, whatever the blocks
             followCarrierLevel (carrierInL, carrierR != nullptr ? carrierInR : nullptr, m);
         const bool spreading = spreadNow != 0.0f || spreadTarget != 0.0f || panS != 0.0f; // the ramp ends too
+        // While the carrier is mono the right side's filters stand still: turned stereo they carry on from the left's
+        // (the old bands' too, in a layout's fade), so the right starts where the left is, as in SpectralVocoder and
+        // LpcVocoder (for the same carrier, the same output). From where they had stopped the right clicked (F-2168:
+        // Tchatche's Unison, one voice to several, -1 to -32 dB with Spread)
+        if (cr != nullptr && ! rightLive)
+        {
+            rightState = leftState;
+            if (layoutFade)
+                fadeRight = fadeLeft;
+        }
+        rightLive = cr != nullptr;
         synthesise (cl, accL, leftState, m, pw, ramp, spreading ? sideL : nullptr);
         if (cr != nullptr)
             synthesise (cr, accR, rightState, m, pw, ramp, spreading ? sideR : nullptr);
@@ -1341,6 +1353,7 @@ private:
         voiceStateQ.clear();
         leftState.clear();
         rightState.clear();
+        rightLive = false;
         std::fill (env, env + kMaxBands, 0.0f);
         std::fill (depthEnv, depthEnv + kMaxBands, 0.0f);
         restartDepth();
@@ -2758,6 +2771,7 @@ private:
     float relTail[kMaxBands] {}; // the release under kTailEnv (F-2031)
     vocoder_detail::HilbertPair hilbert;
     States voiceState, voiceStateQ, leftState, rightState;
+    bool rightLive = false; // the last piece played ran the right side (a stereo carrier)
     float voiceI[kChunk] {}, voiceQ[kChunk] {};
     float envBuf[kMaxBands][kChunk] {};
     float accL[kChunk] {}, accR[kChunk] {};
